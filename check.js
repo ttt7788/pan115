@@ -1428,6 +1428,65 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(appSrc.includes('更新完成，正在自动重启') && appSrc.includes('/api/site?t='));
   });
 
+  await okAsync('一键更新进度状态流转（mock）', async () => {
+    const upd = require('./update');
+    const wait = ms => new Promise(r => setTimeout(r, ms));
+    upd.resetUpdateStatus();
+    assert.strictEqual(upd.getUpdateStatus().state, 'idle');
+    let release;
+    const gate = new Promise(r => { release = r; });
+    const phases = [];
+    const st0 = upd.startUpdate('https://raw.githubusercontent.com/ttt7788/pan115/main', '', {
+      pullFn: async (src, key, opts) => {
+        opts.onProgress({ phase: 'checking', message: '正在检查更新…', percent: 5 });
+        phases.push(upd.getUpdateStatus().phase);
+        opts.onProgress({ phase: 'downloading', message: '正在下载第 1/2 个文件：server.js', percent: 45, current: 1, total: 2, file: 'server.js' });
+        phases.push(upd.getUpdateStatus().phase);
+        await gate;
+        opts.onProgress({ phase: 'writing', message: '正在写入第 2/2 个文件：public/app.js', percent: 98, current: 2, total: 2, file: 'public/app.js' });
+        phases.push(upd.getUpdateStatus().phase);
+        return { updated: ['server.js', 'public/app.js'], message: '已更新 2 个文件，正在自动重启…' };
+      },
+      onDone: r => r.updated.length > 0
+    });
+    // 启动立即返回 running，不等下载完成；重复点击返回当前状态不重复启动
+    assert.strictEqual(st0.state, 'running');
+    assert.ok(st0.percent >= 5 && st0.message.length > 0);
+    const dup = upd.startUpdate('https://example.invalid', '', { pullFn: async () => { throw new Error('不应重复启动'); } });
+    assert.strictEqual(dup.state, 'running');
+    await wait(20);
+    const mid = upd.getUpdateStatus();
+    assert.strictEqual(mid.phase, 'downloading');
+    assert.strictEqual(mid.current, 1); assert.strictEqual(mid.total, 2);
+    assert.strictEqual(mid.file, 'server.js'); assert.strictEqual(mid.percent, 45);
+    release();
+    await wait(30);
+    const done = upd.getUpdateStatus();
+    assert.strictEqual(done.state, 'done');
+    assert.strictEqual(done.phase, 'restarting');
+    assert.strictEqual(done.percent, 100);
+    assert.strictEqual(done.restarting, true);
+    assert.deepStrictEqual(done.updated, ['server.js', 'public/app.js']);
+    assert.deepStrictEqual(phases, ['checking', 'downloading', 'writing']);
+    // 失败状态
+    upd.resetUpdateStatus();
+    upd.startUpdate('https://example.invalid', '', {
+      pullFn: async () => { throw new Error('连不上更新源'); }
+    });
+    await wait(30);
+    const err = upd.getUpdateStatus();
+    assert.strictEqual(err.state, 'error');
+    assert.ok(err.error.includes('连不上更新源'));
+    upd.resetUpdateStatus();
+    // 前后端入口：状态接口、进度条、立即反馈与轮询
+    const fs2 = require('fs'); const path2 = require('path');
+    const serverSrcU = fs2.readFileSync(path2.join(__dirname, 'server.js'), 'utf8');
+    assert.ok(serverSrcU.includes("'/api/update/status'") && serverSrcU.includes('startUpdate'));
+    const appSrcU = fs2.readFileSync(path2.join(__dirname, 'public', 'app.js'), 'utf8');
+    assert.ok(appSrcU.includes('code-update-progress') && appSrcU.includes('/api/update/status'));
+    assert.ok(appSrcU.includes('正在检查更新…') && appSrcU.includes('pollUpdateStatus'));
+  });
+
   await okAsync('单独测代理：端口/协议/隧道/通畅 + SOCKS5 分阶段与 IPv4 回退（mock）', async () => {
     const pf = require('./proxy-fetch');
     const httpMod = require('http');
