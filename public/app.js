@@ -627,9 +627,9 @@ async function renderSubs() {
       } catch (e) { toast(e.message); }
       renderSubs();
     }));
-    box.querySelectorAll('.del').forEach(b => b.addEventListener('click', async () => {
-      await api('/api/subscriptions/' + b.dataset.id, { method: 'DELETE' });
-      toast('订阅已取消（已转存文件不删除）'); renderSubs();
+    box.querySelectorAll('.del').forEach(b => b.addEventListener('click', () => {
+      const s = list.find(x => x.id === Number(b.dataset.id));
+      openCancelSub(s);
     }));
     box.querySelectorAll('.approve').forEach(b => b.addEventListener('click', async () => {
       b.disabled = true; b.textContent = '整理中…';
@@ -649,6 +649,48 @@ async function renderSubs() {
     (document.getElementById('subs') || {}).innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
   }
 }
+
+
+/* 取消订阅确认弹窗：仅取消 / 取消并删除文件 */
+let cancelSubTarget = null;
+function openCancelSub(s) {
+  if (!s) return;
+  cancelSubTarget = s;
+  const n = (s.strm || []).length;
+  document.getElementById('cancel-sub-text').innerHTML =
+    '《' + esc(s.title || s.titleId) + '》' + (n ? '已入库 ' + n + ' 个文件。' : '暂无已入库文件。')
+    + '<br><br>「取消并删除文件」将删除：<br>· 115 网盘已入库文件（' + n + ' 个）'
+    + '<br>· 本地 STRM 与同目录海报 / NFO / 字幕<br>· 本地数据库记录<br>删除后不可恢复（115 文件进回收站）。';
+  document.getElementById('cancel-sub-error').textContent = '';
+  document.getElementById('cancel-sub-modal').classList.remove('hidden');
+}
+function closeCancelSub() {
+  cancelSubTarget = null;
+  document.getElementById('cancel-sub-modal').classList.add('hidden');
+}
+async function doCancelSub(deleteFiles) {
+  const s = cancelSubTarget;
+  if (!s) return;
+  const btns = ['cancel-sub-only', 'cancel-sub-delete', 'cancel-sub-close'].map(id => document.getElementById(id));
+  btns.forEach(b => { b.disabled = true; });
+  try {
+    const r = await api('/api/subscriptions/' + s.id, {
+      method: 'DELETE', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deleteFiles: !!deleteFiles })
+    });
+    closeCancelSub();
+    if (!deleteFiles) toast('订阅已取消（已入库文件保留）');
+    else if (r.failures && r.failures.length) toast('已取消订阅，删除 ' + r.deleted.pan + ' 个网盘文件，' + r.failures.length + ' 项失败（见日志）');
+    else toast('已取消订阅并删除文件（网盘 ' + r.deleted.pan + ' 个、本地 ' + r.deleted.local + ' 个）');
+    renderSubs();
+  } catch (e) {
+    document.getElementById('cancel-sub-error').textContent = e.message;
+  } finally { btns.forEach(b => { b.disabled = false; }); }
+}
+document.getElementById('cancel-sub-only').addEventListener('click', () => doCancelSub(false));
+document.getElementById('cancel-sub-delete').addEventListener('click', () => doCancelSub(true));
+document.getElementById('cancel-sub-close').addEventListener('click', closeCancelSub);
+document.getElementById('cancel-sub-modal').addEventListener('click', e => { if (e.target.id === 'cancel-sub-modal') closeCancelSub(); });
 
 /* ---------------- 整理（后台） ---------------- */
 async function renderOrganize() {
@@ -841,7 +883,7 @@ async function renderOrganize() {
 /* ---------------- 日志（后台） ---------------- */
 const LOG_MODULES = [['all', '全部模块'], ['system', '系统'], ['search', '搜索'], ['transfer', '转存'],
   ['organize', '整理'], ['wash', '洗版'], ['strm', 'STRM'], ['subtitle', '字幕'], ['metadata', '海报/NFO'],
-  ['pan115', '115'], ['tmdb', 'TMDB']];
+  ['pan115', '115'], ['tmdb', 'TMDB'], ['subscription', '订阅']];
 const LOG_LEVELS = [['all', '全部级别'], ['info', '信息'], ['warn', '警告'], ['error', '错误'], ['debug', '调试']];
 let logTimer = null;
 async function renderLogs() {
