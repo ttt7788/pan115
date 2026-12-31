@@ -2,8 +2,8 @@
  "files": [
   {
    "name": "server.js",
-   "size": 40193,
-   "sha256": "6332e0ee905b255a5db94e01d47f3c30e9cc2c569e838a02b84d26df268d2e1f"
+   "size": 40859,
+   "sha256": "ce37d7abeb79f77251cd0a27e7991aa9c21727064a0f83f87b8c491c7ee607ab"
   },
   {
    "name": "config.js",
@@ -57,8 +57,8 @@
   },
   {
    "name": "search.js",
-   "size": 13086,
-   "sha256": "36dbc2abec730a225bbfffbfb3884eac887f71a9e0337f381dcf2ca0243514d4"
+   "size": 13571,
+   "sha256": "3cfe2688d6242413bc9ffa2c95edd09cca118178654e2231d35d04b9e801dafc"
   },
   {
    "name": "strm.js",
@@ -108,7 +108,7 @@
   {
    "name": "public/index.html",
    "size": 5466,
-   "sha256": "bbfde0856813d72bc9eaeec87f3f12d041937fe070fa9007cff601bd992c6803"
+   "sha256": "15e6e7a12cddbfd0031c73d70c6d88b6fc126095d09a405165a5c735bb69b4bf"
   },
   {
    "name": "public/vendor/artplayer.js",
