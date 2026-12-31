@@ -23,7 +23,9 @@ function ensureStrmDir(outputDir) {
   try { fs.mkdirSync(abs, { recursive: true }); }
   catch (e) {
     const reason = e.code === 'EACCES' || e.code === 'EPERM' ? '权限不足' : (e.code || e.message);
-    throw new Error('STRM 输出目录创建失败：' + abs + '（' + reason + '），请检查路径与文件夹权限');
+    const err = new Error('STRM 输出目录创建失败：' + abs + '（' + reason + '），请检查路径与文件夹权限');
+    err.code = e.code; err.syscall = e.syscall || 'mkdir'; err.path = abs; err.localFs = true;
+    throw err;
   }
   return abs;
 }
