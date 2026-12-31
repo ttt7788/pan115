@@ -567,10 +567,10 @@ const server = http.createServer(async (req, res) => {
         ? '?api_key=' + encodeURIComponent(cur.tmdbApiKey) : '');
       const tmdbHeaders = (cur.tmdbReadToken || (cur.tmdbApiKey && cur.tmdbAuthMode === 'v4'))
         ? { Authorization: 'Bearer ' + (cur.tmdbReadToken || cur.tmdbApiKey) } : {};
-      const probe = async (label, url, headers) => {
+      const probe = async (label, url, headers, timeoutMs = 12000) => {
         const t0 = Date.now();
         const ctl = new AbortController();
-        const timer = setTimeout(() => ctl.abort(), 12000);
+        const timer = setTimeout(() => ctl.abort(), timeoutMs);
         try {
           const r = await proxyFetch(url, { headers, signal: ctl.signal, proxy: useProxy, maxBytes: 2 * 1024 * 1024 });
           await r.text().catch(() => '');
@@ -581,13 +581,22 @@ const server = http.createServer(async (req, res) => {
           return { ok: false, ms: Date.now() - t0, message: label + ' 不通：' + (e.name === 'AbortError' ? '连接超时' : e.message) };
         } finally { clearTimeout(timer); }
       };
-      const [tmdbR, tgR] = await Promise.all([
+      const [tmdbR, tmeR, tgOrgR] = await Promise.all([
         probe('TMDB', tmdbUrl, tmdbHeaders),
-        probe('TG 频道', 'https://t.me/s/' + encodeURIComponent(channel), { 'User-Agent': 'Mozilla/5.0' })
+        probe('TG t.me', 'https://t.me/s/' + encodeURIComponent(channel), { 'User-Agent': 'Mozilla/5.0' }, 20000),
+        probe('TG telegram.org', 'https://telegram.org/', { 'User-Agent': 'Mozilla/5.0' }, 20000)
       ]);
+      const tgDomains = [
+        { domain: 't.me', ...tmeR },
+        { domain: 'telegram.org', ...tgOrgR }
+      ];
+      const tgOk = tmeR.ok;
+      const hint = tgOk ? '' : 'TG 不通：代理规则可能让 t.me 直连或被拦截，请在代理软件把 t.me、telegram.org 设为走代理（规则模式下添加域名规则，或切全局模式再测）';
+      const tgR = { ok: tgOk, ms: tmeR.ms, domains: tgDomains, hint,
+        message: tgDomains.map(d => d.message).join('；') + (hint ? '。' + hint : '') };
       const via = useProxy ? '经代理 ' + parseProxy(useProxy).display : '直连（未用代理）';
       logger.info('system', '代理测试（' + via + '）：' + tmdbR.message + '；' + tgR.message);
-      return sendJson(res, 200, { ok: tmdbR.ok && tgR.ok, via, tmdb: tmdbR, tg: tgR });
+      return sendJson(res, 200, { ok: tmdbR.ok && tgR.ok, via, tmdb: tmdbR, tg: tgR, hint });
     }
     if (pathname === '/api/settings' && req.method === 'POST') {
       const body = await readBody(req);
