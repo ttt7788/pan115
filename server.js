@@ -445,7 +445,8 @@ const server = http.createServer(async (req, res) => {
           level: u.searchParams.get('level') || 'all',
           module: u.searchParams.get('module') || 'all',
           keyword: u.searchParams.get('q') || '',
-          limit: Number(u.searchParams.get('limit')) || 300,
+          limit: Number(u.searchParams.get('limit')) || 200,
+          beforeId: Number(u.searchParams.get('beforeId')) || 0,
           sinceId: Number(u.searchParams.get('sinceId')) || 0
         }),
         modules: logger.MODULES, levels: logger.LEVEL_LABELS
