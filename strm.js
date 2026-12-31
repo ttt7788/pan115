@@ -28,9 +28,27 @@ function extOf(fileName) {
   const m = String(fileName || '').match(/\.([A-Za-z0-9]{2,5})$/);
   return m ? m[1].toLowerCase() : 'mkv';
 }
-/** 播放路径：/play/<id>.<原扩展名>?k=密钥 */
+/**
+ * 播放路径（与常见 STRM 服务同风格，飞牛影视识别更友好）：
+ * /d/<id>-<播放密钥>.<原扩展名>?/<原文件名>
+ */
 function playPath(id, fileName, key) {
-  return '/play/' + id + '.' + extOf(fileName) + (key ? '?k=' + encodeURIComponent(key) : '');
+  const name = String(fileName || ('video.' + extOf(fileName)));
+  return '/d/' + id + (key ? '-' + encodeURIComponent(key) : '') + '.' + extOf(name)
+    + '?/' + encodeURIComponent(name);
+}
+/** 解析播放路径段：新格式 <id>-<密钥>.<ext> 或旧格式 <id>[.<ext>]；返回 {id, key} 或 null */
+function parsePlaySegment(seg) {
+  const s = String(seg || '');
+  let m = s.match(/^(\d+)-(.+)\.([A-Za-z0-9]{2,5})$/);
+  if (m) {
+    let key = m[2];
+    try { key = decodeURIComponent(key); } catch { /* 原样 */ }
+    return { id: Number(m[1]), key };
+  }
+  m = s.match(/^(\d+)(?:\.[A-Za-z0-9]+)?$/);
+  if (m) return { id: Number(m[1]), key: '' };
+  return null;
 }
 function isLocalBase(base) { return /\/\/(localhost|127\.0\.0\.1)(:|$)/.test(base || ''); }
 function warnIfLocalBase(base) {
@@ -142,4 +160,4 @@ function rewriteAllStrm(origin) {
   return { total: files.length, ok, failed, base };
 }
 
-module.exports = { assertWritable, generateStrm, removeStrmFiles, removeStrmRecords, STRM_ROOT, strmRoot, playKey, findSubtitleFile, findSubtitleFiles, publicStrmFile, extOf, playPath, rewriteAllStrm };
+module.exports = { assertWritable, generateStrm, removeStrmFiles, removeStrmRecords, STRM_ROOT, strmRoot, playKey, findSubtitleFile, findSubtitleFiles, publicStrmFile, extOf, playPath, parsePlaySegment, rewriteAllStrm };
