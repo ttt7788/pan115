@@ -1,0 +1,214 @@
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const { DatabaseSync } = require('node:sqlite');
+
+const DATA_DIR = path.join(__dirname, 'data');
+fs.mkdirSync(DATA_DIR, { recursive: true });
+const db = new DatabaseSync(path.join(DATA_DIR, 'pan115.db'));
+db.exec(`
+PRAGMA journal_mode=WAL;
+CREATE TABLE IF NOT EXISTS titles (
+  id TEXT PRIMARY KEY,               -- 复合身份 movie:123 / tv:456
+  tmdb_id INTEGER NOT NULL,
+  media_type TEXT NOT NULL,
+  title TEXT, original_title TEXT, year INTEGER,
+  poster TEXT, backdrop TEXT, overview TEXT,
+  rating REAL, genres TEXT, seasons TEXT, extra TEXT,
+  updated_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS resources (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title_id TEXT NOT NULL,
+  pan_type TEXT NOT NULL,
+  url TEXT NOT NULL,
+  share_code TEXT DEFAULT '',
+  receive_code TEXT DEFAULT '',
+  name TEXT DEFAULT '',
+  size_text TEXT DEFAULT '',
+  quality TEXT DEFAULT '',
+  score INTEGER DEFAULT 0,
+  source TEXT DEFAULT '',
+  dead INTEGER DEFAULT 0,
+  dead_reason TEXT DEFAULT '',
+  created_at INTEGER,
+  UNIQUE(title_id, url)
+);
+CREATE TABLE IF NOT EXISTS subscriptions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title_id TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'waiting',  -- waiting/transferring/organizing/needs_review/done/failed
+  detail TEXT DEFAULT '{}',
+  created_at INTEGER, updated_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS strm_files (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title_id TEXT NOT NULL,
+  subscription_id INTEGER,
+  file_id TEXT NOT NULL,
+  pickcode TEXT DEFAULT '',
+  file_name TEXT DEFAULT '',
+  rel_path TEXT DEFAULT '',
+  play_key TEXT NOT NULL,
+  season INTEGER DEFAULT 0,
+  episode INTEGER DEFAULT 0,
+  created_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_res_title ON resources(title_id, pan_type, score DESC);
+CREATE TABLE IF NOT EXISTS organize_records (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  subscription_id INTEGER,
+  title_id TEXT DEFAULT '',
+  kind TEXT NOT NULL,               -- organize/wash/review_approve/review_skip/manual
+  detail TEXT DEFAULT '{}',
+  created_at INTEGER
+);
+-- 本项目只做 115：清掉历史非 115 资源
+DELETE FROM resources WHERE pan_type <> '115';
+CREATE INDEX IF NOT EXISTS idx_strm_title ON strm_files(title_id);
+`);
+
+const now = () => Date.now();
+
+function upsertTitle(t) {
+  db.prepare(`INSERT INTO titles(id,tmdb_id,media_type,title,original_title,year,poster,backdrop,overview,rating,genres,seasons,extra,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    ON CONFLICT(id) DO UPDATE SET title=excluded.title,original_title=excluded.original_title,year=excluded.year,
+      poster=COALESCE(excluded.poster,poster),backdrop=COALESCE(excluded.backdrop,backdrop),
+      overview=COALESCE(excluded.overview,overview),rating=excluded.rating,genres=excluded.genres,
+      seasons=COALESCE(excluded.seasons,seasons),extra=excluded.extra,updated_at=excluded.updated_at`)
+    .run(t.id, t.tmdbId, t.mediaType, t.title || '', t.originalTitle || '', t.year || null,
+      t.poster || null, t.backdrop || null, t.overview || null, t.rating || 0,
+      JSON.stringify(t.genres || []), t.seasons ? JSON.stringify(t.seasons) : null,
+      JSON.stringify(t.extra || {}), now());
+  return getTitle(t.id);
+}
+
+function safeJson(text, fallback) {
+  try { const v = JSON.parse(text); return v == null ? fallback : v; } catch { return fallback; }
+}
+function rowToTitle(r) {
+  if (!r) return null;
+  return {
+    id: r.id, tmdbId: r.tmdb_id, mediaType: r.media_type, title: r.title,
+    originalTitle: r.original_title, year: r.year, poster: r.poster, backdrop: r.backdrop,
+    overview: r.overview, rating: r.rating,
+    genres: safeJson(r.genres || '[]', []), seasons: r.seasons ? safeJson(r.seasons, null) : null,
+    extra: safeJson(r.extra || '{}', {}), updatedAt: r.updated_at
+  };
+}
+function getTitle(id) { return rowToTitle(db.prepare('SELECT * FROM titles WHERE id=?').get(id)); }
+
+function upsertResources(titleId, list) {
+  const stmt = db.prepare(`INSERT INTO resources(title_id,pan_type,url,share_code,receive_code,name,size_text,quality,score,source,created_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?)
+    ON CONFLICT(title_id,url) DO UPDATE SET name=excluded.name,size_text=excluded.size_text,
+      quality=excluded.quality,score=excluded.score,source=excluded.source,
+      receive_code=CASE WHEN excluded.receive_code<>'' THEN excluded.receive_code ELSE receive_code END,
+      dead=CASE WHEN excluded.receive_code<>'' AND excluded.receive_code<>receive_code THEN 0 ELSE dead END,
+      dead_reason=CASE WHEN excluded.receive_code<>'' AND excluded.receive_code<>receive_code THEN '' ELSE dead_reason END`);
+  let n = 0;
+  db.exec('BEGIN');
+  try {
+  for (const r of list) {
+    if (r.panType !== '115') continue; // 只存 115，保持精简
+    stmt.run(titleId, r.panType, r.url, r.shareCode || '', r.receiveCode || '', r.name || '',
+      r.sizeText || '', r.quality || '', r.score || 0, r.source || '', now());
+    n++;
+  }
+  db.exec('COMMIT');
+  } catch (e) { try { db.exec('ROLLBACK'); } catch { /* 忽略 */ } throw e; }
+  return n;
+}
+function listResources(titleId) {
+  return db.prepare("SELECT * FROM resources WHERE title_id=? AND pan_type='115' ORDER BY dead ASC, score DESC, id ASC").all(titleId)
+    .map(r => ({
+      id: r.id, titleId: r.title_id, panType: r.pan_type, url: r.url, shareCode: r.share_code,
+      receiveCode: r.receive_code, name: r.name, sizeText: r.size_text, quality: r.quality,
+      score: r.score, source: r.source, dead: !!r.dead, deadReason: r.dead_reason
+    }));
+}
+function getResource(id) {
+  const r = db.prepare("SELECT * FROM resources WHERE id=? AND pan_type='115'").get(id);
+  if (!r) return null;
+  return {
+    id: r.id, titleId: r.title_id, panType: r.pan_type, url: r.url, shareCode: r.share_code,
+    receiveCode: r.receive_code, name: r.name, sizeText: r.size_text, quality: r.quality,
+    score: r.score, source: r.source, dead: !!r.dead, deadReason: r.dead_reason
+  };
+}
+function markResourceDead(id, reason) {
+  db.prepare('UPDATE resources SET dead=1, dead_reason=? WHERE id=?').run(String(reason || '').slice(0, 200), id);
+}
+function clearResourceDead(id) {
+  db.prepare("UPDATE resources SET dead=0, dead_reason='' WHERE id=?").run(id);
+}
+
+function getSubscription(titleId) {
+  const r = db.prepare('SELECT * FROM subscriptions WHERE title_id=?').get(titleId);
+  return r ? rowToSub(r) : null;
+}
+function rowToSub(r) {
+  return { id: r.id, titleId: r.title_id, status: r.status, detail: safeJson(r.detail || '{}', {}), createdAt: r.created_at, updatedAt: r.updated_at };
+}
+function createSubscription(titleId) {
+  const exist = getSubscription(titleId);
+  if (exist) return exist;
+  const info = db.prepare('INSERT INTO subscriptions(title_id,status,detail,created_at,updated_at) VALUES(?,?,?,?,?)')
+    .run(titleId, 'waiting', '{}', now(), now());
+  return getSubscription(titleId) || { id: Number(info.lastInsertRowid), titleId, status: 'waiting', detail: {} };
+}
+function updateSubscription(id, status, detail) {
+  db.prepare('UPDATE subscriptions SET status=?, detail=?, updated_at=? WHERE id=?')
+    .run(status, JSON.stringify(detail || {}), now(), id);
+}
+function listSubscriptions() {
+  return db.prepare('SELECT s.*, t.title, t.poster, t.year, t.media_type FROM subscriptions s LEFT JOIN titles t ON t.id=s.title_id ORDER BY s.updated_at DESC').all()
+    .map(r => ({ ...rowToSub(r), title: r.title, poster: r.poster, year: r.year, mediaType: r.media_type }));
+}
+function deleteSubscription(id) {
+  db.prepare('DELETE FROM subscriptions WHERE id=?').run(id);
+}
+
+function addStrmFile(f) {
+  // 同一影片同一路径重复生成（重整理/洗版同名落位）只更新不新增，避免 STRM 列表重复
+  const exist = f.relPath ? db.prepare('SELECT id FROM strm_files WHERE title_id=? AND rel_path=?').get(f.titleId, f.relPath) : null;
+  if (exist) {
+    db.prepare('UPDATE strm_files SET subscription_id=?,file_id=?,pickcode=?,file_name=?,play_key=?,season=?,episode=? WHERE id=?')
+      .run(f.subscriptionId || null, String(f.fileId), f.pickcode || '', f.fileName || '', f.playKey, f.season || 0, f.episode || 0, exist.id);
+    return Number(exist.id);
+  }
+  const info = db.prepare(`INSERT INTO strm_files(title_id,subscription_id,file_id,pickcode,file_name,rel_path,play_key,season,episode,created_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?)`).run(f.titleId, f.subscriptionId || null, String(f.fileId), f.pickcode || '',
+    f.fileName || '', f.relPath || '', f.playKey, f.season || 0, f.episode || 0, now());
+  return Number(info.lastInsertRowid);
+}
+function getStrmFile(id) {
+  const r = db.prepare('SELECT * FROM strm_files WHERE id=?').get(id);
+  if (!r) return null;
+  return { id: r.id, titleId: r.title_id, subscriptionId: r.subscription_id, fileId: r.file_id, pickcode: r.pickcode, fileName: r.file_name, relPath: r.rel_path, playKey: r.play_key, season: r.season, episode: r.episode };
+}
+function listStrmFiles(titleId) {
+  return db.prepare('SELECT * FROM strm_files WHERE title_id=? ORDER BY season, episode, id').all(titleId)
+    .map(r => ({ id: r.id, fileId: r.file_id, pickcode: r.pickcode, fileName: r.file_name, relPath: r.rel_path, playKey: r.play_key, season: r.season, episode: r.episode }));
+}
+function deleteStrmFiles(titleId) { db.prepare('DELETE FROM strm_files WHERE title_id=?').run(titleId); }
+function deleteStrmFile(id) { db.prepare('DELETE FROM strm_files WHERE id=?').run(id); }
+function updateStrmPickcode(id, pickcode) { db.prepare('UPDATE strm_files SET pickcode=? WHERE id=?').run(pickcode, id); }
+
+function addOrganizeRecord({ subscriptionId, titleId, kind, detail }) {
+  db.prepare('INSERT INTO organize_records(subscription_id,title_id,kind,detail,created_at) VALUES(?,?,?,?,?)')
+    .run(subscriptionId || null, titleId || '', kind, JSON.stringify(detail || {}), now());
+}
+function listOrganizeRecords(limit = 50) {
+  return db.prepare(`SELECT o.*, t.title FROM organize_records o LEFT JOIN titles t ON t.id=o.title_id
+    ORDER BY o.id DESC LIMIT ?`).all(Math.min(200, Math.max(1, Math.floor(Number(limit)) || 50)))
+    .map(r => ({ id: r.id, subscriptionId: r.subscription_id, titleId: r.title_id, title: r.title, kind: r.kind, detail: safeJson(r.detail || '{}', {}), createdAt: r.created_at }));
+}
+
+module.exports = {
+  db, upsertTitle, getTitle, upsertResources, listResources, markResourceDead, clearResourceDead,
+  getSubscription, createSubscription, updateSubscription, listSubscriptions, deleteSubscription, getResource,
+  addOrganizeRecord, listOrganizeRecords,
+  addStrmFile, getStrmFile, listStrmFiles, deleteStrmFiles, deleteStrmFile, updateStrmPickcode
+};
