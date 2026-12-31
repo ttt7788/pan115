@@ -1159,6 +1159,9 @@ async function renderSettings() {
           ${F.text('set-base', '对外访问地址', s.publicBaseUrl, '留空用当前访问地址；有固定域名填这里', 'https://your-domain.example')}
           ${F.text('set-strm-ext', '视频扩展名', s.strm.videoExtensions, '逗号分隔')}
           ${F.text('set-strm-out', 'STRM 输出目录', s.strm.outputDir, '可填绝对路径（如 /vol1/1000/strm），不存在自动创建；飞牛上需先在应用设置里授权该文件夹', '/vol1/1000/strm')}
+          ${F.select('set-strm-play-mode', '播放模式', s.strm.playMode || 'redirect',
+            [['redirect', '302 直链（默认，不占 NAS 带宽）'], ['proxy', '服务器反代（占用 NAS 带宽）']],
+            '302 直链由播放器直连 115；反代由本服务转发视频流，会占用 NAS 带宽')}
           ${F.check('set-strm-sub', '自动下载字幕', s.strm.syncSubtitles, '在「字幕」中配置来源与偏好')}
           ${F.check('set-strm-nfo', '生成 NFO 元数据', s.strm.syncNfo)}
           ${F.check('set-strm-poster', '同步海报', s.strm.syncPoster)}
@@ -1344,6 +1347,7 @@ async function renderSettings() {
         publicBaseUrl: val('set-base'),
         strm: {
           videoExtensions: val('set-strm-ext').replace(/\s/g, ''), outputDir: val('set-strm-out'),
+          playMode: val('set-strm-play-mode'),
           syncSubtitles: chk('set-strm-sub'), syncNfo: chk('set-strm-nfo'), syncPoster: chk('set-strm-poster'),
           forceRefreshMetadata: chk('set-strm-force')
         }
