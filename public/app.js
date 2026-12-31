@@ -1158,7 +1158,7 @@ async function renderSettings() {
         <div class="form-grid">
           ${F.text('set-base', '对外访问地址', s.publicBaseUrl, '留空用当前访问地址；有固定域名填这里', 'https://your-domain.example')}
           ${F.text('set-strm-ext', '视频扩展名', s.strm.videoExtensions, '逗号分隔')}
-          ${F.text('set-strm-out', 'STRM 输出目录', s.strm.outputDir, '可填绝对路径（如 /vol1/1000/strm），不存在自动创建', '/vol1/1000/strm')}
+          ${F.text('set-strm-out', 'STRM 输出目录', s.strm.outputDir, '可填绝对路径（如 /vol1/1000/strm），不存在自动创建；飞牛上需先在应用设置里授权该文件夹', '/vol1/1000/strm')}
           ${F.check('set-strm-sub', '自动下载字幕', s.strm.syncSubtitles, '在「字幕」中配置来源与偏好')}
           ${F.check('set-strm-nfo', '生成 NFO 元数据', s.strm.syncNfo)}
           ${F.check('set-strm-poster', '同步海报', s.strm.syncPoster)}
