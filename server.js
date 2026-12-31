@@ -182,12 +182,12 @@ const server = http.createServer(async (req, res) => {
   try {
     if (pathname === '/img') return serveImage(req, res, u.searchParams.get('u') || '');
 
-    if (pathname.startsWith('/play/')) {
+    if (pathname.startsWith('/play/') || pathname.startsWith('/d/')) {
       const seg = pathname.split('/')[2] || '';
-      const idMatch = seg.match(/^(\d+)(?:\.[A-Za-z0-9]+)?$/);
-      const id = idMatch ? Number(idMatch[1]) : NaN;
+      const parsed = require('./strm').parsePlaySegment(seg);
+      const id = parsed ? parsed.id : NaN;
       const file = Number.isInteger(id) && id > 0 ? db.getStrmFile(id) : null;
-      const given = u.searchParams.get('k') || '';
+      const given = (parsed && parsed.key) || u.searchParams.get('k') || '';
       const keyOk = file && [file.playKey, config.get().playKey].some(k => k && safeEqual(given, k));
       if (!file || !keyOk) { res.writeHead(404); return res.end('not found'); }
       const logPlaySuccess = () => {
