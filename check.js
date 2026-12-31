@@ -1,0 +1,1148 @@
+'use strict';
+/* 自检：搜索解析 / 去重分组 / 整理计划 / 流水线状态机（mock 115）/ STRM 生成 */
+const assert = require('assert');
+process.env.PAN115_LOG_DIR = require('fs').mkdtempSync(require('path').join(require('os').tmpdir(), 'pan115-check-logs-'));
+const search = require('./search');
+const organize = require('./organize');
+const config = require('./config');
+const db = require('./db');
+const pan = require('./pan115');
+const strm = require('./strm');
+const pipeline = require('./pipeline');
+const quality = require('./quality');
+const logger = require('./logger');
+const metadata = require('./metadata');
+const subtitle = require('./subtitle');
+const manualOrganize = require('./manual-organize');
+
+let passed = 0;
+function ok(name, fn) { fn(); passed++; console.log('  ✓', name); }
+async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', name); }
+
+(async () => {
+  console.log('搜索解析');
+  const html = `
+  <div class="tgme_widget_message_wrap"><div data-post="chan/101">
+    <div class="tgme_widget_message_text">📺 诛仙 (2022) S03E17 2160p HDR 中字 12.5GB<br>
+    <a href="https://115.com/s/swabc123?password=xy12">115网盘</a>
+    <a href="https://pan.quark.cn/s/qk999">夸克</a></div></div></div>
+  <div class="tgme_widget_message_wrap"><div data-post="chan/102">
+    <div class="tgme_widget_message_text">诛仙 全集 1080p 提取码：ab34 https://115.com/s/swdef456</div></div></div>`;
+  const msgs = search.parseChannelHtml(html);
+  ok('解析 TG 预览页消息', () => assert.strictEqual(msgs.length, 2));
+  const res = msgs.flatMap(m => search.resourcesFromMessage(m, 'TG·test'));
+  ok('提取 115/夸克资源与提取码', () => {
+    const a = res.find(r => r.shareCode === 'swabc123');
+    assert.ok(a && a.panType === '115' && a.receiveCode === 'xy12');
+    assert.ok(res.find(r => r.panType === 'quark'));
+    const b = res.find(r => r.shareCode === 'swdef456');
+    assert.ok(b && b.receiveCode === 'ab34');
+  });
+  ok('画质打分 2160p > 1080p', () => {
+    assert.ok(search.qualityOf('2160p HDR').score > search.qualityOf('1080p').score);
+  });
+  ok('去重且 115 优先排序', () => {
+    const list = search.dedupeAndSort([...res, ...res]);
+    assert.strictEqual(list[0].panType, '115');
+    assert.strictEqual(list.length, 3);
+  });
+  ok('只展示/只存 115 过滤', () => {
+    const filtered = search.only115(res);
+    assert.ok(filtered.length >= 2 && filtered.every(r => r.panType === '115'));
+    const t2 = { id: 'movie:999002', tmdbId: 999002, mediaType: 'movie', title: '过滤测试', year: 2024, extra: {} };
+    db.upsertTitle(t2);
+    db.upsertResources(t2.id, [
+      { panType: 'quark', url: 'https://pan.quark.cn/s/qk1', shareCode: 'qk1', name: '夸克资源', score: 900, source: 'TG·test' },
+      { panType: '115', url: 'https://115.com/s/only115', shareCode: 'only115', name: '115资源', score: 100, source: 'TG·test' }
+    ]);
+    const stored = db.listResources(t2.id);
+    assert.strictEqual(stored.length, 1);
+    assert.strictEqual(stored[0].panType, '115');
+    db.db.prepare('DELETE FROM resources WHERE title_id=?').run(t2.id);
+    db.db.prepare('DELETE FROM titles WHERE id=?').run(t2.id);
+  });
+  ok('磁力解析：hash/dn/去重且不混入 115', () => {
+    const hash = '0123456789abcdef0123456789abcdef01234567';
+    const magnet = 'magnet:?xt=urn:btih:' + hash.toUpperCase() + '&dn=' + encodeURIComponent('测试片.2024.2160p.WEB-DL.H.265');
+    assert.strictEqual(search.magnetHash(magnet), hash);
+    assert.strictEqual(search.magnetName(magnet), '测试片.2024.2160p.WEB-DL.H.265');
+    assert.ok(search.isMagnet(magnet));
+    assert.ok(!search.isMagnet('magnet:?xt=urn:btih:xyz'));
+    const msg = { text: '测试片 2160p 12GB\n' + magnet, links: [] };
+    const list = search.resourcesFromMessage(msg, 'TG·test');
+    const m = list.find(r => r.panType === 'magnet');
+    assert.ok(m && m.shareCode === hash && m.name.includes('2160p') && m.displayScore != null);
+    assert.strictEqual(search.dedupeAndSort([m, m]).length, 1);
+    assert.strictEqual(search.only115(list).length, 0);
+  });
+  ok('离线下载请求构造与任务解析（mock，不真调 115）', () => {
+    const space = pan.parseOfflineSpace({ data: { sign: 's123', time: 1700000000 } });
+    assert.deepStrictEqual(space, { sign: 's123', time: 1700000000 });
+    const form = pan.buildOfflineAddForm('magnet:?xt=urn:btih:abc', '359000', space.sign, space.time);
+    assert.strictEqual(form.wp_path_id, '359000');
+    assert.strictEqual(form.sign, 's123');
+    const tasks = pan.parseOfflineTaskList({ data: { tasks: [
+      { info_hash: 'ABCDEF', name: 'a.mkv', percentDone: 100, status: 2 },
+      { info_hash: '123456', name: 'b.mkv', percentDone: 42, status: 1 }
+    ] } });
+    assert.strictEqual(tasks[0].infoHash, 'abcdef');
+    assert.ok(pan.offlineTaskDone(tasks[0]));
+    assert.ok(!pan.offlineTaskDone(tasks[1]));
+    assert.ok(pan.offlineErrorText(0, '任务已存在').includes('已存在'));
+    assert.ok(!pan.offlineErrorText(0, 'bad magnet:?xt=urn:btih:0123456789abcdef').includes('0123456789abcdef'));
+  });
+  ok('洗版判定：严格更优才自动洗版', () => {
+    assert.strictEqual(pipeline.washDecision({ currentScore: 100, candidateScore: 100, enabled: true }).wash, false);
+    assert.strictEqual(pipeline.washDecision({ currentScore: 100, candidateScore: 99, enabled: true }).wash, false);
+    assert.strictEqual(pipeline.washDecision({ currentScore: 100, candidateScore: 101, enabled: true }).wash, true);
+    assert.strictEqual(pipeline.washDecision({ currentScore: 100, candidateScore: 101, enabled: false }).wash, false);
+    assert.strictEqual(pipeline.washDecision({ currentScore: 100, candidateScore: 50, enabled: false, manual: true }).wash, true);
+    assert.strictEqual(pipeline.washDecision({ currentScore: 100, candidateScore: 200, enabled: true, sameResource: true }).wash, false);
+  });
+  ok('115 多端扫码：端列表与凭据解析', () => {
+    const apps = pan.qrApps();
+    assert.ok(apps.some(a => a.id === 'alipaymini') && apps.some(a => a.id === 'tv') && apps.some(a => a.id === 'wechatmini'));
+    const cred = pan.credentialOf({ data: { cookie: { UID: 'u1', CID: 'c1', SEID: 's1', KID: 'k1' }, user_name: '测试用户' } });
+    assert.ok(cred.cookie.includes('UID=u1') && cred.userName === '测试用户');
+    assert.ok(pan.qrcodeImageUrl('abc').includes('uid=abc'));
+  });
+  ok('链接分类', () => {
+    assert.strictEqual(search.classifyUrl('https://pan.baidu.com/s/1abc#d4e5').panType, 'baidu');
+    assert.strictEqual(search.extractReceiveCode('https://pan.baidu.com/s/1abc#d4e5', ''), 'd4e5');
+    assert.strictEqual(search.classifyUrl('magnet:?xt=urn:btih:ABC123').panType, 'magnet');
+    assert.strictEqual(search.classifyUrl('https://example.com/s/abc'), null);
+  });
+
+  console.log('整理计划');
+  const movie = { id: 'movie:1', tmdbId: 1, mediaType: 'movie', title: '测试电影', year: 2024, extra: { genreIds: [18], originalLanguage: 'zh' } };
+  ok('电影分类与落位', () => {
+    const plan = organize.planOrganize(movie, [
+      { id: 'f1', name: 'Test.Movie.2024.2160p.WEB-DL.mkv', size: 9000, pickcode: 'pc1' },
+      { id: 'f2', name: 'sample.mp4', size: 100, pickcode: 'pc2' },
+      { id: 'f3', name: 'sub.srt', size: 1, pickcode: 'pc3' }
+    ]);
+    assert.strictEqual(plan.confidence, 'high');
+    assert.strictEqual(plan.actions[0].relDir, '电影/华语电影/测试电影-2024-[tmdb=1]');
+    assert.ok(plan.actions[0].toName.includes('2160p'));
+    assert.strictEqual(plan.skipped.length, 1);
+  });
+  const tv = { id: 'tv:2', tmdbId: 2, mediaType: 'tv', title: '测试剧', year: 2025, extra: { genreIds: [18], originalLanguage: 'zh' } };
+  ok('剧集季集解析与落位', () => {
+    const plan = organize.planOrganize(tv, [
+      { id: 'e1', name: 'Test.S01E01.1080p.mkv', size: 100, pickcode: 'p1' },
+      { id: 'e2', name: '测试剧 第2集.mp4', size: 100, pickcode: 'p2' }
+    ]);
+    assert.strictEqual(plan.confidence, 'high');
+    assert.strictEqual(plan.actions[0].relDir, '电视剧/国产剧/测试剧-2025-[tmdb=2]/Season 01');
+    assert.ok(plan.actions[1].toName.includes('S01E02'));
+  });
+  ok('无法解析季集 → 低置信', () => {
+    const plan = organize.planOrganize(tv, [{ id: 'x', name: 'random.mkv', size: 1 }]);
+    assert.strictEqual(plan.confidence, 'low');
+  });
+
+  console.log('流水线（mock 115，坏链自动换下一条）');
+  // 若上次自检中断残留 mock cid（100–500），视为未配置，避免污染真实配置
+  const savedCids = (config.get().dirCids && config.get().dirCids.root === '100') ? {} : JSON.parse(JSON.stringify(config.get().dirCids || {}));
+  const savedCategoryCids = JSON.parse(JSON.stringify(config.get().categoryCids || {}));
+  config.save({ dirCids: { root: '100', pending: '200', library: '300', redundant: '400', existing: '500' } });
+  // 流水线 mock 期间关字幕：免登录渠道会真发网络请求，拖慢且污染自检
+  const savedSubtitleForPipeline = JSON.parse(JSON.stringify(config.get().subtitle || {})); // 深拷贝，防 mock 保存时污染原对象导致恢复失效
+  config.save({ subtitle: { ...savedSubtitleForPipeline, enabled: false } });
+  const testTitle = { id: 'movie:999001', tmdbId: 999001, mediaType: 'movie', title: '自检电影', year: 2024, poster: null, backdrop: null, overview: '自检简介', rating: 8, genres: [], extra: { genreIds: [18], originalLanguage: 'zh', cast: [], imdbId: '' } };
+  // 清理上次自检中断可能残留的状态，保证可重复跑
+  const staleSub = db.getSubscription(testTitle.id);
+  if (staleSub) db.deleteSubscription(staleSub.id);
+  strm.removeStrmFiles(testTitle.id);
+  db.db.prepare('DELETE FROM resources WHERE title_id=?').run(testTitle.id);
+  db.upsertTitle(testTitle);
+  db.upsertResources(testTitle.id, [
+    { panType: '115', url: 'https://115.com/s/badcode1', shareCode: 'badcode1', receiveCode: 'x', name: '自检电影 2160p', quality: '2160p', score: 500, source: 'TG·test' },
+    { panType: '115', url: 'https://115.com/s/goodcode', shareCode: 'goodcode', receiveCode: 'y', name: '自检电影 1080p', quality: '1080p', score: 300, source: 'TG·test' }
+  ]);
+  const calls = [];
+  const orig = { shareInfo: pan.shareInfo, shareList: pan.shareList, shareReceive: pan.shareReceive, listRecursive: pan.listRecursive, ensureDir: pan.ensureDir, renameMany: pan.renameMany, move: pan.move, getFileInfo: pan.getFileInfo };
+  pan.shareInfo = async code => {
+    calls.push('shareInfo:' + code);
+    if (code === 'badcode1') throw Object.assign(new Error('分享提取码错误'), { errno: 4100008, dead: true });
+    return { title: '自检电影', fileCount: 1, list: [{}] };
+  };
+  pan.shareList = async code => {
+    if (code === 'badcode1') throw Object.assign(new Error('分享提取码错误'), { errno: 4100008, dead: true });
+    return { count: 1, list: [{ id: 'sharefile1', name: '自检电影.2024.1080p.mkv', isDir: false }] };
+  };
+  const mockDirIds = new Map(); let mockDirSeq = 1000;
+  pan.ensureDir = async (pid, name) => { const k = pid + '/' + name; if (!mockDirIds.has(k)) mockDirIds.set(k, String(++mockDirSeq)); return { id: mockDirIds.get(k), created: false }; };
+  pan.shareReceive = async () => { calls.push('receive'); return { ok: true }; };
+  pan.listRecursive = async () => [{ id: 'file1', name: '自检电影.2024.1080p.mkv', size: 5000, pickcode: 'pick1', isDir: false }];
+  pan.renameMany = async pairs => { calls.push('rename:' + pairs[0].name); return { renamed: pairs.length }; };
+  pan.move = async (cid, ids) => { calls.push('move:' + cid + ':' + ids.join(',')); return { moved: ids.length }; };
+  pan.getFileInfo = async id => ({ id, pickcode: 'pick-fresh', name: 'x', isDir: false });
+
+  await okAsync('坏链换链 → 转存 → 整理 → STRM → done', async () => {
+    const sub = db.createSubscription(testTitle.id);
+    await pipeline.processSubscription(testTitle.id, 'http://127.0.0.1:3200');
+    const after = db.getSubscription(testTitle.id);
+    assert.strictEqual(after.status, 'done', JSON.stringify(after.detail.events));
+    assert.ok(calls.includes('shareInfo:badcode1') && calls.includes('shareInfo:goodcode'));
+    const resources = db.listResources(testTitle.id);
+    assert.ok(resources.find(r => r.shareCode === 'badcode1').dead, '坏链应被标记');
+    const strms = db.listStrmFiles(testTitle.id);
+    assert.strictEqual(strms.length, 1);
+    assert.ok(strms[0].relPath.includes('[tmdb=999001]'));
+    const fs = require('fs'); const path = require('path');
+    const content = fs.readFileSync(path.join(strm.STRM_ROOT, strms[0].relPath), 'utf8');
+    assert.ok(content.includes('/play/' + strms[0].id + '?k=' + strms[0].playKey), 'STRM 内容应为 302 反代地址');
+    assert.strictEqual(strms[0].pickcode, 'pick-fresh', '落位后应刷新 pickcode');
+    db.deleteSubscription(sub.id);
+  });
+
+  console.log('指定资源转存（与订阅同一流水线）');
+  await okAsync('点低分资源转存 → 指定优先，坏链自动换下一条', async () => {
+    const t3 = { id: 'movie:999003', tmdbId: 999003, mediaType: 'movie', title: '指定转存片', year: 2024, poster: null, backdrop: null, overview: '简介', rating: 8, genres: [], extra: { genreIds: [18], originalLanguage: 'zh', cast: [], imdbId: '' } };
+    const stale3 = db.getSubscription(t3.id);
+    if (stale3) db.deleteSubscription(stale3.id);
+    strm.removeStrmFiles(t3.id);
+    db.db.prepare('DELETE FROM resources WHERE title_id=?').run(t3.id);
+    db.upsertTitle(t3);
+    db.upsertResources(t3.id, [
+      { panType: '115', url: 'https://115.com/s/bestcode', shareCode: 'bestcode', receiveCode: '', name: '指定转存片 2160p', quality: '2160p', score: 500, source: 'TG·test' },
+      { panType: '115', url: 'https://115.com/s/pickcode2', shareCode: 'pickcode2', receiveCode: '', name: '指定转存片 720p', quality: '720p', score: 200, source: 'TG·test' }
+    ]);
+    const picked = db.listResources(t3.id).find(r => r.shareCode === 'pickcode2');
+    const order = [];
+    const oldShareInfo = pan.shareInfo;
+    pan.shareInfo = async code => {
+      order.push(code);
+      if (code === 'pickcode2') throw Object.assign(new Error('分享链接不存在或已被取消'), { errno: 4100010, dead: true });
+      return { title: '指定转存片', fileCount: 1, list: [{}] };
+    };
+    const sub3 = db.createSubscription(t3.id);
+    await pipeline.processSubscription(t3.id, 'http://127.0.0.1:3200', { preferredResourceId: picked.id });
+    pan.shareInfo = oldShareInfo;
+    assert.deepStrictEqual(order, ['pickcode2', 'bestcode'], '指定资源应先试，坏链后换最佳');
+    const after3 = db.getSubscription(t3.id);
+    assert.strictEqual(after3.status, 'done');
+    assert.ok(after3.detail.currentVersion && after3.detail.currentVersion.quality === '2160p');
+    strm.removeStrmFiles(t3.id);
+    db.deleteSubscription(sub3.id);
+    db.db.prepare('DELETE FROM resources WHERE title_id=?').run(t3.id);
+    db.db.prepare('DELETE FROM titles WHERE id=?').run(t3.id);
+  });
+
+  console.log('整理预览（mock 待整理目录）');
+  await okAsync('预览生成计划且不移动文件', async () => {
+    const t4 = { id: 'movie:999004', tmdbId: 999004, mediaType: 'movie', title: '预览片', year: 2023, extra: { genreIds: [18], originalLanguage: 'zh' } };
+    db.upsertTitle(t4);
+    const sub4 = db.createSubscription(t4.id);
+    const oldListDir = pan.listDir, oldListRecursive = pan.listRecursive;
+    pan.listDir = async cid => cid === '200'
+      ? { count: 1, list: [{ id: 'workdir', name: 'sub-' + sub4.id, isDir: true }] }
+      : { count: 0, list: [] };
+    pan.listRecursive = async () => [{ id: 'vf1', name: '预览片.2023.1080p.mkv', size: 4000, pickcode: 'pc9', isDir: false }];
+    const preview = await pipeline.previewPending();
+    pan.listDir = oldListDir; pan.listRecursive = oldListRecursive;
+    assert.strictEqual(preview.items.length, 1);
+    assert.strictEqual(preview.items[0].confidence, 'high');
+    assert.ok(preview.items[0].actions[0].relDir.includes('华语电影'));
+    assert.ok(preview.items[0].categoryReason.includes('华语电影'));
+    assert.strictEqual(preview.items[0].categoryPath, '电影/华语电影');
+    assert.strictEqual(preview.items[0].categoryWillCreate, true, '分类目录不存在时预览应标注将自动创建');
+    assert.strictEqual(preview.items[0].actions[0].categoryWillCreate, true);
+    db.deleteSubscription(sub4.id);
+    db.db.prepare('DELETE FROM titles WHERE id=?').run(t4.id);
+  });
+
+  console.log('二级分类目录自动创建（mock 115）');
+  ok('分类目录清单来自 YAML 规则 + 兜底分类', () => {
+    const paths = organize.categoryPaths();
+    for (const p of ['电影/动画电影', '电影/华语电影', '电影/外语电影', '电视剧/国产剧', '电视剧/欧美剧', '电视剧/日韩剧', '电视剧/国漫', '电视剧/日番', '电视剧/综艺', '电视剧/纪录片', '电视剧/其它']) {
+      assert.ok(paths.includes(p), '应包含 ' + p);
+    }
+    assert.strictEqual(new Set(paths).size, paths.length, '分类路径应去重');
+  });
+  await okAsync('按规则建齐分类目录并缓存 cid，复用不重复建', async () => {
+    config.save({ categoryCids: {} });
+    const made = new Set();
+    const oldEnsure = pan.ensureDir;
+    let ensureCalls = 0;
+    const idByPath = new Map(); let seq = 2000;
+    pan.ensureDir = async (pid, name) => {
+      ensureCalls++;
+      const key = pid + '/' + name;
+      if (!idByPath.has(key)) idByPath.set(key, String(++seq));
+      const id = idByPath.get(key);
+      const created = !made.has(id);
+      made.add(id);
+      return { id, created };
+    };
+    try {
+      const first = await pipeline.ensureAllCategoryDirs('300');
+      assert.ok(first.created.includes('电影/华语电影') && first.created.includes('电视剧/国产剧'), '首次应新建分类目录');
+      assert.ok(/^\d+$/.test(config.get().categoryCids['电影/华语电影'] || ''), 'cid 应缓存进配置');
+      const callsAfterFirst = ensureCalls;
+      const second = await pipeline.ensureAllCategoryDirs('300');
+      assert.strictEqual(second.created.length, 0, '已建目录不应重复创建');
+      assert.strictEqual(ensureCalls, callsAfterFirst, '缓存命中时不应再调 115');
+      const one = await pipeline.ensureCategoryPath('300', '电影/华语电影');
+      assert.strictEqual(one.id, config.get().categoryCids['电影/华语电影']);
+      assert.strictEqual(one.created.length, 0);
+    } finally { pan.ensureDir = oldEnsure; }
+  });
+  await okAsync('分类目录创建失败抛明确错误', async () => {
+    const oldEnsure = pan.ensureDir;
+    pan.ensureDir = async () => { throw new Error('网盘接口异常'); };
+    try {
+      await assert.rejects(() => pipeline.ensureCategoryPath('999', '电影/华语电影'), /创建分类目录失败：媒体库\/电影\/华语电影/);
+      await assert.rejects(() => pipeline.ensureAllCategoryDirs('999'), /二级分类目录自动创建失败/);
+    } finally { pan.ensureDir = oldEnsure; }
+  });
+
+  console.log('后台权限（未登录 401）');
+  await okAsync('未登录访问订阅/设置/资源/整理/扫码接口均 401，登录后 200', async () => {
+    const server = require('./server');
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const base = 'http://127.0.0.1:' + server.address().port;
+    try {
+      for (const path of ['/api/subscriptions', '/api/settings', '/api/title/movie/1/resources', '/api/organize/preview', '/api/pan115/qr/apps', '/api/pan115/accounts', '/api/logs', '/api/logs/export']) {
+        const r = await fetch(base + path);
+        assert.strictEqual(r.status, 401, path + ' 未登录应 401，实际 ' + r.status);
+      }
+      const sub = await fetch(base + '/api/subscribe', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      assert.strictEqual(sub.status, 401);
+      const login = await fetch(base + '/api/login', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: config.get().adminPassword })
+      });
+      assert.strictEqual(login.status, 200);
+      const cookie = login.headers.get('set-cookie').split(';')[0];
+      const okRes = await fetch(base + '/api/subscriptions', { headers: { Cookie: cookie } });
+      assert.strictEqual(okRes.status, 200);
+      const settings = await (await fetch(base + '/api/settings', { headers: { Cookie: cookie } })).json();
+      assert.ok(!JSON.stringify(settings).includes(config.get().pan115Cookie || '不存在的串'), '设置接口不得下发 Cookie 原文');
+    } finally {
+      await new Promise(r => server.close(r));
+    }
+  });
+
+  console.log('配置补齐（校验/脱敏/恢复默认/首页接口）');
+  ok('分类 YAML 解析与校验', () => {
+    const rules = config.parseCategoryYaml(config.DEFAULT_CATEGORY_YAML);
+    assert.ok(rules.length >= 10);
+    assert.throws(() => config.parseCategoryYaml('- match: type=book\n  category: x'));
+    assert.throws(() => config.parseCategoryYaml('- match: type=movie'));
+    assert.strictEqual(organize.categoryFor({ mediaType: 'movie', extra: { genreIds: [16], originalLanguage: 'en' }, genres: [] })[1], '动画电影');
+  });
+  ok('配置校验拦截非法值', () => {
+    assert.ok(config.validatePatch({ tmdbLanguage: '中文' }));
+    assert.ok(config.validatePatch({ dirCids: { root: 'abc' } }));
+    assert.ok(config.validatePatch({ organize: { namingTemplate: '{foo}' } }));
+    assert.ok(config.validatePatch({ network: { proxy: 'not-a-url' } }));
+    assert.strictEqual(config.validatePatch({ siteName: '测试站', wash: { sizeStrategy: 'smaller' } }), null);
+  });
+  ok('TG 频道启用开关与旧格式兼容', () => {
+    const list = config.normalizeChannels(['oldchan', { name: '@newchan', enabled: false }, { name: 'oldchan' }]);
+    assert.deepStrictEqual(list, [{ name: 'oldchan', enabled: true }, { name: 'newchan', enabled: false }]);
+  });
+  ok('命名模板与 Season 目录', () => {
+    assert.strictEqual(organize.applyTemplate('{title}.{year}.{quality}', { title: '片', year: 2024, quality: '2160p' }), '片.2024.2160p');
+    assert.strictEqual(organize.seasonDirName(3), 'Season 03');
+  });
+  ok('洗版同级保留先到开关', () => {
+    assert.strictEqual(pipeline.washDecision({ currentScore: 100, candidateScore: 100, enabled: true, keepEarlierOnTie: true }).wash, false);
+    assert.strictEqual(pipeline.washDecision({ currentScore: 100, candidateScore: 100, enabled: true, keepEarlierOnTie: false }).wash, true);
+  });
+  await okAsync('设置保存/脱敏/恢复默认 + 首页接口', async () => {
+    const server = require('./server');
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const base = 'http://127.0.0.1:' + server.address().port;
+    const savedSite = config.get().siteName;
+    const savedChannels = config.get().tgChannels;
+    try {
+      const login = await fetch(base + '/api/login', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: config.get().adminPassword })
+      });
+      const cookie = login.headers.get('set-cookie').split(';')[0];
+      const H = { Cookie: cookie, 'Content-Type': 'application/json' };
+      let r = await fetch(base + '/api/settings', { method: 'POST', headers: H, body: JSON.stringify({ siteName: '自检站名', wash: { enabled: false } }) });
+      assert.strictEqual(r.status, 200);
+      assert.strictEqual(config.get().siteName, '自检站名');
+      assert.strictEqual(config.get().wash.enabled, false);
+      r = await fetch(base + '/api/settings', { method: 'POST', headers: H, body: JSON.stringify({ tmdbLanguage: '中文' }) });
+      assert.strictEqual(r.status, 400, '非法语言应被校验拦截');
+      const settings = await (await fetch(base + '/api/settings', { headers: H })).json();
+      const dump = JSON.stringify(settings);
+      for (const secret of [config.get().tmdbApiKey, config.get().pan115Cookie, config.get().adminPassword]) {
+        if (secret) assert.ok(!dump.includes(secret), '设置接口不得下发凭据原文');
+      }
+      assert.ok(settings.settings.organize.categoryYaml.includes('动画电影'));
+      assert.ok(settings.settings.network && settings.settings.strm && settings.settings.homeSections);
+      const site = await (await fetch(base + '/api/site')).json();
+      assert.strictEqual(site.siteName, '自检站名');
+      r = await fetch(base + '/api/settings/reset', { method: 'POST', headers: H });
+      assert.strictEqual(r.status, 200);
+      assert.strictEqual(config.get().wash.enabled, true, '恢复默认后洗版应开启');
+      assert.ok(config.get().adminPassword, '恢复默认保留管理员密码');
+      assert.ok(config.get().tmdbApiKey || config.get().tmdbReadToken, '恢复默认保留 TMDB 凭据');
+    } finally {
+      config.save({ siteName: savedSite, tgChannels: savedChannels, wash: { ...config.get().wash, enabled: true } });
+      await new Promise(r => server.close(r));
+    }
+  });
+
+
+  console.log('多维画质判定（洗版严谨化）');
+  ok('分辨率档位与像素/中文标注识别，不误判片名数字', () => {
+    const score = t => quality.parseQuality(t).compareScore;
+    assert.ok(score('片 2160p') > score('片 1440p'));
+    assert.ok(score('片 1440p') > score('片 1080p'));
+    assert.ok(score('片 1080p') > score('片 720p'));
+    assert.ok(score('片 3840x2160') === score('片 2160p'));
+    assert.ok(score('片 4K 超高清') === score('片 2160p'));
+    assert.ok(score('片 超清') === score('片 1080p'));
+    assert.strictEqual(quality.parseQuality('1917 决战时刻').detail.resolution.rank, 0, '片名年份数字不能冒充分辨率');
+    assert.strictEqual(quality.parseQuality('2160 号房间').detail.resolution.rank, 0, '裸数字不能冒充分辨率');
+  });
+  ok('HDR 档位：DV > HDR10+ > HDR10 > SDR，中文杜比视界识别', () => {
+    const score = t => quality.parseQuality(t).compareScore;
+    assert.ok(score('片 2160p 杜比视界') > score('片 2160p HDR10+'));
+    assert.ok(score('片 2160p HDR10+') > score('片 2160p HDR10'));
+    assert.ok(score('片 2160p HDR') > score('片 2160p'));
+    assert.ok(score('片.2160p.DV.WEB-DL') > score('片.2160p.HDR.WEB-DL'));
+  });
+  ok('片源档位：Remux/原盘 > BluRay/蓝光 > WEB-DL > WEBRip > HDTV > DVDRip', () => {
+    const score = t => quality.parseQuality(t).compareScore;
+    assert.ok(score('片 1080p 蓝光原盘') > score('片 1080p BluRay'));
+    assert.ok(score('片 1080p 蓝光') > score('片 1080p WEB-DL'));
+    assert.ok(score('片.1080p.WEB-DL') > score('片.1080p.WEBRip'));
+    assert.ok(score('片 1080p WEBRip') > score('片 1080p HDTV'));
+    assert.ok(score('片 1080p HDTV') > score('片 1080p DVDRip'));
+  });
+  ok('硬档位优先：分辨率先于 HDR/片源（默认顺序）', () => {
+    const a = quality.parseQuality('片 2160p WEBRip AAC').compareScore;
+    const b = quality.parseQuality('片 1080p REMUX DV Atmos 中字').compareScore;
+    assert.ok(a > b, '默认维度顺序下 2160p 应先于 1080p 全优');
+    const reordered = quality.parseQuality('片 1080p REMUX DV Atmos 中字', '', {
+      dimensions: [{ key: 'source' }, { key: 'resolution' }, { key: 'hdr' }, { key: 'codec' }, { key: 'audio' }, { key: 'fps' }, { key: 'subtitle' }]
+    }).compareScore;
+    const reorderedA = quality.parseQuality('片 2160p WEBRip AAC', '', {
+      dimensions: [{ key: 'source' }, { key: 'resolution' }, { key: 'hdr' }, { key: 'codec' }, { key: 'audio' }, { key: 'fps' }, { key: 'subtitle' }]
+    }).compareScore;
+    assert.ok(reordered > reorderedA, '维度顺序可调：片源优先时 Remux 应胜出');
+  });
+  ok('编码与体积：同体积 HEVC 优于 H.264，小体积 HEVC 不被体积误杀', () => {
+    const hevc = quality.parseQuality('片 1080p WEB-DL H.265', '6GB');
+    const h264 = quality.parseQuality('片 1080p WEB-DL H.264', '6GB');
+    assert.ok(hevc.compareScore > h264.compareScore);
+    assert.ok(quality.parseQuality('片 1080p WEB-DL AV1', '6GB').compareScore > hevc.compareScore);
+    // 6GB HEVC 的等效码率高于 8GB H.264：编码维度先比，HEVC 胜
+    assert.ok(hevc.compareScore > quality.parseQuality('片 1080p WEB-DL x264', '8GB').compareScore);
+  });
+  ok('音频/帧率/字幕维度与开关', () => {
+    const score = (t, w) => quality.parseQuality(t, '', w).compareScore;
+    assert.ok(score('片 1080p Atmos') > score('片 1080p TrueHD'));
+    assert.ok(score('片 1080p DTS-HD MA') > score('片 1080p DTS'));
+    assert.ok(score('片 1080p EAC3') > score('片 1080p AAC'));
+    assert.ok(score('片 1080p 60fps') > score('片 1080p'));
+    assert.ok(score('片 1080p 双语字幕') > score('片 1080p 中字'));
+    assert.ok(score('片 1080p 中字') > score('片 1080p'));
+    const noSub = { dimensions: quality.DIMENSION_KEYS.map(key => ({ key, enabled: key !== 'subtitle' })) };
+    assert.strictEqual(score('片 1080p 中字', noSub), score('片 1080p', noSub), '字幕加分关闭后中字不再加分');
+  });
+  ok('枪版识别与排除，.ts 容器不误判', () => {
+    assert.strictEqual(quality.parseQuality('片 2024 CAM 枪版').cam, true);
+    assert.strictEqual(quality.parseQuality('片.2024.HDTS').cam, true);
+    assert.strictEqual(quality.parseQuality('片.2024.1080p.WEB-DL.ts').cam, false, '.ts 扩展名不能误判枪版');
+    const cam = quality.parseQuality('片 2160p CAM');
+    const normal = quality.parseQuality('片 480p WEB-DL');
+    assert.ok(cam.compareScore < normal.compareScore, '排除枪版时枪版应排最后');
+    assert.strictEqual(cam.grade, '枪版');
+  });
+  ok('整包单集平均体积与版本标记', () => {
+    const pack = quality.parseQuality('剧 全24集 1080p WEB-DL', '48GB');
+    assert.strictEqual(pack.episodeCount, 24);
+    assert.ok(Math.abs(pack.avgSizeMB - 2048) < 1);
+    assert.strictEqual(quality.parseQuality('剧 S01E01-E12 1080p').episodeCount, 12);
+    assert.ok(quality.parseQuality('片 1080p PROPER').compareScore > quality.parseQuality('片 1080p').compareScore);
+    assert.ok(quality.parseQuality('片 1080p 导演剪辑版').compareScore > quality.parseQuality('片 1080p').compareScore);
+  });
+  ok('洗版严格更优：同档同分不洗，维度更优才洗', () => {
+    const cur = quality.parseQuality('片 1080p WEB-DL H.264', '10GB').compareScore;
+    const same = quality.parseQuality('片 1080p WEB-DL x264', '10.5GB').compareScore;
+    const better = quality.parseQuality('片 1080p WEB-DL DV H.265', '10GB').compareScore;
+    assert.strictEqual(pipeline.washDecision({ currentScore: cur, candidateScore: same, enabled: true }).wash, false);
+    assert.strictEqual(pipeline.washDecision({ currentScore: cur, candidateScore: better, enabled: true }).wash, true);
+  });
+  ok('洗版维度配置校验', () => {
+    assert.ok(config.validatePatch({ wash: { dimensions: [{ key: 'nope' }] } }));
+    assert.ok(config.validatePatch({ wash: { dimensions: [{ key: 'resolution' }, { key: 'resolution' }] } }));
+    assert.ok(config.validatePatch({ wash: { dimensions: quality.DIMENSION_KEYS.map(key => ({ key, enabled: false })) } }));
+    assert.strictEqual(config.validatePatch({ wash: { excludeCam: true, dimensions: [{ key: 'source' }, { key: 'resolution', enabled: false }] } }), null);
+    const normalized = config.normalizeWash({ qualityOrder: ['720p'], dimensions: [{ key: 'source' }] });
+    assert.ok(!('qualityOrder' in normalized), '旧画质优先级字段应被清除');
+    assert.strictEqual(normalized.dimensions.length, quality.DIMENSION_KEYS.length);
+    assert.strictEqual(normalized.dimensions[0].key, 'source');
+  });
+
+  console.log('115 多端简化（只为同时在线）');
+  ok('账号无用途/默认端字段，自动选端按在线与最近验证排序', () => {
+    const cleaned = config.sanitizeAccount({ id: 'a1', app: 'tv', label: 'TV', cookie: 'UID=x', purpose: 'play', isDefaultPlay: true, online: true, lastSeenAt: 100 });
+    assert.ok(!('purpose' in cleaned) && !('isDefaultPlay' in cleaned));
+    const order = config.orderPan115Accounts([
+      { id: 'dead', online: false, lastSeenAt: 9999, createdAt: 9 },
+      { id: 'old', online: true, lastSeenAt: 100, createdAt: 1 },
+      { id: 'fresh', online: true, lastSeenAt: 500, createdAt: 2 },
+      { id: 'unknown', online: null, lastSeenAt: 0, createdAt: 3 }
+    ]).map(a => a.id);
+    assert.deepStrictEqual(order, ['fresh', 'old', 'unknown', 'dead']);
+    const masked = config.masked();
+    for (const a of masked.pan115Accounts) {
+      assert.ok(!('purpose' in a) && !('isDefaultTransfer' in a) && !('isDefaultPlay' in a), '账号下发不得含用途/默认端');
+      assert.ok('online' in a && 'lastSeenAt' in a && 'createdAt' in a);
+    }
+    assert.ok(!JSON.stringify(masked.wash).includes('qualityOrder'), '洗版配置不得再下发旧画质优先级');
+    assert.ok(Array.isArray(masked.wash.dimensions) && masked.wash.dimensionMeta.length === quality.DIMENSION_KEYS.length);
+    assert.ok(!('dailyTransferLimit' in masked) && !('dailyTransferSizeGB' in masked) && !('transferStats' in masked),
+      '单日转存上限已移除，不得再下发');
+    assert.strictEqual(config.validatePatch({ dailyTransferLimit: 1, dailyTransferSizeGB: 1 }), null,
+      '旧单日上限字段残留应被忽略不报错');
+  });
+
+  console.log('日志系统（写入/过滤/脱敏）');
+  ok('日志写入与级别/模块/关键词过滤', () => {
+    logger.clear();
+    logger.info('transfer', '转存完成：《自检电影》');
+    logger.warn('subtitle', '字幕未补齐：缺凭据');
+    logger.error('pan115', '115 接口错误', new Error('模拟错误'));
+    assert.strictEqual(logger.query({}).list.length, 3);
+    assert.strictEqual(logger.query({ level: 'error' }).list.length, 1);
+    assert.strictEqual(logger.query({ module: 'subtitle' }).list[0].msg.includes('字幕'), true);
+    assert.strictEqual(logger.query({ keyword: '自检电影' }).list.length, 1);
+    assert.ok(logger.query({ level: 'error' }).list[0].detail.stack.includes('模拟错误'), '错误详情应含堆栈');
+    assert.ok(logger.exportText({}).includes('[转存]'));
+    const fs = require('fs');
+    assert.ok(fs.readdirSync(logger.getLogDir()).some(n => n.endsWith('.log')), '日志应按日落盘');
+  });
+  ok('日志脱敏：Cookie/Token/提取码/播放密钥不入日志', () => {
+    logger.info('system', '测试 UID=abc123; CID=def456; SEID=ghi789 提取码：xy12 password=secret99', {
+      cookie: 'UID=abc123', token: 'tok123', receiveCode: 'xy12', playKey: 'key123',
+      nested: { apiKey: 'ak123', note: 'Bearer abc.def.ghi' }
+    });
+    const dump = JSON.stringify(logger.query({ keyword: '测试' }).list) + logger.exportText({});
+    for (const secret of ['abc123', 'def456', 'ghi789', 'secret99', 'tok123', 'key123', 'ak123', 'abc.def.ghi']) {
+      assert.ok(!dump.includes(secret), '日志不得包含凭据：' + secret);
+    }
+  });
+
+  console.log('海报 / NFO 元数据');
+  ok('NFO 格式：电影/剧集/每集，含 tmdb/imdb/演职/类型', () => {
+    const movie = { title: '自检电影', originalTitle: 'Check Movie', year: 2024, overview: '简介<测试>', rating: 8.5,
+      tmdbId: 123, mediaType: 'movie', poster: 'https://image.tmdb.org/t/p/w500/p.jpg', backdrop: null,
+      genres: [{ name: '剧情' }], extra: { imdbId: 'tt1234567', cast: [{ name: '演员甲', role: '主角' }], directors: ['导演乙'], voteCount: 100 } };
+    const nfo = metadata.buildMovieNfo(movie);
+    assert.ok(nfo.includes('<movie>') && nfo.includes('<uniqueid type="tmdb" default="true">123</uniqueid>'));
+    assert.ok(nfo.includes('<uniqueid type="imdb">tt1234567</uniqueid>') && nfo.includes('<actor>') && nfo.includes('演员甲'));
+    assert.ok(nfo.includes('<genre>剧情</genre>') && nfo.includes('简介&lt;测试&gt;'), 'XML 必须转义');
+    const tvNfo = metadata.buildTvShowNfo({ ...movie, mediaType: 'tv', extra: { ...movie.extra, status: 'Returning Series', creators: ['编剧丙'] } });
+    assert.ok(tvNfo.includes('<tvshow>') && tvNfo.includes('<creator>编剧丙</creator>'));
+    const epNfo = metadata.buildEpisodeNfo(movie, { season: 1, episode: 2, name: '第二集', overview: '集简介', airDate: '2024-01-02' });
+    assert.ok(epNfo.includes('<episodedetails>') && epNfo.includes('<season>1</season>') && epNfo.includes('<episode>2</episode>'));
+  });
+  await okAsync('海报落盘（mock 图片）+ 已存在不覆盖 + 非图片拒绝', async () => {
+    const fs = require('fs'); const path = require('path'); const os = require('os');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pan115-poster-'));
+    const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 1), Buffer.from([0xff, 0xd9])]);
+    const url = 'data:image/jpeg;base64,' + jpeg.toString('base64');
+    const abs = path.join(dir, 'poster.jpg');
+    assert.strictEqual(await metadata.downloadImage(url, abs, false), 'done');
+    assert.ok(fs.existsSync(abs) && metadata.isImageBuffer(fs.readFileSync(abs)));
+    assert.strictEqual(await metadata.downloadImage(url, abs, false), 'exists');
+    await assert.rejects(() => metadata.downloadImage('data:text/plain;base64,' + Buffer.from('not image').toString('base64'), path.join(dir, 'x.jpg'), false), /不是图片/);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  await okAsync('ensureExtras：STRM 目录补 poster/movie.nfo，字幕无凭据明确降级', async () => {
+    const fs = require('fs'); const path = require('path');
+    const savedStrm = config.get().strm;
+    const savedSubtitle = config.get().subtitle;
+    config.save({
+      strm: { ...savedStrm, outputDir: 'strm-check-tmp', syncPoster: true, syncNfo: true, syncSubtitles: true, forceRefreshMetadata: false },
+      subtitle: { ...savedSubtitle, enabled: true, assrt: { enabled: true, token: '' }, opensubtitles: { enabled: true, apiKey: '', username: '', password: '' },
+        subhd: { enabled: false }, zimuku: { enabled: false }, subdl: { enabled: true, apiKey: '' },
+        subf2m: { enabled: false }, subtitlecat: { enabled: false } }
+    });
+    try {
+      const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 1), Buffer.from([0xff, 0xd9])]);
+      const title = { id: 'movie:999005', tmdbId: 999005, mediaType: 'movie', title: '补齐测试片', originalTitle: '', year: 2024,
+        poster: 'data:image/jpeg;base64,' + jpeg.toString('base64'), backdrop: null, overview: '简介', rating: 7,
+        genres: [{ name: '剧情' }], extra: { cast: [{ name: '演员甲', role: '主角' }], imdbId: 'tt0000001' } };
+      const relPath = '电影/华语电影/补齐测试片-2024-[tmdb=999005]/补齐测试片.2024.1080p.strm';
+      const abs = path.join(strm.strmRoot(), relPath);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, 'http://127.0.0.1/play/1?k=x\n');
+      const extras = await metadata.ensureExtras(title, [{ relPath, season: 0, episode: 0 }]);
+      assert.strictEqual(extras.poster, 'done');
+      assert.strictEqual(extras.nfo, 'done');
+      assert.strictEqual(extras.subtitle.state, 'no_source');
+      assert.ok(extras.subtitle.detail.includes('ASSRT') && extras.subtitle.detail.includes('OpenSubtitles'), '无凭据应明确提示缺什么');
+      assert.ok(fs.existsSync(path.join(path.dirname(abs), 'poster.jpg')));
+      const nfo = fs.readFileSync(path.join(path.dirname(abs), 'movie.nfo'), 'utf8');
+      assert.ok(nfo.includes('补齐测试片') && nfo.includes('999005'));
+    } finally {
+      config.save({ strm: savedStrm, subtitle: savedSubtitle });
+      fs.rmSync(path.join(__dirname, 'strm-check-tmp'), { recursive: true, force: true });
+    }
+  });
+
+  console.log('字幕（命名/季集匹配/解压/降级）');
+  ok('字幕命名与语言识别', () => {
+    assert.strictEqual(subtitle.subtitleFileName('a/b/片.2024.strm', 'srt', { language: 'chs' }), '片.2024.chs.srt');
+    assert.strictEqual(subtitle.subtitleFileName('a/剧.S01E02.strm', 'ass', { language: 'cht' }), '剧.S01E02.cht.ass');
+    assert.strictEqual(subtitle.detectLang('片.简体中文.srt'), 'chs');
+    assert.strictEqual(subtitle.detectLang('片.繁體.cht.ass'), 'cht');
+    assert.strictEqual(subtitle.detectLang('片.中英双语.srt'), 'bilingual');
+  });
+  ok('字幕季集匹配：精确集 > 整季包 > 错集', () => {
+    const sb = { language: 'chs', format: 'any', strictness: 'normal' };
+    const target = { title: '测试剧', originalTitle: '', year: 2025, season: 1, episode: 2 };
+    const exact = subtitle.matchScore({ name: '测试剧.S01E02.简体.srt' }, target, sb);
+    const pack = subtitle.matchScore({ name: '测试剧.第1季.全12集.简体.zip' }, target, sb);
+    const wrong = subtitle.matchScore({ name: '测试剧.S01E05.简体.srt' }, target, sb);
+    assert.ok(exact > pack && pack > wrong);
+    assert.ok(exact >= subtitle.threshold(sb) && wrong < subtitle.threshold(sb));
+  });
+  ok('字幕内容校验与 GBK 转码', () => {
+    const srt = Buffer.from('1\n00:00:01,000 --> 00:00:02,000\nHello\n');
+    assert.ok(subtitle.decodeSubtitle(srt, 'srt').includes('Hello'));
+    assert.strictEqual(subtitle.decodeSubtitle(Buffer.from('not a subtitle'), 'srt'), null);
+    const gbk = Buffer.concat([Buffer.from('1\n00:00:01,000 --> 00:00:02,000\n'), Buffer.from([0xd6, 0xd0, 0xce, 0xc4]), Buffer.from('\n')]);
+    assert.ok(subtitle.decodeSubtitle(gbk, 'srt').includes('中文'));
+    const ass = Buffer.from('[Script Info]\n[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,你好\n');
+    assert.ok(subtitle.decodeSubtitle(ass, 'ass').includes('你好'));
+  });
+  await okAsync('zip 字幕包零依赖解压并按集拆分', async () => {
+    const zlib = require('zlib');
+    const makeZip = files => {
+      const locals = [], centrals = [];
+      let offset = 0;
+      for (const f of files) {
+        const name = Buffer.from(f.name, 'utf8');
+        const data = Buffer.from(f.text, 'utf8');
+        const comp = zlib.deflateRawSync(data);
+        const local = Buffer.alloc(30);
+        local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4); local.writeUInt16LE(8, 8);
+        local.writeUInt32LE(comp.length, 18); local.writeUInt32LE(data.length, 22); local.writeUInt16LE(name.length, 26);
+        locals.push(local, name, comp);
+        const central = Buffer.alloc(46);
+        central.writeUInt32LE(0x02014b50, 0); central.writeUInt16LE(20, 4); central.writeUInt16LE(20, 6);
+        central.writeUInt16LE(8, 10); central.writeUInt32LE(comp.length, 20); central.writeUInt32LE(data.length, 24);
+        central.writeUInt16LE(name.length, 28); central.writeUInt32LE(offset, 42);
+        centrals.push(central, name);
+        offset += 30 + name.length + comp.length;
+      }
+      const centralSize = centrals.reduce((n, b) => n + b.length, 0);
+      const eocd = Buffer.alloc(22);
+      eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(files.length, 8); eocd.writeUInt16LE(files.length, 10);
+      eocd.writeUInt32LE(centralSize, 12); eocd.writeUInt32LE(offset, 16);
+      return Buffer.concat([...locals, ...centrals, eocd]);
+    };
+    const zip = makeZip([
+      { name: '测试剧.S01E01.简体.srt', text: '1\n00:00:01,000 --> 00:00:02,000\n第一集\n' },
+      { name: '测试剧.S01E02.简体.srt', text: '1\n00:00:01,000 --> 00:00:02,000\n第二集\n' },
+      { name: '说明.txt', text: 'ignore' }
+    ]);
+    const files = await subtitle.subtitleFilesFromBuffer(zip, 'subs.zip');
+    assert.strictEqual(files.length, 2);
+    assert.ok(files[1].text.includes('第二集'));
+    await assert.rejects(() => subtitle.subtitleFilesFromBuffer(Buffer.from('Rar!\\x1a\\x07\\x00'), 'x.rar'), /解压工具|无法/);
+  });
+  ok('字幕/日志配置校验与脱敏下发', () => {
+    assert.ok(config.validatePatch({ subtitle: { language: 'en' } }));
+    assert.ok(config.validatePatch({ log: { level: 'verbose' } }));
+    assert.ok(config.validatePatch({ log: { retentionDays: 0 } }));
+    assert.strictEqual(config.validatePatch({ subtitle: { language: 'cht', format: 'ass', strictness: 'strict' }, log: { level: 'warn', retentionDays: 30 } }), null);
+    const masked = config.masked();
+    assert.ok(masked.subtitle && masked.log, '设置应下发字幕与日志配置');
+    assert.ok(!('token' in masked.subtitle.assrt) && !('apiKey' in masked.subtitle.opensubtitles) && !('password' in masked.subtitle.opensubtitles),
+      '字幕凭据不得下发原文');
+    assert.ok(masked.subtitle.subhd && masked.subtitle.zimuku && masked.subtitle.subdl
+      && masked.subtitle.subf2m && masked.subtitle.subtitlecat, '设置应下发全部 7 个字幕渠道');
+    assert.ok(!('password' in masked.subtitle.subhd) && !('cookie' in masked.subtitle.subhd)
+      && !('cookie' in masked.subtitle.zimuku) && !('apiKey' in masked.subtitle.subdl),
+      '新渠道凭据不得下发原文');
+    assert.ok(config.validatePatch({ subtitle: { zimuku: { baseUrl: 'not-a-url' } } }), '字幕库站点地址应校验');
+    assert.strictEqual(masked.subtitle.rateLimitPerMinute, config.get().subtitle.rateLimitPerMinute, '设置应下发字幕配额');
+    assert.ok(config.validatePatch({ subtitle: { rateLimitPerMinute: 0 } }), '配额 0 应被校验拦截');
+    assert.strictEqual(config.validatePatch({ subtitle: { rateLimitPerMinute: 5 } }), null);
+  });
+  ok('ASSRT 返回解析：无结果 subs={} / fileid 变体 / filelist={} 不报错', () => {
+    // 实测样本（脱敏构造）：无结果时 subs 是空对象，曾导致 subs.map is not a function
+    assert.deepStrictEqual(
+      subtitle.parseAssrtSearch({ status: 0, sub: { result: 'succeed', subs: {}, action: 'search', keyword: '梦响年代 S01' } }), []);
+    const a = subtitle.parseAssrtSearch({ status: 0, sub: { subs: [
+      { id: 123, native_name: '测试剧.S01.简体.zip', videoname: '测试剧', lang: { desc: '简', langlist: { langchs: true } } },
+      { fileid: 456, sub_name: '测试电影国配特效字幕.zip', videoname: 'Test', m_langn: '简体', m_lang: 'chs' },
+      { sub_name: '无编号条目.zip' }
+    ] } });
+    assert.strictEqual(a.length, 2, '无 id/fileid 的条目应过滤');
+    assert.strictEqual(a[0].id, 123); assert.strictEqual(a[0].lang, 'chs');
+    assert.strictEqual(a[1].id, 456, 'fileid 变体应作为 id'); assert.strictEqual(a[1].name, '测试电影国配特效字幕.zip');
+    // 详情：单文件 filelist={}，地址在顶层 url
+    const urls = subtitle.parseAssrtDetail({ status: 0, sub: { subs: [
+      { id: 456, filename: '测试电影.zip', url: 'https://example.com/a.zip', filelist: {} }
+    ] } });
+    assert.deepStrictEqual(urls, [{ url: 'https://example.com/a.zip', name: '测试电影.zip' }]);
+    const urls2 = subtitle.parseAssrtDetail({ status: 0, sub: { subs: { 0: {
+      filelist: { 0: { f: 'a.srt', url: 'https://example.com/a.srt' } }
+    } } } });
+    assert.strictEqual(urls2.length, 1, '对象形态的 subs/filelist 应兼容');
+    assert.throws(() => subtitle.parseAssrtSearch({ status: 1, errmsg: 'token 无效' }), /ASSRT 搜索失败：token 无效/);
+    assert.throws(() => subtitle.parseAssrtSearch(null), /返回无法解析/);
+    assert.throws(() => subtitle.parseAssrtSearch({ status: 0, sub: { subs: 'oops' } }), /返回结构异常/);
+    // OpenSubtitles 防御：data 缺失/对象形态
+    assert.deepStrictEqual(subtitle.parseOsSearch({}), []);
+    assert.strictEqual(subtitle.parseOsSearch({ data: [{ id: '1', attributes: { release: 'X.chs', language: 'zh-cn', files: { file_id: 9, file_name: 'x.srt' } } }] })[0].id, 9);
+    assert.throws(() => subtitle.parseOsSearch(null), /返回无法解析/);
+  });
+  ok('新字幕渠道解析：SubDL/Subf2m/SubtitleCat/SubHD/字幕库样本', () => {
+    // SubDL：整季包 + 双语识别；无 status 报错
+    const dl = subtitle.parseSubdlSearch({ status: true, results: [{ name: 'Test Show', year: 2025 }],
+      subtitles: [{ url: '/subtitle/1.zip', name: 'Test.Show.S01.chs&eng.zip',
+        release_name: 'Test.Show.S01.1080p.WEB-DL', season: 1, full_season: 1 }] }, 'ZH');
+    assert.strictEqual(dl.length, 1);
+    assert.strictEqual(dl[0].lang, 'bilingual');
+    assert.ok(dl[0].name.includes('S01') && dl[0].name.includes('全集'));
+    assert.throws(() => subtitle.parseSubdlSearch({ status: false, message: 'invalid api key' }, 'ZH'), /SubDL 搜索失败/);
+    // Subf2m：条目 + 语言 slug 过滤（英文丢弃、简中保留）
+    const entries = subtitle.parseSubf2mEntries(
+      '<div class="title"> <a href="/subtitles/test-movie">Test Movie (2024) </a> </div>');
+    assert.deepStrictEqual(entries, [{ path: '/subtitles/test-movie', title: 'Test Movie', year: 2024 }]);
+    const items = subtitle.parseSubf2mItems(
+      "<li class='item'><a href='/subtitles/test-movie/chinese-bg-code/123'>x</a>"
+      + "<ul class='scrolllist'><li>Test.Movie.2024.1080p.BluRay</li></ul></li>"
+      + "<li class='item'><a href='/subtitles/test-movie/english/456'>y</a></li>",
+      entries[0], { season: null });
+    assert.strictEqual(items.length, 1);
+    assert.strictEqual(items[0].lang, 'chs'); assert.strictEqual(items[0].id, '123');
+    assert.throws(() => subtitle.parseSubf2mEntries('<title>Just a moment...</title>'), /Cloudflare/);
+    // SubtitleCat：搜索条目 + 详情只保留中文 SRT
+    const sc = subtitle.parseSubtitleCatSearch(
+      '<a href="subs/999/Test-Movie.html">Test Movie (2024)</a>');
+    assert.strictEqual(sc.length, 1); assert.strictEqual(sc[0].id, '999');
+    const scd = subtitle.parseSubtitleCatDetail(
+      '<a href="/subs/999/Test-Movie-zh-cn.srt">简</a><a href="/subs/999/Test-Movie-en.srt">英</a>'
+      + '<a href="/subs/999/Test-Movie-zh-tw.srt">繁</a>', sc[0]);
+    assert.strictEqual(scd.length, 2);
+    assert.strictEqual(scd[0].lang, 'chs'); assert.strictEqual(scd[1].lang, 'cht');
+    // SubHD：卡片解析语言/格式；CF 页报错
+    const hd = subtitle.parseSubhdCards(
+      "<a class=\"link-dark align-middle\" href='/a/AbC123'>测试剧 第一季</a>"
+      + '<div class="view-text text-secondary"><a>Test.Show.S01E02.1080p.WEB-DL</a></div>'
+      + '<div class="text-truncate py-2 f11"><span class="p-1 fw-bold">简体</span>'
+      + '<span class="p-1 fw-bold">双语</span><span class="p-1 text-secondary">ass</span></div>');
+    assert.strictEqual(hd.length, 1);
+    assert.strictEqual(hd[0].id, 'AbC123'); assert.strictEqual(hd[0].lang, 'bilingual');
+    assert.strictEqual(hd[0].ext, 'ass');
+    assert.throws(() => subtitle.parseSubhdCards('<html>Just a moment... cf-chl</html>'), /Cloudflare/);
+    // 字幕库：搜索详情链接 + 详情下载链接/语言
+    const zm = subtitle.parseZimukuSearch('<a href="/detail/123.html">测试电影字幕</a>');
+    assert.strictEqual(zm.length, 1);
+    const zmd = subtitle.parseZimukuDetail(
+      '<div>简体中文 ass <a href="/dld/456.html">下载</a> 测试电影.2024.简体.ass</div>',
+      'https://zimuku.org/detail/123.html', '测试电影');
+    assert.strictEqual(zmd.length, 1);
+    assert.strictEqual(zmd[0].lang, 'chs'); assert.strictEqual(zmd[0].ext, 'ass');
+    assert.ok(zmd[0].download.href.endsWith('/dld/456.html'));
+  });
+  await okAsync('字幕配额限速：滑动窗口超限排队等待', async () => {
+    let t = 0; const waits = [];
+    const limiter = subtitle.createRateLimiter({
+      windowMs: 60000, now: () => t,
+      sleepFn: async ms => { waits.push(ms); t += ms; },
+      onWait: w => waits.push('wait:' + w.used + '/' + w.limit)
+    });
+    for (let i = 0; i < 5; i++) {
+      const r = await limiter.acquire('assrt', 5, 'ASSRT 搜索');
+      assert.strictEqual(r.used, i + 1); assert.strictEqual(r.waitedMs, 0);
+    }
+    const sixth = await limiter.acquire('assrt', 5, 'ASSRT 搜索'); // 第 6 次应排队到窗口滑过
+    assert.ok(sixth.waitedMs >= 60000, '超限应等待约 60 秒，实际 ' + sixth.waitedMs);
+    assert.strictEqual(sixth.used, 1);
+    assert.ok(waits.includes('wait:5/5'), '排队应有回调记录');
+    const other = await limiter.acquire('opensubtitles', 5, 'OS 搜索'); // 不同源独立窗口
+    assert.strictEqual(other.waitedMs, 0);
+    assert.strictEqual(subtitle.rateLimitPerMinute(), config.get().subtitle.rateLimitPerMinute || 5);
+  });
+
+
+  console.log('资源识别分组（一集一链接合并）');
+  const resourceGroup = require('./resource-group');
+  ok('同来源同规格单集合并、缺集识别、整包不合并', () => {
+    const title = { mediaType: 'tv', title: '云初令' };
+    const list = [5, 7, 8, 10].map(e => ({
+      id: e, name: '云初令 (2026) S01E' + String(e).padStart(2, '0') + ' 4K WEB-DL DDP 5 1',
+      sizeText: '1.2GB', source: 'TG·QukanMovie', shareCode: 'ep' + e, score: 54
+    }));
+    list.push({ id: 99, name: '云初令 (2026) 全24集 1080p WEB-DL', sizeText: '30GB', source: 'TG·x', shareCode: 'pack1', score: 40 });
+    list.push({ id: 100, name: '云初令 (2026) S01E05 1080p WEB-DL', sizeText: '0.8GB', source: 'TG·QukanMovie', shareCode: 'ep5b', score: 40 });
+    const groups = resourceGroup.groupResources(list, title);
+    const eps = groups.find(g => g.kind === 'episodes' && g.items.length === 4);
+    assert.ok(eps, '4 条单集应合并为一组');
+    assert.deepStrictEqual(eps.episodes, [5, 7, 8, 10]);
+    assert.deepStrictEqual(eps.missing, [6, 9], '缺集应识别');
+    assert.strictEqual(eps.label, 'S01 共 4 集');
+    assert.ok(Math.abs(eps.totalSizeMB - 4 * 1.2 * 1024) < 1, '总体积应汇总');
+    const pack = groups.find(g => g.kind === 'pack');
+    assert.ok(pack && pack.items.length === 1 && pack.episodeCount === 24, '整包保持单条');
+    assert.strictEqual(groups[0].kind, 'pack', '整包优先排序');
+    const other = groups.find(g => g.kind === 'episodes' && g.items.length === 1);
+    assert.ok(other, '不同规格单集不并入同组');
+  });
+  ok('电影不误合并、自动选最佳优先整包其次集数最全', () => {
+    const movieGroups = resourceGroup.groupResources([
+      { id: 1, name: '片 2024 2160p WEB-DL', source: 'TG·a', shareCode: 'm1' },
+      { id: 2, name: '片 2024 2160p WEB-DL', source: 'TG·a', shareCode: 'm2' }
+    ], { mediaType: 'movie', title: '片' });
+    assert.strictEqual(movieGroups.length, 2, '电影各自单条');
+    const title = { mediaType: 'tv', title: '剧' };
+    const eps = [1, 2, 3].map(e => ({ id: e, name: '剧 S01E0' + e + ' 2160p WEB-DL', sizeText: '2GB', source: 'TG·a', shareCode: 'e' + e }));
+    const pickedEps = resourceGroup.pickBestGroup(eps, title);
+    assert.deepStrictEqual(pickedEps.resourceIds, [1, 2, 3], '无整包时选集数最全单集组');
+    const withPack = [...eps, { id: 9, name: '剧 全3集 1080p WEB-DL', sizeText: '6GB', source: 'TG·b', shareCode: 'p9' }];
+    assert.deepStrictEqual(resourceGroup.pickBestGroup(withPack, title).resourceIds, [9], '有整包优先整包');
+  });
+  await okAsync('一键全部转存 mock：多集落位同一 Season、坏链换同集、幂等跳过已入库', async () => {
+    const t = { id: 'tv:999010', tmdbId: 999010, mediaType: 'tv', title: '分组剧', year: 2026, poster: null, backdrop: null, overview: '简介', rating: 8, genres: [], seasons: [{ season: 1, episodes: 3 }], extra: { genreIds: [18], originalLanguage: 'zh', cast: [], imdbId: '' } };
+    const stale = db.getSubscription(t.id);
+    if (stale) db.deleteSubscription(stale.id);
+    strm.removeStrmFiles(t.id);
+    db.db.prepare('DELETE FROM resources WHERE title_id=?').run(t.id);
+    db.upsertTitle(t);
+    db.upsertResources(t.id, [
+      { panType: '115', url: 'https://115.com/s/grpE1', shareCode: 'grpE1', receiveCode: '', name: '分组剧 (2026) S01E01 4K WEB-DL DDP 5 1', sizeText: '1.2GB', source: 'TG·QukanMovie' },
+      { panType: '115', url: 'https://115.com/s/grpE2bad', shareCode: 'grpE2bad', receiveCode: '', name: '分组剧 (2026) S01E02 4K WEB-DL DDP 5 1', sizeText: '1.2GB', source: 'TG·QukanMovie' },
+      { panType: '115', url: 'https://115.com/s/grpE3', shareCode: 'grpE3', receiveCode: '', name: '分组剧 (2026) S01E03 4K WEB-DL DDP 5 1', sizeText: '1.2GB', source: 'TG·QukanMovie' },
+      { panType: '115', url: 'https://115.com/s/grpE2alt', shareCode: 'grpE2alt', receiveCode: '', name: '分组剧 (2026) S01E02 1080p WEB-DL', sizeText: '0.8GB', source: 'TG·other' }
+    ]);
+    const ids = db.listResources(t.id).filter(r => r.source === 'TG·QukanMovie').map(r => r.id);
+    assert.strictEqual(ids.length, 3);
+    const keep = { shareInfo: pan.shareInfo, shareList: pan.shareList, shareReceive: pan.shareReceive, listRecursive: pan.listRecursive };
+    const received = [];
+    const workFiles = new Map();
+    pan.shareInfo = async code => {
+      if (code === 'grpE2bad') throw Object.assign(new Error('分享提取码错误'), { errno: 4100008, dead: true });
+      return { title: '分组剧', fileCount: 1, list: [{}] };
+    };
+    pan.shareList = async code => {
+      if (code === 'grpE2bad') throw Object.assign(new Error('分享提取码错误'), { errno: 4100008, dead: true });
+      return { count: 1, list: [{ id: 'sf-' + code, name: code + '.mkv', isDir: false }] };
+    };
+    pan.shareReceive = async (code, rc, fileIds, workDirId) => {
+      received.push(code);
+      const ep = code === 'grpE1' ? 'E01' : code === 'grpE3' ? 'E03' : 'E02';
+      workFiles.set(workDirId, [{ id: 'file-' + code, name: '分组剧.S01' + ep + '.2160p.WEB-DL.mkv', size: 1200, pickcode: 'pk-' + code, isDir: false }]);
+      return { ok: true };
+    };
+    pan.listRecursive = async dirId => workFiles.get(dirId) || [];
+    try {
+      const sub = db.createSubscription(t.id);
+      await pipeline.processSubscription(t.id, 'http://127.0.0.1:3200', { preferredResourceIds: ids });
+      const after = db.getSubscription(t.id);
+      assert.strictEqual(after.status, 'done', JSON.stringify(after.detail.events));
+      assert.ok(received.includes('grpE1') && received.includes('grpE3') && received.includes('grpE2alt'), '坏链 E02 应换同集备选: ' + received.join(','));
+      assert.ok(db.listResources(t.id).find(r => r.shareCode === 'grpE2bad').dead, '坏链应标记');
+      const strms = db.listStrmFiles(t.id);
+      assert.strictEqual(strms.length, 3, '应生成 3 个 STRM');
+      assert.ok(strms.every(f => f.relPath.includes('Season 01')), '全部落位同一 Season 目录');
+      assert.deepStrictEqual(strms.map(f => f.episode).sort(), [1, 2, 3]);
+      assert.deepStrictEqual(after.detail.missingEpisodes, []);
+      // 幂等：再次一键全部转存不重复转存
+      const before = received.length;
+      await pipeline.processSubscription(t.id, 'http://127.0.0.1:3200', { preferredResourceIds: ids });
+      assert.strictEqual(received.length, before, '已入库集不应重复转存');
+      assert.strictEqual(db.listStrmFiles(t.id).length, 3);
+      db.deleteSubscription(sub.id);
+    } finally {
+      Object.assign(pan, keep);
+      strm.removeStrmFiles(t.id);
+      db.db.prepare('DELETE FROM resources WHERE title_id=?').run(t.id);
+      db.db.prepare('DELETE FROM titles WHERE id=?').run(t.id);
+    }
+  });
+
+  console.log('全流程优化（订阅卡片/幂等/恢复）');
+  ok('订阅卡片：红框摘要/动态已删，STRM 列表保留', () => {
+    const appJs = require('fs').readFileSync(require('path').join(__dirname, 'public', 'app.js'), 'utf8');
+    assert.ok(appJs.includes('strm-list'), '应恢复 STRM 文件列表');
+    assert.ok(!appJs.includes('extras-line'), '红框摘要框不应回退');
+    const subsSection = appJs.slice(appJs.indexOf('async function renderSubs'), appJs.indexOf('/* ---------------- 整理'));
+    assert.ok(!subsSection.includes('detail.events') && !subsSection.includes('d.events.map'), '动态行不应显示');
+  });
+  ok('STRM 同路径重复生成只更新不新增', () => {
+    const t = { id: 'movie:999099', tmdbId: 999099, mediaType: 'movie', title: '去重测试', year: 2024, extra: {} };
+    db.upsertTitle(t);
+    const a = db.addStrmFile({ titleId: t.id, fileId: '1', relPath: '电影/去重测试.strm', playKey: 'k1', fileName: 'a.mkv' });
+    const b = db.addStrmFile({ titleId: t.id, fileId: '2', relPath: '电影/去重测试.strm', playKey: 'k2', fileName: 'b.mkv' });
+    assert.strictEqual(a, b);
+    assert.strictEqual(db.listStrmFiles(t.id).length, 1);
+    assert.strictEqual(db.listStrmFiles(t.id)[0].fileId, '2');
+    db.deleteStrmFiles(t.id);
+    db.db.prepare('DELETE FROM titles WHERE id=?').run(t.id);
+  });
+  await okAsync('转存幂等：待整理已有文件复用不重复转存，工作目录按候选隔离', async () => {
+    const keep = { shareInfo: pan.shareInfo, shareList: pan.shareList, shareReceive: pan.shareReceive, ensureDir: pan.ensureDir, listRecursive: pan.listRecursive };
+    let receives = 0; const dirs = [];
+    pan.shareInfo = async () => ({ title: 'x', fileCount: 1, list: [{}] });
+    pan.shareList = async () => ({ count: 1, list: [{ id: 's1' }] });
+    pan.shareReceive = async () => { receives++; };
+    pan.ensureDir = async (pid, name) => { dirs.push(name); return { id: 'wd1', created: false }; };
+    pan.listRecursive = async () => [{ id: 'f1', name: '片.2024.1080p.mkv', isDir: false }];
+    try {
+      const r = await pipeline.transferCandidate({ id: 42, shareCode: 'abc', receiveCode: '' }, 'pending1', 7);
+      assert.strictEqual(receives, 0, '已有文件不应重复转存');
+      assert.strictEqual(r.reused, true);
+      assert.deepStrictEqual(dirs, ['sub-7-42']);
+    } finally { Object.assign(pan, keep); }
+  });
+  ok('重启恢复入口存在', () => assert.strictEqual(typeof pipeline.resumeOnStartup, 'function'));
+  ok('前端 app.js 语法正确', () => new (require('vm').Script)(
+    require('fs').readFileSync(require('path').join(__dirname, 'public/app.js'), 'utf8')));
+  ok('ArtPlayer vendor 文件存在且语法正确', () => {
+    const fs = require('fs'); const path = require('path');
+    const vendor = path.join(__dirname, 'public/vendor/artplayer.js');
+    assert.ok(fs.existsSync(vendor) && fs.statSync(vendor).size > 50000);
+    assert.ok(fs.existsSync(path.join(__dirname, 'public/vendor/LICENSE')));
+    new (require('vm').Script)(fs.readFileSync(vendor, 'utf8'));
+    assert.ok(require('./update').FILES.includes('public/vendor/artplayer.js'));
+  });
+  ok('STRM 播放地址与字幕查找（路径穿越防护）', () => {
+    const fs = require('fs'); const path = require('path');
+    const dir = path.join(strm.strmRoot(), 'check-player');
+    fs.mkdirSync(dir, { recursive: true });
+    try {
+      fs.writeFileSync(path.join(dir, '测试片.S01E01.strm'), 'x');
+      fs.writeFileSync(path.join(dir, '测试片.S01E01.chs.srt'), '1\n00:00:01,000 --> 00:00:02,000\nhi\n');
+      fs.writeFileSync(path.join(dir, '测试片.S01E01.cht.ass'), '[Script Info]\n');
+      fs.writeFileSync(path.join(dir, '别的片.chs.srt'), 'x');
+      const pub = strm.publicStrmFile({ id: 42, fileName: '测试片.S01E01.mkv', relPath: 'check-player/测试片.S01E01.strm', playKey: 'testkey', season: 1, episode: 1 });
+      assert.strictEqual(pub.playUrl, '/play/42?k=testkey');
+      assert.deepStrictEqual(pub.subtitle, { url: '/api/strm-subtitle?id=42&name=' + encodeURIComponent('测试片.S01E01.chs.srt'), type: 'srt', name: '测试片.S01E01.chs.srt' });
+      assert.strictEqual(pub.subtitles.length, 2, '多字幕全部列出');
+      assert.deepStrictEqual(pub.subtitles.map(x => x.type), ['srt', 'ass']);
+      assert.strictEqual(strm.findSubtitleFiles('../config.json').length, 0, '多字幕穿越路径不返回');
+      assert.strictEqual(strm.findSubtitleFile('../config.json'), null, '穿越路径不返回');
+      assert.strictEqual(strm.findSubtitleFile('check-player/../../config.json'), null);
+      assert.strictEqual(strm.findSubtitleFile('check-player/不存在.strm'), null);
+      // 接口鉴权：字幕与订阅接口都在 needAuth 名单内（未登录 401）
+      const serverSrc = fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8');
+      assert.ok(serverSrc.includes("pathname === '/api/strm-subtitle'"), '字幕接口已纳入鉴权');
+      assert.ok(serverSrc.includes("pathname.startsWith('/api/subscriptions')"), '订阅接口已鉴权，playUrl 不未登录下发');
+      assert.ok(serverSrc.includes("subs.find(x => x.name === wantName)"), '字幕按名选择须在同目录清单内，防穿越');
+      const appSrc = fs.readFileSync(path.join(__dirname, 'public/app.js'), 'utf8');
+      for (const marker of ['pan115-player-progress', 'pan115-player-prefs', 'player-auto-next', 'video:ended', 'resumeAt', 'sortPlaylist']) {
+        assert.ok(appSrc.includes(marker), '播放器完善逻辑存在：' + marker);
+      }
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  console.log('坏链复核 / 临时失败重试 / 换链（mock 115）');
+  process.env.PAN115_RETRY_DELAYS_MS = '1,1';
+  process.env.PAN115_TRANSFER_SETTLE_MS = '1';
+  await okAsync('坏链复核：shareList 有文件夹不标 dead，空/确凿 errno 才标，复核网络失败不标', async () => {
+    const keep = pan.shareList;
+    const cand = { id: 1, shareCode: 'folderShare', receiveCode: 't58d' };
+    try {
+      pan.shareList = async () => ({ count: 1, list: [{ id: 'd1', name: '心诉 (2026)', isDir: true }] });
+      let v = await pipeline.verifyDead(cand, Object.assign(new Error('分享提取码错误'), { errno: 4100008, dead: true }));
+      assert.strictEqual(v.dead, false, '提取码错误但复核能列出文件夹 → 不是坏链');
+      v = await pipeline.verifyDead(cand, Object.assign(new Error('分享内无视频文件'), { dead: true }));
+      assert.strictEqual(v.dead, false, '无视频但顶层有文件夹 → 不是坏链');
+      pan.shareList = async () => ({ count: 0, list: [] });
+      v = await pipeline.verifyDead(cand, Object.assign(new Error('分享内无文件'), { dead: true }));
+      assert.strictEqual(v.dead, true, '复核顶层为空 → 确认坏链');
+      pan.shareList = async () => { throw Object.assign(new Error('115 网络请求失败'), { code: 'NETWORK' }); };
+      v = await pipeline.verifyDead(cand, Object.assign(new Error('分享提取码错误'), { errno: 4100008, dead: true }));
+      assert.strictEqual(v.dead, false, '复核网络失败 → 不标坏链');
+      pan.shareList = async () => { throw new Error('不应调用复核'); };
+      v = await pipeline.verifyDead(cand, Object.assign(new Error('分享链接不存在或已被取消'), { errno: 4100010, dead: true }));
+      assert.strictEqual(v.dead, true, '确凿 errno 直接坏链');
+      v = await pipeline.verifyDead(cand, Object.assign(new Error('115 请求超时'), { code: 'NETWORK' }));
+      assert.strictEqual(v.dead, false, '普通临时错误不是坏链');
+    } finally { pan.shareList = keep; }
+  });
+  await okAsync('只有一个资源临时失败 → 自动重试同一条并成功，不标坏链', async () => {
+    const t = { id: 'movie:999020', tmdbId: 999020, mediaType: 'movie', title: '单资源片', year: 2024, poster: null, backdrop: null, overview: '简介', rating: 8, genres: [], extra: { genreIds: [18], originalLanguage: 'zh', cast: [], imdbId: '' } };
+    const stale = db.getSubscription(t.id);
+    if (stale) db.deleteSubscription(stale.id);
+    strm.removeStrmFiles(t.id);
+    db.db.prepare('DELETE FROM resources WHERE title_id=?').run(t.id);
+    db.upsertTitle(t);
+    db.upsertResources(t.id, [
+      { panType: '115', url: 'https://115.com/s/onlyone', shareCode: 'onlyone', receiveCode: '', name: '单资源片 1080p', quality: '1080p', score: 300, source: 'TG·test' }
+    ]);
+    const keep = { shareInfo: pan.shareInfo, shareList: pan.shareList, shareReceive: pan.shareReceive, listRecursive: pan.listRecursive };
+    let infoCalls = 0;
+    const workFiles = new Map();
+    pan.shareInfo = async () => {
+      infoCalls++;
+      if (infoCalls < 3) throw Object.assign(new Error('115 网络请求失败'), { code: 'NETWORK' });
+      return { title: '单资源片', fileCount: 1, list: [{}] };
+    };
+    pan.shareList = async () => ({ count: 1, list: [{ id: 'sf1', name: '单资源片.2024.1080p.mkv', isDir: false }] });
+    pan.shareReceive = async (code, rc, ids, workDirId) => {
+      workFiles.set(workDirId, [{ id: 'file-only', name: '单资源片.2024.1080p.mkv', size: 5000, pickcode: 'pk1', isDir: false }]);
+      return { ok: true };
+    };
+    pan.listRecursive = async dirId => workFiles.get(dirId) || [];
+    try {
+      const sub = db.createSubscription(t.id);
+      await pipeline.processSubscription(t.id, 'http://127.0.0.1:3200');
+      const after = db.getSubscription(t.id);
+      assert.strictEqual(infoCalls, 3, '临时失败应重试同一条共 3 次，实际 ' + infoCalls);
+      assert.strictEqual(after.status, 'done', JSON.stringify(after.detail.events));
+      assert.strictEqual(db.listResources(t.id)[0].dead, false, '临时失败不应标坏链');
+      db.deleteSubscription(sub.id);
+    } finally {
+      Object.assign(pan, keep);
+      strm.removeStrmFiles(t.id);
+      db.db.prepare('DELETE FROM resources WHERE title_id=?').run(t.id);
+      db.db.prepare('DELETE FROM titles WHERE id=?').run(t.id);
+    }
+  });
+  await okAsync('非坏链失败重试后仍失败 → 换下一条候选并成功', async () => {
+    const t = { id: 'movie:999021', tmdbId: 999021, mediaType: 'movie', title: '换链片', year: 2024, poster: null, backdrop: null, overview: '简介', rating: 8, genres: [], extra: { genreIds: [18], originalLanguage: 'zh', cast: [], imdbId: '' } };
+    const stale = db.getSubscription(t.id);
+    if (stale) db.deleteSubscription(stale.id);
+    strm.removeStrmFiles(t.id);
+    db.db.prepare('DELETE FROM resources WHERE title_id=?').run(t.id);
+    db.upsertTitle(t);
+    db.upsertResources(t.id, [
+      { panType: '115', url: 'https://115.com/s/flaky1', shareCode: 'flaky1', receiveCode: '', name: '换链片 2160p', quality: '2160p', score: 500, source: 'TG·test' },
+      { panType: '115', url: 'https://115.com/s/stable1', shareCode: 'stable1', receiveCode: '', name: '换链片 1080p', quality: '1080p', score: 300, source: 'TG·test' }
+    ]);
+    const keep = { shareInfo: pan.shareInfo, shareList: pan.shareList, shareReceive: pan.shareReceive, listRecursive: pan.listRecursive };
+    const infoCalls = [];
+    const workFiles = new Map();
+    pan.shareInfo = async code => {
+      infoCalls.push(code);
+      if (code === 'flaky1') throw Object.assign(new Error('115 请求超时'), { code: 'NETWORK' });
+      return { title: '换链片', fileCount: 1, list: [{}] };
+    };
+    pan.shareList = async () => ({ count: 1, list: [{ id: 'sf2', name: '换链片.2024.1080p.mkv', isDir: false }] });
+    pan.shareReceive = async (code, rc, ids, workDirId) => {
+      workFiles.set(workDirId, [{ id: 'file-stable', name: '换链片.2024.1080p.mkv', size: 5000, pickcode: 'pk2', isDir: false }]);
+      return { ok: true };
+    };
+    pan.listRecursive = async dirId => workFiles.get(dirId) || [];
+    try {
+      const sub = db.createSubscription(t.id);
+      await pipeline.processSubscription(t.id, 'http://127.0.0.1:3200');
+      const after = db.getSubscription(t.id);
+      assert.strictEqual(after.status, 'done', JSON.stringify(after.detail.events));
+      assert.deepStrictEqual(infoCalls, ['flaky1', 'flaky1', 'flaky1', 'stable1'], '第一条重试 3 次后换下一条');
+      assert.strictEqual(db.listResources(t.id).find(r => r.shareCode === 'flaky1').dead, false, '临时失败不标坏链');
+      db.deleteSubscription(sub.id);
+    } finally {
+      Object.assign(pan, keep);
+      strm.removeStrmFiles(t.id);
+      db.db.prepare('DELETE FROM resources WHERE title_id=?').run(t.id);
+      db.db.prepare('DELETE FROM titles WHERE id=?').run(t.id);
+    }
+  });
+
+
+  console.log('手动整理（非系统转存）');
+  ok('手动整理名称解析：片名/年份/[tmdb=]/季集', () => {
+    const a = manualOrganize.parseMediaName('肖申克的救赎 (1994) 2160p BluRay');
+    assert.strictEqual(a.title, '肖申克的救赎'); assert.strictEqual(a.year, 1994);
+    const b = manualOrganize.parseMediaName('诛仙-2022-[tmdb=206484]');
+    assert.strictEqual(b.tmdbId, 206484); assert.strictEqual(b.year, 2022);
+    const c = manualOrganize.parseMediaName('The.Hunger.Games.2026.2160p.WEB-DL.H.265.mkv');
+    assert.strictEqual(c.year, 2026); assert.ok(!/2160|WEB/.test(c.title));
+    const d = manualOrganize.parseMediaName('心诉 S01E23 4K WEB-DL');
+    assert.strictEqual(d.episode, 23); assert.strictEqual(d.title, '心诉');
+  });
+  ok('手动整理 TMDB 匹配选择与置信', () => {
+    const results = [
+      { tmdbId: 1, mediaType: 'movie', title: '同名片', year: 2020, extra: { popularity: 5 } },
+      { tmdbId: 2, mediaType: 'movie', title: '同名片', year: 2024, extra: { popularity: 5 } }
+    ];
+    const picked = manualOrganize.pickMatch({ title: '同名片', year: 2024 }, results, 'movie');
+    assert.strictEqual(picked.match.tmdbId, 2);
+    assert.strictEqual(picked.confidence, 'high');
+    assert.strictEqual(manualOrganize.pickMatch({ title: '不存在的片', year: 2024 }, [], 'movie').confidence, 'low');
+    assert.strictEqual(manualOrganize.pickMatch({ title: '完全不同', year: 1999 }, results, 'movie').confidence, 'low');
+  });
+  ok('手动整理源目录拦截：根/媒体库/非数字', () => {
+    const d = { root: '100', pending: '101', library: '102', redundant: '103', existing: '104' };
+    assert.ok(manualOrganize.guardSource('0', d));
+    assert.ok(manualOrganize.guardSource('102', d));
+    assert.ok(manualOrganize.guardSource('100', d));
+    assert.ok(manualOrganize.guardSource('abc', d));
+    assert.strictEqual(manualOrganize.guardSource('101', d), null);
+    assert.strictEqual(manualOrganize.guardSource('999', d), null);
+  });
+  ok('手动整理分组跳过 sub-* 与媒体库，散文件按片分组', () => {
+    const groups = manualOrganize.groupTopEntries([
+      { id: '1', name: 'sub-3-9', isDir: true },
+      { id: '102', name: '媒体库', isDir: true },
+      { id: '2', name: '我的电影 (2024)', isDir: true },
+      { id: '3', name: '散片.2023.1080p.mkv', isDir: false },
+      { id: '4', name: '散片.2023.1080p.srt', isDir: false },
+      { id: '5', name: '说明.txt', isDir: false }
+    ], { library: '102' });
+    assert.strictEqual(groups.length, 2);
+    assert.strictEqual(groups[0].entryName, '我的电影 (2024)');
+    assert.strictEqual(groups[1].files.length, 2);
+  });
+  await okAsync('手动整理扫描预览（mock 115/TMDB，不真调）', async () => {
+    const data = await manualOrganize.scanManual('555', {
+      listDir: async () => ({ list: [
+        { id: '10', name: '测试电影 (2024)', isDir: true },
+        { id: '11', name: 'sub-1-2', isDir: true }
+      ] }),
+      listRecursive: async () => [{ id: 'f1', name: '测试电影.2024.2160p.mkv', size: 1000, pickcode: 'pk' }],
+      searchTmdb: async () => [{ id: 'movie:999030', tmdbId: 999030, mediaType: 'movie', title: '测试电影', year: 2024, poster: null, extra: { popularity: 10 } }],
+      detailTmdb: async () => null
+    });
+    assert.strictEqual(data.items.length, 1);
+    assert.strictEqual(data.items[0].confidence, 'high');
+    assert.strictEqual(data.items[0].selected, true);
+    assert.strictEqual(data.items[0].match.tmdbId, 999030);
+    const plan = organize.planOrganize(
+      { title: '测试电影', year: 2024, tmdbId: 999030, mediaType: 'movie', genres: [], extra: { genreIds: [18], originalLanguage: 'zh' } },
+      [{ id: 'f1', name: '测试电影.2024.2160p.mkv', size: 1000, pickcode: 'pk' }]);
+    assert.strictEqual(plan.actions.length, 1);
+    assert.ok(plan.actions[0].relDir.includes('[tmdb=999030]'));
+  });
+  await okAsync('手动整理执行拦截媒体库源 + 单项失败不阻塞（mock）', async () => {
+    const saved = JSON.parse(JSON.stringify(config.get().dirCids || {}));
+    config.save({ dirCids: { root: '100', pending: '101', library: '102' } });
+    try {
+      await assert.rejects(
+        manualOrganize.runManual({ sourceCid: '102', items: [{ entryId: '10', tmdbId: 1, mediaType: 'movie' }], origin: 'http://127.0.0.1:3200' }),
+        /媒体库/);
+      const r = await manualOrganize.runManual(
+        { sourceCid: '555', origin: 'http://127.0.0.1:3200', items: [
+          { entryId: 'gone', entryName: '已消失', tmdbId: 999031, mediaType: 'movie' },
+          { entryId: 'bad', entryName: '编号错', tmdbId: 0, mediaType: 'movie' }
+        ] },
+        { listDir: async () => ({ list: [] }), listRecursive: async () => [], detailTmdb: async () => null,
+          finishOrganize: async () => { throw new Error('不应被调用'); } });
+      assert.strictEqual(r.results.length, 2);
+      assert.ok(r.results.every(x => x.result === 'failed'));
+    } finally {
+      config.save({ dirCids: saved });
+    }
+  });
+
+  // 清理自检数据，恢复配置
+  db.db.prepare("DELETE FROM organize_records WHERE title_id LIKE '%:99900%'").run();
+  strm.removeStrmFiles(testTitle.id);
+  db.db.prepare('DELETE FROM resources WHERE title_id=?').run(testTitle.id);
+  db.db.prepare('DELETE FROM titles WHERE id=?').run(testTitle.id);
+  Object.assign(pan, orig);
+  config.save({ dirCids: savedCids, categoryCids: savedCategoryCids, subtitle: savedSubtitleForPipeline });
+
+  console.log('\n全部通过：' + passed + ' 项');
+})().catch(e => { console.error('自检失败：', e); process.exit(1); });
