@@ -201,11 +201,11 @@ function getStrmFile(id) {
 }
 function listStrmFiles(titleId) {
   return db.prepare('SELECT * FROM strm_files WHERE title_id=? ORDER BY season, episode, id').all(titleId)
-    .map(r => ({ id: r.id, fileId: r.file_id, pickcode: r.pickcode, fileName: r.file_name, relPath: r.rel_path, playKey: r.play_key, season: r.season, episode: r.episode }));
+    .map(r => ({ id: r.id, subscriptionId: r.subscription_id, fileId: r.file_id, pickcode: r.pickcode, fileName: r.file_name, relPath: r.rel_path, playKey: r.play_key, season: r.season, episode: r.episode }));
 }
 function listAllStrmFiles() {
   return db.prepare('SELECT * FROM strm_files ORDER BY id').all()
-    .map(r => ({ id: r.id, titleId: r.title_id, fileId: r.file_id, pickcode: r.pickcode, fileName: r.file_name, relPath: r.rel_path, playKey: r.play_key, season: r.season, episode: r.episode }));
+    .map(r => ({ id: r.id, titleId: r.title_id, subscriptionId: r.subscription_id, fileId: r.file_id, pickcode: r.pickcode, fileName: r.file_name, relPath: r.rel_path, playKey: r.play_key, season: r.season, episode: r.episode }));
 }
 function deleteStrmFiles(titleId) { db.prepare('DELETE FROM strm_files WHERE title_id=?').run(titleId); }
 function deleteStrmFile(id) { db.prepare('DELETE FROM strm_files WHERE id=?').run(id); }
