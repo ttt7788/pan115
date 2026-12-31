@@ -66,6 +66,17 @@ CREATE TABLE IF NOT EXISTS organize_records (
 -- 本项目只做 115：清掉历史非 115 资源
 DELETE FROM resources WHERE pan_type <> '115';
 CREATE INDEX IF NOT EXISTS idx_strm_title ON strm_files(title_id);
+CREATE TABLE IF NOT EXISTS logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at INTEGER NOT NULL,
+  level TEXT NOT NULL,
+  module TEXT NOT NULL,
+  msg TEXT NOT NULL,
+  detail TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_logs_at ON logs(at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level, id DESC);
+CREATE INDEX IF NOT EXISTS idx_logs_module ON logs(module, id DESC);
 `);
 
 const now = () => Date.now();
@@ -206,9 +217,66 @@ function listOrganizeRecords(limit = 50) {
     .map(r => ({ id: r.id, subscriptionId: r.subscription_id, titleId: r.title_id, title: r.title, kind: r.kind, detail: safeJson(r.detail || '{}', {}), createdAt: r.created_at }));
 }
 
+/* ---------------- 日志（SQLite） ---------------- */
+function logWhere({ level, module: mod, keyword } = {}) {
+  const cond = [], args = [];
+  if (level && level !== 'all') { cond.push('level=?'); args.push(level); }
+  if (mod && mod !== 'all') { cond.push('module=?'); args.push(mod); }
+  if (keyword) {
+    const kw = '%' + String(keyword).replace(/[\\%_]/g, c => '\\' + c) + '%';
+    cond.push("(msg LIKE ? ESCAPE '\\' OR detail LIKE ? ESCAPE '\\')");
+    args.push(kw, kw);
+  }
+  return { sql: cond.length ? ' WHERE ' + cond.join(' AND ') : '', args };
+}
+function rowToLog(r) {
+  return { id: r.id, at: r.at, level: r.level, module: r.module, msg: r.msg,
+    ...(r.detail ? { detail: safeJson(r.detail, r.detail) } : {}) };
+}
+function insertLogs(entries) {
+  if (!entries.length) return [];
+  const stmt = db.prepare('INSERT INTO logs(at,level,module,msg,detail) VALUES(?,?,?,?,?)');
+  const ids = [];
+  db.exec('BEGIN');
+  try {
+    for (const e of entries) {
+      const r = stmt.run(e.at, e.level, e.module, e.msg,
+        e.detail !== undefined ? JSON.stringify(e.detail) : null);
+      ids.push(Number(r.lastInsertRowid));
+    }
+    db.exec('COMMIT');
+  } catch (err) { try { db.exec('ROLLBACK'); } catch {} throw err; }
+  return ids;
+}
+/** 最新在前；beforeId 向更旧翻页，sinceId 只取更新的（自动刷新增量） */
+function queryLogs({ level, module: mod, keyword, limit = 200, beforeId = 0, sinceId = 0 } = {}) {
+  const cap = Math.min(1000, Math.max(1, Math.floor(Number(limit)) || 200));
+  const w = logWhere({ level, module: mod, keyword });
+  const cond = [], args = [...w.args];
+  if (beforeId) { cond.push('id<?'); args.push(Number(beforeId)); }
+  if (sinceId) { cond.push('id>?'); args.push(Number(sinceId)); }
+  const where = w.sql + (cond.length ? (w.sql ? ' AND ' : ' WHERE ') + cond.join(' AND ') : '');
+  const rows = db.prepare('SELECT * FROM logs' + where + ' ORDER BY id DESC LIMIT ?').all(...args, cap + 1);
+  const hasMore = rows.length > cap;
+  const list = rows.slice(0, cap).map(rowToLog);
+  const total = db.prepare('SELECT COUNT(*) AS c FROM logs' + w.sql).get(...w.args).c;
+  const last = db.prepare('SELECT MAX(id) AS m FROM logs').get().m || 0;
+  return { list, total: Number(total), lastId: Number(last), hasMore };
+}
+function exportLogs(filter = {}, cap = 20000) {
+  const w = logWhere(filter);
+  return db.prepare('SELECT * FROM logs' + w.sql + ' ORDER BY id DESC LIMIT ?')
+    .all(...w.args, Math.min(50000, Math.max(1, cap))).reverse().map(rowToLog);
+}
+function clearLogs() { db.prepare('DELETE FROM logs').run(); }
+function cleanupLogs(cutoffAt) {
+  return Number(db.prepare('DELETE FROM logs WHERE at<?').run(cutoffAt).changes || 0);
+}
+
 module.exports = {
   db, upsertTitle, getTitle, upsertResources, listResources, markResourceDead, clearResourceDead,
   getSubscription, createSubscription, updateSubscription, listSubscriptions, deleteSubscription, getResource,
   addOrganizeRecord, listOrganizeRecords,
-  addStrmFile, getStrmFile, listStrmFiles, deleteStrmFiles, deleteStrmFile, updateStrmPickcode
+  addStrmFile, getStrmFile, listStrmFiles, deleteStrmFiles, deleteStrmFile, updateStrmPickcode,
+  insertLogs, queryLogs, exportLogs, clearLogs, cleanupLogs
 };
