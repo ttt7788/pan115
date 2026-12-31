@@ -23,7 +23,7 @@ const metadata = require('./metadata');
 const offline = require('./offline');
 const manualOrganize = require('./manual-organize');
 const strmLib = require('./strm');
-const { proxyFetch, parseProxy } = require('./proxy-fetch');
+const { proxyFetch, parseProxy, resolveProxy } = require('./proxy-fetch');
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const IMG_CACHE = path.join(__dirname, 'data', 'imgcache');
@@ -558,9 +558,9 @@ const server = http.createServer(async (req, res) => {
       if (proxy.includes('••••')) proxy = (cur.network || {}).proxy || '';
       const enabled = body.proxyEnabled !== false;
       if (enabled && proxy && !parseProxy(proxy)) {
-        return sendJson(res, 400, { error: '代理地址格式不对，应如 http://127.0.0.1:7890' });
+        return sendJson(res, 400, { error: '代理地址格式不对，应如 http://127.0.0.1:7890 或 socks5://127.0.0.1:10808' });
       }
-      const useProxy = enabled ? proxy : '';
+      const useProxy = enabled ? (proxy || 'env') : false; // 留空回退环境变量；关闭则直连
       const channel = ((cur.tgChannels || []).find(c => c && c.enabled !== false) || {}).name || 'telegram';
       const tmdbBase = (cur.tmdbApiBase || 'https://api.tmdb.org/3').replace(/\/$/, '');
       const tmdbUrl = tmdbBase + '/configuration' + (cur.tmdbApiKey && !cur.tmdbReadToken && cur.tmdbAuthMode !== 'v4'
@@ -591,10 +591,13 @@ const server = http.createServer(async (req, res) => {
         { domain: 'telegram.org', ...tgOrgR }
       ];
       const tgOk = tmeR.ok;
-      const hint = tgOk ? '' : 'TG 不通：代理规则可能让 t.me 直连或被拦截，请在代理软件把 t.me、telegram.org 设为走代理（规则模式下添加域名规则，或切全局模式再测）';
+      const testedProxy = enabled ? resolveProxy(proxy) : null;
+      const socksTip = testedProxy && !testedProxy.isSocks
+        ? '；也可试把代理地址改成 socks5://' + testedProxy.host + ':' + testedProxy.port + ' 再测（v2rayN 等混合端口常见）' : '';
+      const hint = tgOk ? '' : 'TG 不通：代理规则可能让 t.me 直连或被拦截，请在代理软件把 t.me、telegram.org 设为走代理（规则模式下添加域名规则，或切全局模式再测）' + socksTip;
       const tgR = { ok: tgOk, ms: tmeR.ms, domains: tgDomains, hint,
         message: tgDomains.map(d => d.message).join('；') + (hint ? '。' + hint : '') };
-      const via = useProxy ? '经代理 ' + parseProxy(useProxy).display : '直连（未用代理）';
+      const via = testedProxy ? '经代理 ' + testedProxy.display : '直连（未用代理）';
       logger.info('system', '代理测试（' + via + '）：' + tmdbR.message + '；' + tgR.message);
       return sendJson(res, 200, { ok: tmdbR.ok && tgR.ok, via, tmdb: tmdbR, tg: tgR, hint });
     }
@@ -726,7 +729,7 @@ const server = http.createServer(async (req, res) => {
    环境变量仅作其余 fetch 的兜底，未配置代理时不动（保留云端注入的出网代理） */
 function applyProxyEnv() {
   const n = config.get().network || {};
-  if (n.proxy && n.proxyEnabled !== false) {
+  if (n.proxy && n.proxyEnabled !== false && /^https?:\/\//i.test(n.proxy)) {
     process.env.http_proxy = n.proxy; process.env.https_proxy = n.proxy;
     process.env.HTTP_PROXY = n.proxy; process.env.HTTPS_PROXY = n.proxy;
   } else if (n.proxy && n.proxyEnabled === false) {
