@@ -1172,6 +1172,13 @@ async function renderSettings() {
           </div>
           <div class="hint">轮换后新 STRM 用新密钥，旧 STRM 仍可播放。</div>
         </div>
+        <div class="field"><label>存量 STRM</label>
+          <div class="row" style="justify-content:flex-start;margin-top:4px">
+            <button class="ghost-btn" id="strm-rewrite">重写全部 STRM 地址</button>
+            <span class="muted" id="strm-rewrite-result"></span>
+          </div>
+          <div class="hint">按当前对外访问地址批量重写全部 .strm（播放地址带原文件扩展名，飞牛影视可识别）。改完对外地址后点一次，再让播放器重新扫描。</div>
+        </div>
         <button class="primary-btn save-tab" data-save="strm">保存 STRM 设置</button>
       </section>
       <section class="panel stab-panel hidden" data-panel="subtitle">
@@ -1518,6 +1525,17 @@ async function renderSettings() {
     document.getElementById('playkey-reveal').addEventListener('click', async () => {
       const r = await api('/api/settings/playkey/reveal', { method: 'POST' });
       document.getElementById('playkey-value').textContent = r.playKey;
+    });
+    document.getElementById('strm-rewrite').addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true; btn.textContent = '重写中…';
+      try {
+        const r = await api('/api/settings/strm/rewrite', postJson({ origin: location.origin }));
+        document.getElementById('strm-rewrite-result').textContent =
+          '共 ' + r.total + ' 个，成功 ' + r.ok + '，失败 ' + r.failed + '（' + r.base + '）';
+        toast('STRM 地址重写完成：成功 ' + r.ok + ' / ' + r.total);
+      } catch (e) { toast(e.message); }
+      btn.disabled = false; btn.textContent = '重写全部 STRM 地址';
     });
     document.getElementById('playkey-rotate').addEventListener('click', async () => {
       if (!confirm('轮换播放密钥？新生成的 STRM 将使用新密钥。')) return;
