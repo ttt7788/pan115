@@ -23,6 +23,7 @@ const metadata = require('./metadata');
 const offline = require('./offline');
 const manualOrganize = require('./manual-organize');
 const strmLib = require('./strm');
+const playProxy = require('./play-proxy');
 const { proxyFetch, parseProxy, resolveProxy, testProxy } = require('./proxy-fetch');
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -201,6 +202,32 @@ const server = http.createServer(async (req, res) => {
           ? ' S' + String(file.season).padStart(2, '0') + 'E' + String(file.episode).padStart(2, '0') : '';
         logger.info('strm', '播放成功：' + name + ep + '（' + file.fileName + '）');
       };
+      const playMode = (config.get().strm || {}).playMode === 'proxy' ? 'proxy' : 'redirect';
+      // 反代用固定 UA 取直链并转发（直链与 UA 绑定）；302 模式用播放器 UA
+      const ua = playMode === 'proxy' ? pan.UA : req.headers['user-agent'];
+      logger.info('strm', '播放请求：' + req.method + ' ' + file.fileName + '，模式 ' + playMode
+        + '，Range ' + (req.headers.range || '无') + '，UA ' + String(req.headers['user-agent'] || '无').slice(0, 160));
+      const attempt = async pickcode => {
+        const url = await pan.downloadUrl(pickcode, ua);
+        if (playMode === 'redirect') {
+          logPlaySuccess();
+          res.writeHead(302, { Location: url, 'Cache-Control': 'no-store' });
+          res.end();
+          return;
+        }
+        const ctl = new AbortController();
+        const upstream = await playProxy.fetchUpstream(url, {
+          range: req.headers.range, method: req.method, userAgent: pan.UA, signal: ctl.signal
+        });
+        if (upstream.status >= 400 && upstream.status !== 416) {
+          try { if (upstream.body) await upstream.body.cancel(); } catch { /* ignore */ }
+          const e = new Error('115 上游返回 HTTP ' + upstream.status);
+          e.status = upstream.status;
+          throw e;
+        }
+        logPlaySuccess();
+        await playProxy.streamToClient(req, res, upstream, { fileName: file.fileName, abortController: ctl });
+      };
       try {
         let pickcode = file.pickcode;
         if (!pickcode) {
@@ -209,26 +236,23 @@ const server = http.createServer(async (req, res) => {
           if (pickcode) db.updateStrmPickcode(id, pickcode);
         }
         try {
-          const url = await pan.downloadUrl(pickcode, req.headers['user-agent']);
-          logPlaySuccess();
-          res.writeHead(302, { Location: url, 'Cache-Control': 'no-store' });
-          return res.end();
+          await attempt(pickcode);
         } catch (e) {
+          if (res.headersSent) throw e;
           // pickcode 过期：按 fid 刷新后重试一次
           const info = await pan.getFileInfo(file.fileId);
           if (info.pickcode && info.pickcode !== pickcode) {
             db.updateStrmPickcode(id, info.pickcode);
-            const url = await pan.downloadUrl(info.pickcode, req.headers['user-agent']);
-            logPlaySuccess();
-            res.writeHead(302, { Location: url, 'Cache-Control': 'no-store' });
-            return res.end();
-          }
-          throw e;
+            await attempt(info.pickcode);
+          } else throw e;
         }
       } catch (e) {
-        logger.error('strm', 'STRM 播放失败（' + file.relPath + '）：' + e.message);
-        res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
-        return res.end('播放失败：' + e.message);
+        logger.error('strm', 'STRM 播放失败（' + file.relPath + '，模式 ' + playMode
+          + (e.status ? '，上游 HTTP ' + e.status : '') + '）：' + e.message);
+        if (!res.headersSent) {
+          res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.end('播放失败：' + e.message);
+        } else { try { res.destroy(); } catch { /* ignore */ } }
       }
     }
 
