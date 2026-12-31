@@ -1191,6 +1191,13 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(msg.includes('连接被拒绝') && !msg.includes('s3cret'));
     assert.ok(proxyFetchMod.describeError(new Error('fetch failed'), null).includes('代理'));
   });
+  ok('私有地址直连判定（PanSou 本地/局域网不走代理）', () => {
+    for (const h of ['127.0.0.1', '127.0.0.2', 'localhost', '192.168.68.200', '10.0.0.5',
+      '172.16.1.1', '172.31.255.1', '169.254.1.1', '::1', '[::1]', 'fe80::1', 'nas.local'])
+      assert.strictEqual(proxyFetchMod.isPrivateHost(h), true, h);
+    for (const h of ['172.32.1.1', '8.8.8.8', 't.me', 'api.themoviedb.org', '192.169.1.1', '11.0.0.1'])
+      assert.strictEqual(proxyFetchMod.isPrivateHost(h), false, h);
+  });
   ok('CONNECT 隧道请求构造（含代理鉴权）', () => {
     const p = proxyFetchMod.parseProxy('http://user:s3cret@127.0.0.1:7890');
     const req = proxyFetchMod.buildConnectRequest('t.me', 443, p);
@@ -1232,7 +1239,8 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
       assert.deepStrictEqual(r.headers.getSetCookie(), ['a=1']);
       const j = await r.json();
       assert.strictEqual(j.method, 'POST');
-      assert.ok(seen[0].startsWith('http://127.0.0.2:'));
+      // 127.0.0.2 是本地私有地址：强制直连、不经代理（PanSou 本地服务同理）
+      assert.strictEqual(seen.length, 0);
       await assert.rejects(
         proxyFetchMod.proxyFetch('https://t.me/s/test', { proxy: proxyUrl }),
         /代理需要账号密码/);
