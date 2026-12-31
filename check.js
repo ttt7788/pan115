@@ -1302,14 +1302,16 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
             }
           }
         }
-        if (stage === 2 && buf.length >= 5) {
+        if (stage === 2 && buf.length >= 4) {
           const atyp = buf[3];
-          assert.strictEqual(atyp, 3);
-          const hlen = buf[4];
-          if (buf.length >= 5 + hlen + 2) {
-            const host = buf.slice(5, 5 + hlen).toString();
-            const port = buf.readUInt16BE(5 + hlen);
-            const rest = buf.slice(5 + hlen + 2);
+          assert.ok(atyp === 3 || atyp === 1, 'atyp 应为域名或 IPv4');
+          const hlen = atyp === 3 ? buf[4] : 4;
+          const headLen = atyp === 3 ? 5 : 4;
+          if (buf.length >= headLen + hlen + 2) {
+            const host = atyp === 3 ? buf.slice(5, 5 + hlen).toString()
+              : [...buf.slice(4, 8)].join('.');
+            const port = buf.readUInt16BE(headLen + hlen);
+            const rest = buf.slice(headLen + hlen + 2);
             stage = 3;
             const up = net.connect(port, host, () => {
               sock.write(Buffer.from([5, 0, 0, 1, 127, 0, 0, 1, 0, 0]));
@@ -1418,30 +1420,50 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(appSrc.includes('更新完成，正在自动重启') && appSrc.includes('/api/site?t='));
   });
 
-  await okAsync('单独测代理：端口不通/协议不对/隧道被拒/通畅（mock）', async () => {
+  await okAsync('单独测代理：端口/协议/隧道/通畅 + SOCKS5 分阶段与 IPv4 回退（mock）', async () => {
     const pf = require('./proxy-fetch');
     const httpMod = require('http');
-    // 端口不通
+    const netMod = require('net');
+    assert.strictEqual(pf.CONNECT_TIMEOUT_MS, 25000, '握手超时应放宽到 25 秒');
+    // IPv4 字面量 CONNECT 报文
+    assert.deepStrictEqual([...pf.buildSocks5ConnectRequest('1.2.3.4', 443)],
+      [5, 1, 0, 1, 1, 2, 3, 4, 0x01, 0xbb]);
+    // 端口不通 / 地址格式不对
     const closed = await pf.testProxy('http://127.0.0.1:1', { tcpTimeoutMs: 2000 });
     assert.strictEqual(closed.category, 'port');
     assert.strictEqual(closed.verdict, '端口不通');
-    assert.strictEqual(closed.steps.length, 1);
-    // 地址格式不对
     assert.strictEqual((await pf.testProxy('not-a-url')).category, 'protocol');
-    // HTTP CONNECT 通畅 + 用 socks5 测同一端口 = 协议不对
+
+    // 本地 HTTP 目标（TLS 假目标以明文 HTTP 代替，tls:false 仅自检用）
+    const target = httpMod.createServer((req, res) => { res.writeHead(200); res.end('ok'); });
+    await new Promise(r => target.listen(0, '127.0.0.2', r));
+    const tPort = target.address().port;
+    const targets = [
+      { label: 'TMDB', host: 'example.test', port: tPort, path: '/' },
+      { label: 'TG t.me', host: 't.me', port: tPort, path: '/' }
+    ];
+    // HTTP CONNECT 转发到目标：双目标真实 HTTP 验证通畅；socks5 测同一端口卡问候
     const okSrv = httpMod.createServer();
-    okSrv.on('connect', (req, sock) => sock.write('HTTP/1.1 200 Connection Established\r\n\r\n'));
+    okSrv.on('connect', (req, sock) => {
+      const up = netMod.connect(tPort, '127.0.0.2', () => {
+        sock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        sock.pipe(up); up.pipe(sock);
+      });
+      up.on('error', () => sock.destroy());
+    });
     await new Promise(r => okSrv.listen(0, '127.0.0.1', r));
     try {
       const port = okSrv.address().port;
-      const okR = await pf.testProxy('http://127.0.0.1:' + port);
-      assert.strictEqual(okR.ok, true);
+      const okR = await pf.testProxy('http://127.0.0.1:' + port, { targets, tls: false });
+      assert.strictEqual(okR.ok, true, JSON.stringify(okR.steps));
       assert.strictEqual(okR.verdict, '通畅');
-      assert.strictEqual(okR.steps.length, 2);
-      assert.ok(okR.steps[1].message.includes('api.themoviedb.org:443'));
-      const wrong = await pf.testProxy('socks5://127.0.0.1:' + port, { handshakeTimeoutMs: 3000 });
+      assert.strictEqual(okR.steps.length, 3);
+      assert.ok(okR.steps[1].message.includes('HTTP 200'));
+      const wrong = await pf.testProxy('socks5://127.0.0.1:' + port,
+        { targets: [targets[0]], tls: false, handshakeTimeoutMs: 500 });
       assert.strictEqual(wrong.category, 'protocol');
-      assert.strictEqual(wrong.verdict, '协议不对');
+      assert.ok(wrong.verdict.includes('问候'), wrong.verdict);
+      assert.strictEqual(wrong.targets[0].stage, 'greeting');
       assert.ok(wrong.hint.includes('http://127.0.0.1:' + port));
     } finally { okSrv.close(); }
     // CONNECT 403 = 隧道被拒
@@ -1449,10 +1471,79 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     rejSrv.on('connect', (req, sock) => { sock.write('HTTP/1.1 403 Forbidden\r\n\r\n'); sock.destroy(); });
     await new Promise(r => rejSrv.listen(0, '127.0.0.1', r));
     try {
-      const rej = await pf.testProxy('http://127.0.0.1:' + rejSrv.address().port);
+      const rej = await pf.testProxy('http://127.0.0.1:' + rejSrv.address().port,
+        { targets: [targets[0]], tls: false });
       assert.strictEqual(rej.category, 'tunnel-rejected');
       assert.strictEqual(rej.verdict, '隧道被拒');
     } finally { rejSrv.close(); }
+
+    // mock SOCKS5：问候→CONNECT（可拒域名类型）→转发目标
+    const makeSocks = opts => netMod.createServer(sock => {
+      let buf = Buffer.alloc(0), stage = 0;
+      sock.on('data', chunk => {
+        if (stage === 3) return;
+        buf = Buffer.concat([buf, chunk]);
+        if (stage === 0) {
+          if (opts.hangGreeting) return;
+          if (buf.length < 2 + buf[1]) return;
+          buf = buf.slice(2 + buf[1]);
+          sock.write(Buffer.from([5, 0]));
+          stage = 1;
+        }
+        if (stage === 1 && buf.length >= 4) {
+          const atyp = buf[3];
+          const need = atyp === 3 ? 5 + buf[4] + 2 : atyp === 1 ? 10 : 0;
+          if (!need || buf.length < need) return;
+          const rest = buf.slice(need);
+          stage = 3;
+          if (opts.rejectDomain && atyp === 3) {
+            sock.end(Buffer.from([5, 8, 0, 1, 0, 0, 0, 0, 0, 0]));
+            return;
+          }
+          const up = netMod.connect(tPort, '127.0.0.2', () => {
+            sock.write(Buffer.from([5, 0, 0, 1, 127, 0, 0, 1, 0, 0]));
+            if (rest.length) up.write(rest);
+            sock.pipe(up); up.pipe(sock);
+          });
+          up.on('error', () => sock.destroy());
+        }
+      });
+      sock.on('error', () => {});
+    });
+    // SOCKS5 完整往返（域名 CONNECT + HTTP 请求）
+    const socksSrv = makeSocks({});
+    await new Promise(r => socksSrv.listen(0, '127.0.0.1', r));
+    try {
+      const r = await pf.proxyFetch('http://example.test:' + tPort + '/hello',
+        { proxy: 'socks5://127.0.0.1:' + socksSrv.address().port });
+      assert.strictEqual(r.ok, true);
+      assert.strictEqual(await r.text(), 'ok');
+      const selfR = await pf.testProxy('socks5://127.0.0.1:' + socksSrv.address().port,
+        { targets, tls: false });
+      assert.strictEqual(selfR.ok, true, JSON.stringify(selfR.steps));
+      assert.ok(selfR.steps[1].message.includes('问候'));
+    } finally { socksSrv.close(); }
+    // 域名 CONNECT 被拒 → 本地解析 IPv4 重试成功
+    const rejDomainSrv = makeSocks({ rejectDomain: true });
+    await new Promise(r => rejDomainSrv.listen(0, '127.0.0.1', r));
+    try {
+      const fb = await pf.testProxy('socks5://127.0.0.1:' + rejDomainSrv.address().port, {
+        targets: [targets[0]], tls: false,
+        lookupFn: (h, cb) => cb(null, '127.0.0.2')
+      });
+      assert.strictEqual(fb.ok, true, JSON.stringify(fb.steps));
+      assert.ok(fb.steps[1].message.includes('IPv4'), fb.steps[1].message);
+    } finally { rejDomainSrv.close(); }
+    // 问候无响应：分阶段报告卡在问候，不等满默认超时
+    const hangSrv = makeSocks({ hangGreeting: true });
+    await new Promise(r => hangSrv.listen(0, '127.0.0.1', r));
+    try {
+      const hang = await pf.testProxy('socks5://127.0.0.1:' + hangSrv.address().port,
+        { targets: [targets[0]], tls: false, handshakeTimeoutMs: 400 });
+      assert.strictEqual(hang.ok, false);
+      assert.strictEqual(hang.targets[0].stage, 'greeting');
+      assert.ok(hang.steps[1].message.includes('问候'), hang.steps[1].message);
+    } finally { hangSrv.close(); target.close(); }
     // 前后端入口存在
     const serverSrc3 = require('fs').readFileSync(require('path').join(__dirname, 'server.js'), 'utf8');
     assert.ok(serverSrc3.includes('/api/settings/proxy-self-test'));
