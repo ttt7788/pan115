@@ -963,7 +963,74 @@ async function organizePending(origin) {
   return { results };
 }
 
+
+/**
+ * 取消订阅。deleteFiles=true 时连带删除本订阅已入库文件：
+ * 115 网盘文件（strm_files.file_id）+ 本地 STRM/海报/NFO/字幕 + 数据库记录。
+ * 只删 subscription_id 属于本订阅的记录；单项失败逐项报告不阻塞其余，
+ * 网盘删除失败的记录保留（不删本地与记录，避免失去线索），其余照常删除。
+ */
+async function cancelSubscription(subscriptionId, { deleteFiles = false } = {}) {
+  const sub = db.listSubscriptions().find(x => x.id === Number(subscriptionId));
+  if (!sub) throw new Error('订阅不存在');
+  if (running.has(sub.titleId)) throw new Error('该订阅正在处理中，请稍后再取消');
+  const timer = retryTimers.get(sub.titleId);
+  if (timer) { clearTimeout(timer); retryTimers.delete(sub.titleId); }
+  rerunQueue.delete(sub.titleId);
+  const titleName = sub.title || sub.titleId;
+  if (!deleteFiles) {
+    db.deleteSubscription(sub.id);
+    logger.info('subscription', '取消订阅：《' + titleName + '》（仅取消，已入库文件保留）');
+    return { ok: true, deleteFiles: false, deleted: { pan: 0, local: 0, records: 0 }, failures: [] };
+  }
+  const all = db.listStrmFiles(sub.titleId);
+  const records = all.filter(f => Number(f.subscriptionId) === sub.id);
+  const keepRecords = all.filter(f => Number(f.subscriptionId) !== sub.id);
+  const failures = [];
+  // 115 网盘文件：按 file_id 分组，先批量删，失败再逐个删隔离坏项
+  const byFileId = new Map();
+  for (const f of records) {
+    const fid = String(f.fileId || '');
+    if (!fid) continue;
+    if (!byFileId.has(fid)) byFileId.set(fid, []);
+    byFileId.get(fid).push(f);
+  }
+  const panOkFileIds = new Set();
+  const fileIds = [...byFileId.keys()];
+  if (fileIds.length) {
+    try {
+      await pan.deleteFiles(fileIds);
+      fileIds.forEach(id => panOkFileIds.add(id));
+    } catch (batchErr) {
+      for (const fid of fileIds) {
+        try { await pan.deleteFiles([fid]); panOkFileIds.add(fid); }
+        catch (e) {
+          // 文件已不存在视为已删除
+          if (Number(e.errno) === 20018 || e.code === 'ENOENT') panOkFileIds.add(fid);
+          else failures.push({ kind: 'pan115', fileId: fid, name: (byFileId.get(fid)[0] || {}).fileName || '', error: e.message });
+        }
+      }
+    }
+  }
+  const removable = records.filter(f => !f.fileId || panOkFileIds.has(String(f.fileId)));
+  const local = strm.removeLocalFilesForRecords(removable, keepRecords);
+  for (const f of local.failed) failures.push({ kind: 'local', path: f.path, error: f.error });
+  for (const f of removable) db.deleteStrmFile(f.id);
+  db.deleteSubscription(sub.id);
+  const result = {
+    ok: true, deleteFiles: true,
+    deleted: { pan: panOkFileIds.size, local: local.deleted.length, records: removable.length },
+    failures
+  };
+  const summary = '取消订阅并删除文件：《' + titleName + '》115 网盘 ' + result.deleted.pan
+    + ' 个、本地文件 ' + result.deleted.local + ' 个、记录 ' + result.deleted.records + ' 条'
+    + (failures.length ? '，失败 ' + failures.length + ' 项' : '');
+  if (failures.length) logger.warn('subscription', summary, failures);
+  else logger.info('subscription', summary);
+  return result;
+}
+
 module.exports = {
   subscribe, processSubscription, resumeOnStartup, ensureDirs, ensureCategoryPath, ensureAllCategoryDirs, existingCategoryPaths, transferCandidate, applyPlan,
-  washDecision, effectiveScore, qualityInfo, approveReview, skipReview, previewPending, organizePending, processGroupResources, verifyDead, finishOrganize, setStatus, isLocalFsError
+  washDecision, effectiveScore, qualityInfo, approveReview, skipReview, previewPending, organizePending, processGroupResources, verifyDead, finishOrganize, setStatus, isLocalFsError, cancelSubscription
 };
