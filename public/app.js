@@ -1188,9 +1188,18 @@ async function renderSettings() {
         <button class="primary-btn save-tab" data-save="subtitle">保存字幕设置</button>
       </section>
       <section class="panel stab-panel hidden" data-panel="network">
-        <h3>网络通知</h3>
+        <h3>代理</h3>
+        <p class="muted">TMDB、TG 频道与盘搜统一走这里的代理。本地连不上 TG 时，填代理软件的地址（如 Clash 的 http://127.0.0.1:7890），保存后即时生效。</p>
         <div class="form-grid">
-          ${F.text('set-proxy', 'HTTP 代理', s.network.proxy, '保存后需重启生效', 'http://127.0.0.1:7890')}
+          ${F.check('set-proxy-on', '启用代理', s.network.proxyEnabled)}
+          ${F.text('set-proxy', '代理地址', s.network.proxy, '完整地址，含端口；可带账号密码', 'http://127.0.0.1:7890')}
+        </div>
+        <div class="row" style="justify-content:flex-start;margin:10px 0 4px">
+          <button class="ghost-btn" id="proxy-test" type="button">测试连接</button>
+          <span class="muted" id="proxy-test-result"></span>
+        </div>
+        <h3 style="margin-top:26px">TG 通知</h3>
+        <div class="form-grid">
           ${F.check('set-notify-on', '启用 TG 通知', s.network.tgNotifyEnabled)}
           ${F.pass('set-bot-token', 'TG Bot Token' + (s.network.tgBotTokenSet ? ' · 已设置 ' + s.network.tgBotTokenMasked : ''))}
           ${F.text('set-chat-id', 'TG Chat ID', s.network.tgChatId, '留空不修改')}
@@ -1311,7 +1320,7 @@ async function renderSettings() {
       }),
       network: () => ({
         network: {
-          proxy: val('set-proxy'), tgNotifyEnabled: chk('set-notify-on'),
+          proxy: val('set-proxy'), proxyEnabled: chk('set-proxy-on'), tgNotifyEnabled: chk('set-notify-on'),
           tgBotToken: val('set-bot-token'), tgChatId: val('set-chat-id'),
           notifyEvents: {
             transferDone: chk('set-ev-transfer'), organizeDone: chk('set-ev-organize'), failed: chk('set-ev-failed')
@@ -1330,6 +1339,18 @@ async function renderSettings() {
       } catch (e) { toast(e.message); }
       btn.disabled = false;
     }));
+    document.getElementById('proxy-test').addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget; btn.disabled = true;
+      const out = document.getElementById('proxy-test-result');
+      out.textContent = '正在测试 TMDB 与 TG 频道…';
+      try {
+        const r = await api('/api/settings/proxy-test', postJson({
+          proxy: val('set-proxy'), proxyEnabled: chk('set-proxy-on')
+        }));
+        out.textContent = r.via + '：' + r.tmdb.message + '；' + r.tg.message;
+      } catch (e) { out.textContent = e.message; }
+      btn.disabled = false;
+    });
     document.getElementById('code-update').addEventListener('click', async (ev) => {
       const btn = ev.currentTarget; btn.disabled = true;
       const out = document.getElementById('code-update-result');
