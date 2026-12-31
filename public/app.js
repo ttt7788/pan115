@@ -1049,6 +1049,10 @@ async function renderSettings() {
         <button class="primary-btn save-tab" data-save="basic">保存基本设置</button>
         <button class="ghost-btn" id="code-update" type="button">一键更新代码</button>
         <span class="muted" id="code-update-result"></span>
+        <div class="update-progress hidden" id="code-update-progress" aria-live="polite">
+          <div class="update-progress-track"><div class="update-progress-bar" id="code-update-bar"></div></div>
+          <div class="update-progress-text" id="code-update-text">正在检查更新…</div>
+        </div>
       </section>
       <section class="panel stab-panel hidden" data-panel="tmdb">
         <h3>TMDB</h3>
@@ -1406,44 +1410,93 @@ async function renderSettings() {
       } catch (e) { out.textContent = e.message; }
       btn.disabled = false;
     });
-    document.getElementById('code-update').addEventListener('click', async (ev) => {
-      const btn = ev.currentTarget; btn.disabled = true;
-      const out = document.getElementById('code-update-result');
-      out.textContent = '正在检查更新…';
+    const updateBtn = document.getElementById('code-update');
+    const updateOut = document.getElementById('code-update-result');
+    const updateProgress = document.getElementById('code-update-progress');
+    const updateBar = document.getElementById('code-update-bar');
+    const updateText = document.getElementById('code-update-text');
+    let updatePolling = false;
+    function showUpdateProgress(st) {
+      updateProgress.classList.remove('hidden');
+      const pct = Math.max(0, Math.min(100, Number(st && st.percent) || 0));
+      updateBar.style.width = pct + '%';
+      updateBar.classList.toggle('indeterminate', !st || st.state === 'running' && pct <= 5);
+      updateText.textContent = (st && st.message) || '正在检查更新…';
+      updateOut.textContent = '';
+    }
+    function waitRestartAndReload() {
+      showUpdateProgress({ state: 'done', percent: 100, message: '更新完成，正在自动重启…' });
+      toast('更新完成，正在自动重启…');
+      const startedAt = Date.now();
+      let sawDown = false;
+      const poll = async () => {
+        try {
+          const resp = await fetch('/api/site?t=' + Date.now(), { cache: 'no-store' });
+          if (resp.ok && (sawDown || Date.now() - startedAt > 6000)) {
+            updateText.textContent = '重启完成，正在刷新页面…';
+            location.reload();
+            return;
+          }
+          if (!resp.ok) sawDown = true;
+        } catch { sawDown = true; }
+        if (Date.now() - startedAt > 60000) {
+          updateText.textContent = '自动重启等待超时，请手动刷新页面';
+          updateBtn.disabled = false;
+          return;
+        }
+        setTimeout(poll, 1000);
+      };
+      setTimeout(poll, 1500);
+    }
+    async function pollUpdateStatus() {
+      if (updatePolling) return;
+      updatePolling = true;
+      try {
+        for (;;) {
+          const st = await api('/api/update/status');
+          showUpdateProgress(st);
+          if (st.state === 'done') {
+            if (st.restarting) { waitRestartAndReload(); return; }
+            updateOut.textContent = st.message + (st.updated && st.updated.length ? '：' + st.updated.join('、') : '');
+            toast(st.message);
+            updateBtn.disabled = false;
+            return;
+          }
+          if (st.state === 'error') {
+            updateBar.classList.remove('indeterminate');
+            updateText.textContent = st.error || st.message || '更新失败';
+            toast(st.error || '更新失败');
+            updateBtn.disabled = false;
+            return;
+          }
+          if (st.state !== 'running') { updateBtn.disabled = false; return; }
+          await new Promise(r => setTimeout(r, 500));
+        }
+      } catch (e) {
+        updateText.textContent = e.message;
+        updateBtn.disabled = false;
+      } finally { updatePolling = false; }
+    }
+    updateBtn.addEventListener('click', async () => {
+      // 点击立即反馈，不等接口返回
+      updateBtn.disabled = true;
+      showUpdateProgress({ state: 'running', percent: 5, message: '正在检查更新…' });
       try {
         await api('/api/settings', postJson({ updateSource: val('set-update-source') }));
-        const r = await api('/api/update/pull', { method: 'POST' });
-        out.textContent = r.message + (r.updated && r.updated.length ? '：' + r.updated.join('、') : '');
-        toast(r.message);
-        if (r.restarting) {
-          out.textContent = '更新完成，正在自动重启…';
-          toast('更新完成，正在自动重启…');
-          // 轮询健康接口，服务恢复后自动刷新页面（无需手动重启）
-          const startedAt = Date.now();
-          let sawDown = false;
-          const poll = async () => {
-            try {
-              const resp = await fetch('/api/site?t=' + Date.now(), { cache: 'no-store' });
-              if (resp.ok && (sawDown || Date.now() - startedAt > 6000)) {
-                out.textContent = '重启完成，正在刷新页面…';
-                location.reload();
-                return;
-              }
-              if (!resp.ok) sawDown = true;
-            } catch { sawDown = true; }
-            if (Date.now() - startedAt > 60000) {
-              out.textContent = '自动重启等待超时，请手动刷新页面';
-              btn.disabled = false;
-              return;
-            }
-            setTimeout(poll, 1000);
-          };
-          setTimeout(poll, 1500);
-          return; // 重启中保持按钮禁用，刷新后恢复
-        }
-      } catch (e) { out.textContent = e.message; toast(e.message); }
-      btn.disabled = false;
+        const st = await api('/api/update/pull', { method: 'POST' });
+        showUpdateProgress(st);
+        pollUpdateStatus();
+      } catch (e) {
+        updateBar.classList.remove('indeterminate');
+        updateText.textContent = e.message;
+        toast(e.message);
+        updateBtn.disabled = false;
+      }
     });
+    // 进入设置页时若更新正在进行，恢复进度显示
+    api('/api/update/status').then(st => {
+      if (st.state === 'running') { updateBtn.disabled = true; showUpdateProgress(st); pollUpdateStatus(); }
+    }).catch(() => {});
     document.getElementById('set-reset').addEventListener('click', async () => {
       if (!confirm('恢复默认设置？凭据、115 账号、管理员密码和目录编号会保留，其余设置重置。')) return;
       await api('/api/settings/reset', { method: 'POST' });
