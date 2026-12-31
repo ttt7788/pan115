@@ -1763,6 +1763,56 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(config.validatePatch({ strm: { playMode: 'x' } }));
   });
 
+
+  await okAsync('取消订阅并删除文件：只删本订阅，失败逐项报告不阻塞（mock）', async () => {
+    const fs = require('fs'); const path = require('path');
+    assert.deepStrictEqual(pan.buildDeleteForm(['11', '22']), { 'fid[0]': '11', 'fid[1]': '22' });
+    const t = { id: 'movie:999777', tmdbId: 999777, mediaType: 'movie', title: '删除测试片', year: 2024, extra: {} };
+    db.upsertTitle(t);
+    const sub = db.createSubscription(t.id);
+    const root = strm.strmRoot();
+    const relDir = '电影/外语电影/删除测试片-2024-[tmdb=999777]';
+    const mk = (rel, content) => { const abs = path.join(root, rel); fs.mkdirSync(path.dirname(abs), { recursive: true }); fs.writeFileSync(abs, content || 'x'); return abs; };
+    const abs1 = mk(relDir + '/删除测试片.strm'); mk(relDir + '/删除测试片.nfo'); mk(relDir + '/删除测试片.chs.srt');
+    mk(relDir + '/poster.jpg'); mk(relDir + '/movie.nfo');
+    const abs2 = mk(relDir + '/删除测试片2.strm');
+    const id1 = db.addStrmFile({ titleId: t.id, subscriptionId: sub.id, fileId: 'fid-ok', fileName: '删除测试片.mkv', relPath: relDir + '/删除测试片.strm', playKey: 'k1' });
+    const id2 = db.addStrmFile({ titleId: t.id, subscriptionId: sub.id, fileId: 'fid-fail', fileName: '删除测试片2.mkv', relPath: relDir + '/删除测试片2.strm', playKey: 'k2' });
+    const idOther = db.addStrmFile({ titleId: t.id, subscriptionId: 999999, fileId: 'fid-other', fileName: '其他.mkv', relPath: relDir + '/其他.strm', playKey: 'k3' });
+    const origDelete = pan.deleteFiles;
+    const calls = [];
+    pan.deleteFiles = async ids => {
+      calls.push([...ids]);
+      if (ids.includes('fid-fail')) { const e = new Error('115 删除失败 mock'); e.errno = 1; throw e; }
+      return { deleted: ids.length };
+    };
+    try {
+      const r = await pipeline.cancelSubscription(sub.id, { deleteFiles: true });
+      assert.strictEqual(r.deleted.pan, 1);
+      assert.strictEqual(r.deleted.records, 1);
+      assert.ok(r.failures.some(f => f.kind === 'pan115' && f.fileId === 'fid-fail'));
+      assert.ok(!fs.existsSync(abs1), '成功项本地 STRM 已删');
+      assert.ok(fs.existsSync(abs2), '网盘删除失败项本地保留');
+      assert.ok(fs.existsSync(path.join(root, relDir, 'poster.jpg')), '其他记录仍在用，共享海报保留');
+      assert.strictEqual(db.getStrmFile(id1), null);
+      assert.ok(db.getStrmFile(id2), '失败记录保留');
+      assert.ok(db.getStrmFile(idOther), '其他订阅记录不动');
+      assert.strictEqual(db.getSubscription(t.id), null, '订阅已取消');
+      assert.ok(calls.length >= 2, '批量失败后逐个隔离');
+    } finally {
+      pan.deleteFiles = origDelete;
+      strm.removeStrmFiles(t.id);
+      try { fs.rmSync(path.join(root, relDir), { recursive: true, force: true }); } catch {}
+      db.db.prepare('DELETE FROM titles WHERE id=?').run(t.id);
+    }
+    // 仅取消不删文件
+    const sub2 = db.createSubscription(t.id);
+    db.upsertTitle(t);
+    const r2 = await pipeline.cancelSubscription(sub2.id, { deleteFiles: false });
+    assert.strictEqual(r2.deleteFiles, false);
+    db.db.prepare('DELETE FROM titles WHERE id=?').run(t.id);
+  });
+
   // 清理自检数据，恢复配置
   db.db.prepare("DELETE FROM organize_records WHERE title_id LIKE '%:99900%'").run();
   strm.removeStrmFiles(testTitle.id);
