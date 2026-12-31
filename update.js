@@ -23,6 +23,66 @@ function manifest() {
   });
 }
 
+/* ---------- 更新进度状态（前端轮询 /api/update/status） ---------- */
+let updateStatus = {
+  state: 'idle', phase: '', message: '', current: 0, total: 0, file: '',
+  percent: 0, updated: [], error: '', restarting: false,
+  startedAt: 0, updatedAt: 0, finishedAt: 0
+};
+function setUpdateStatus(patch) {
+  updateStatus = { ...updateStatus, ...patch, updatedAt: Date.now() };
+  return getUpdateStatus();
+}
+function getUpdateStatus() {
+  return { ...updateStatus, updated: [...(updateStatus.updated || [])] };
+}
+function resetUpdateStatus() {
+  updateStatus = {
+    state: 'idle', phase: '', message: '', current: 0, total: 0, file: '',
+    percent: 0, updated: [], error: '', restarting: false,
+    startedAt: 0, updatedAt: 0, finishedAt: 0
+  };
+  return getUpdateStatus();
+}
+
+/**
+ * 后台启动更新并立即返回当前状态（防重复点击：进行中直接返回状态）。
+ * opts.pullFn/onDone/onError 可注入供自检；onDone 返回 true 表示将自动重启。
+ */
+function startUpdate(source, key, opts) {
+  const o = opts || {};
+  if (updateStatus.state === 'running') return getUpdateStatus();
+  setUpdateStatus({
+    state: 'running', phase: 'checking', message: '正在检查更新…',
+    current: 0, total: 0, file: '', percent: 5, updated: [], error: '',
+    restarting: false, startedAt: Date.now(), finishedAt: 0
+  });
+  const pullFn = o.pullFn || pullUpdate;
+  (async () => {
+    try {
+      const r = await pullFn(source, key, {
+        onProgress: patch => { if (updateStatus.state === 'running') setUpdateStatus(patch); }
+      });
+      let restarting = false;
+      if (o.onDone) restarting = !!(await o.onDone(r));
+      setUpdateStatus({
+        state: 'done', phase: restarting ? 'restarting' : 'done',
+        message: restarting ? '更新完成，正在自动重启…' : (r.message || '更新完成'),
+        current: (r.updated || []).length, total: (r.updated || []).length,
+        file: '', percent: 100, updated: r.updated || [], restarting,
+        finishedAt: Date.now()
+      });
+    } catch (e) {
+      setUpdateStatus({
+        state: 'error', phase: 'error', message: e.message, error: e.message,
+        restarting: false, finishedAt: Date.now()
+      });
+      if (o.onError) { try { o.onError(e); } catch { /* 日志失败不影响状态 */ } }
+    }
+  })();
+  return getUpdateStatus();
+}
+
 function readFile(name) {
   if (!FILES.includes(name)) return null;
   const abs = path.join(ROOT, name);
@@ -30,7 +90,9 @@ function readFile(name) {
 }
 
 /** 从更新源拉取与本地哈希不同的文件覆盖，旧版备份到 update-backup/时间戳/ */
-async function pullUpdate(source, key) {
+async function pullUpdate(source, key, opts) {
+  const progress = patch => { try { if (opts && opts.onProgress) opts.onProgress(patch); } catch { /* 进度回调不影响更新 */ } };
+  progress({ phase: 'checking', message: '正在检查更新…', percent: 5, current: 0, total: 0, file: '' });
   const base = String(source || '').replace(/\/+$/, '');
   let baseUrl;
   try { baseUrl = new URL(base); } catch { throw new Error('请先在设置里填写更新源地址（云端访问链接）'); }
@@ -50,16 +112,27 @@ async function pullUpdate(source, key) {
   const manifestJson = await mResp.json().catch(() => null);
   const remote = manifestJson && Array.isArray(manifestJson.files) ? manifestJson.files.filter(f => f && typeof f.name === 'string') : null;
   if (!remote) throw new Error('更新源返回的清单格式不对');
+  progress({ phase: 'comparing', message: '正在比对文件清单…', percent: 10 });
   const local = new Map(manifest().map(f => [f.name, f.sha256]));
   // 接受清单内全部安全路径（新模块不在本地旧清单里也要能拉，避免 server.js 先更新后缺模块）
   const safeName = n => /^[A-Za-z0-9._-]+\.js$/.test(n) || /^public\/[A-Za-z0-9._/-]+$/.test(n) && !n.includes('..');
   const changed = remote.filter(f => safeName(f.name) && local.get(f.name) !== f.sha256);
-  if (!changed.length) return { updated: [], message: '已是最新代码，无需更新' };
+  if (!changed.length) {
+    progress({ phase: 'done', message: '已是最新代码，无需更新', percent: 100, current: 0, total: 0 });
+    return { updated: [], message: '已是最新代码，无需更新' };
+  }
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const backupDir = path.join(ROOT, 'update-backup', stamp);
   // 先全部下载校验，全部成功才落盘，避免新旧混合版本
   const downloads = [];
+  let downloadIndex = 0;
   for (const f of changed) {
+    downloadIndex++;
+    progress({
+      phase: 'downloading', current: downloadIndex, total: changed.length, file: f.name,
+      percent: Math.round(10 + (downloadIndex - 1) / changed.length * 70),
+      message: '正在下载第 ' + downloadIndex + '/' + changed.length + ' 个文件：' + f.name
+    });
     let resp = null, lastErr = null;
     for (let attempt = 0; attempt < 3 && !resp; attempt++) {
       try {
@@ -69,10 +142,21 @@ async function pullUpdate(source, key) {
         resp = r;
       } catch (e) {
         lastErr = e;
-        if (attempt < 2) await new Promise(r => setTimeout(r, 3000));
+        if (attempt < 2) {
+          progress({
+            phase: 'downloading', current: downloadIndex, total: changed.length, file: f.name,
+            message: '下载 ' + f.name + ' 失败，正在重试（第 ' + (attempt + 2) + '/3 次）…'
+          });
+          await new Promise(r => setTimeout(r, 3000));
+        }
       }
     }
     if (!resp) throw new Error('下载 ' + f.name + ' 失败：' + (lastErr && lastErr.message) + '（可再点一次一键更新，已更新文件不会重复下载）');
+    progress({
+      phase: 'verifying', current: downloadIndex, total: changed.length, file: f.name,
+      percent: Math.round(10 + downloadIndex / changed.length * 70),
+      message: '正在校验第 ' + downloadIndex + '/' + changed.length + ' 个文件：' + f.name
+    });
     if (Number(resp.headers.get('content-length')) > 2 * 1024 * 1024) throw new Error(f.name + ' 文件过大，已拒绝');
     const buf = Buffer.from(await resp.arrayBuffer());
     if (buf.length > 2 * 1024 * 1024) throw new Error(f.name + ' 文件过大，已拒绝');
@@ -80,7 +164,14 @@ async function pullUpdate(source, key) {
     downloads.push({ name: f.name, buf });
   }
   const updated = [];
+  let writeIndex = 0;
   for (const { name, buf } of downloads) {
+    writeIndex++;
+    progress({
+      phase: 'writing', current: writeIndex, total: downloads.length, file: name,
+      percent: Math.round(85 + writeIndex / downloads.length * 13),
+      message: '正在写入第 ' + writeIndex + '/' + downloads.length + ' 个文件：' + name
+    });
     const f = { name };
     const abs = path.join(ROOT, f.name);
     if (fs.existsSync(abs)) {
@@ -95,6 +186,7 @@ async function pullUpdate(source, key) {
     updated.push(f.name);
     logger.info('update', '代码已更新：' + f.name);
   }
+  progress({ phase: 'done', message: '更新完成，正在自动重启…', percent: 100, current: updated.length, total: updated.length, file: '' });
   logger.info('update', '一键更新完成，共 ' + updated.length + ' 个文件，旧版备份在 update-backup/' + stamp);
   return { updated, message: '已更新 ' + updated.length + ' 个文件，正在自动重启…' };
 }
@@ -157,4 +249,4 @@ function scheduleRestart(updated, opts) {
   return decision;
 }
 
-module.exports = { manifest, readFile, pullUpdate, FILES, decideRestart, scheduleRestart };
+module.exports = { manifest, readFile, pullUpdate, startUpdate, getUpdateStatus, resetUpdateStatus, FILES, decideRestart, scheduleRestart };
