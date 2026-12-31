@@ -682,12 +682,31 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     try {
       const r = strm.rewriteAllStrm('http://127.0.0.1:3200');
       assert.ok(r.total >= 1 && r.ok >= 1 && r.base === 'http://192.168.1.10:3200');
-      assert.strictEqual(fs.readFileSync(abs, 'utf8').trim(),
-        'http://192.168.1.10:3200/d/' + id + '-rwkey.mkv?/' + encodeURIComponent('重写测试片.2026.mkv'));
+      const renamedRel = '电影/重写测试片-2026/重写测试片-2026.strm';
+      assert.ok(!fs.existsSync(abs), '旧名 STRM 应已清理');
+      assert.strictEqual(db.getStrmFile(id).relPath, renamedRel, '数据库 relPath 应更新为新命名');
+      assert.strictEqual(fs.readFileSync(path.join(strm.strmRoot(), renamedRel), 'utf8').trim(),
+        'http://192.168.1.10:3200/d/' + id + '-rwkey.mkv?/' + encodeURIComponent('重写测试片-2026.mkv'));
     } finally {
       config.save({ publicBaseUrl: savedBase });
       strm.removeStrmFiles(t.id);
     }
+  });
+
+  ok('STRM 画质命名（飞牛识别版本）', () => {
+    assert.strictEqual(strm.strmFileName({ title: '饥饿游戏：收获日出', year: 2026 },
+      { fromName: '饥饿游戏.2026.2160p.WEB-DL.H.265.DV.Atmos.mkv', toName: 'x.mkv' }),
+      '饥饿游戏：收获日出-2026.2160p.WEB-DL.H265.DV.Atmos.strm');
+    assert.strictEqual(strm.strmFileName({ title: '钢铁侠', year: 2008 },
+      { fromName: '钢铁侠.2008.1080p.BluRay.X264.DTS-TnT.mkv' }),
+      '钢铁侠-2008.1080p.BluRay.H264.SDR.DTS.strm');
+    assert.strictEqual(strm.strmFileName({ title: '剧', year: 2025 },
+      { fromName: '剧.S01E02.2160p.WEB-DL.HEVC.HDR10+.DDP5.1.mkv', season: 1, episode: 2 }),
+      '剧-2025.S01E02.2160p.WEB-DL.H265.HDR10+.DDP.strm');
+    // 多版本画质不同自然区分
+    const a = strm.strmFileName({ title: '片', year: 2026 }, { fromName: '片.2160p.WEB-DL.H265.mkv' });
+    const b = strm.strmFileName({ title: '片', year: 2026 }, { fromName: '片.1080p.BluRay.H264.mkv' });
+    assert.notStrictEqual(a, b);
   });
 
   console.log('字幕（命名/季集匹配/解压/降级）');
