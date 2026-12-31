@@ -2,23 +2,23 @@
  "files": [
   {
    "name": "server.js",
-   "size": 43387,
-   "sha256": "d233cdc2b7bf8188ec39f31611fdaaad42e24d445fef887061f96f61ea3f00f7"
+   "size": 43397,
+   "sha256": "f99f015d020dbe1c1d7a68ed11c2b2bf1013c4d835e59dc6451480bc27738048"
   },
   {
    "name": "config.js",
-   "size": 28459,
-   "sha256": "2dea9ef9b3d061c115336b3765d303600c6700296c315497da7d71f392c7f390"
+   "size": 29145,
+   "sha256": "5788d4080ada6464023501cd9753d8bfdec7b788c7518f5425ffb2ad1178849c"
   },
   {
    "name": "db.js",
-   "size": 13789,
-   "sha256": "43859222454efee7386a69c495aff2a78da483c1db79e41059f1cb8a67c13e2e"
+   "size": 13787,
+   "sha256": "f07ca2aeb533398d7e52119425a50290d57bd352297391bed9ddb7fa7754d63c"
   },
   {
    "name": "logger.js",
-   "size": 9106,
-   "sha256": "7f4783f07e6f0c893427d9f37f3c9431b808cfc2ef8b535b4b481ff7590ff86b"
+   "size": 9073,
+   "sha256": "5ebbfe1721a6a76fca27a733d9c6789ae3ecce86cb29e00681b96b6d3b8bcae2"
   },
   {
    "name": "metadata.js",
@@ -62,8 +62,8 @@
   },
   {
    "name": "strm.js",
-   "size": 4740,
-   "sha256": "1154d7b9fdedae55b1eb3eea6a8149b8d22c2d9c7b8b82be5b85b52b82950a14"
+   "size": 4786,
+   "sha256": "2a43f3671787787b61e1860bdbc8725e151c3a4e6111c73395a83fb8455def5a"
   },
   {
    "name": "proxy-fetch.js",
@@ -81,6 +81,11 @@
    "sha256": "0d80d08374352e4d8c056618cff76803af25ae932cb9a9f29424d89faadb3767"
   },
   {
+   "name": "paths.js",
+   "size": 441,
+   "sha256": "aae44911fd678f536ad8740fa86b4ff635ca0564eed84adc30cccf29d6bd82f1"
+  },
+  {
    "name": "subtitle.js",
    "size": 62475,
    "sha256": "98284fc79a2dbedda7705637b29476f2a3b394ccd0407ae238f19b3230dfcb5a"
@@ -92,8 +97,8 @@
   },
   {
    "name": "update.js",
-   "size": 12278,
-   "sha256": "805bb5dd2879883da9cba3f5a40023efaab869a289b11b7776917d7b9a5efcbc"
+   "size": 12290,
+   "sha256": "67e48c87dae00698ee291fe7884b1feba885da849510dd1cb9a46952c8f29dff"
   },
   {
    "name": "public/app.js",
