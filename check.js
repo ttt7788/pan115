@@ -22,11 +22,11 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
 (async () => {
   console.log('搜索解析');
   const html = `
-  <div class="tgme_widget_message_wrap"><div data-post="chan/101">
+  <div class="tgme_widget_message_wrap" data-post="testchan/1"><div data-post="chan/101">
     <div class="tgme_widget_message_text">📺 诛仙 (2022) S03E17 2160p HDR 中字 12.5GB<br>
     <a href="https://115.com/s/swabc123?password=xy12">115网盘</a>
     <a href="https://pan.quark.cn/s/qk999">夸克</a></div></div></div>
-  <div class="tgme_widget_message_wrap"><div data-post="chan/102">
+  <div class="tgme_widget_message_wrap" data-post="testchan/1"><div data-post="chan/102">
     <div class="tgme_widget_message_text">诛仙 全集 1080p 提取码：ab34 https://115.com/s/swdef456</div></div></div>`;
   const msgs = search.parseChannelHtml(html);
   ok('解析 TG 预览页消息', () => assert.strictEqual(msgs.length, 2));
@@ -1237,6 +1237,29 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     } finally {
       target.close(); proxySrv.close();
     }
+  });
+
+  await okAsync('TG 频道搜索失败重试 1 次 + 单频道超时 25 秒（mock）', async () => {
+    const searchMod = require('./search');
+    assert.strictEqual(searchMod.TG_CHANNEL_TIMEOUT_MS, 25000);
+    let calls = 0;
+    const html = '<div class="tgme_widget_message_wrap" data-post="testchan/1"><div class="tgme_widget_message_text">测试 https://115.com/s/abc?password=1234</div></div>';
+    const flaky = async () => {
+      calls++;
+      if (calls === 1) throw new Error('连接超时');
+      return { ok: true, status: 200, text: async () => html };
+    };
+    const msgs = await searchMod.fetchChannelSearch('testchan', '测试', 1000, flaky);
+    assert.strictEqual(calls, 2);
+    assert.strictEqual(msgs.length, 1);
+    let calls2 = 0;
+    const alwaysFail = async () => { calls2++; throw new Error('连接超时'); };
+    const none = await searchMod.fetchChannelSearch('testchan', '测试', 1000, alwaysFail);
+    assert.strictEqual(calls2, 2);
+    assert.deepStrictEqual(none, []);
+    const serverSrc = require('fs').readFileSync(require('path').join(__dirname, 'server.js'), 'utf8');
+    assert.ok(serverSrc.includes("'https://telegram.org/'") && serverSrc.includes('20000'));
+    assert.ok(serverSrc.includes('t.me、telegram.org 设为走代理'));
   });
 
   // 清理自检数据，恢复配置
