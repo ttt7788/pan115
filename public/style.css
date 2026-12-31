@@ -548,3 +548,27 @@ input[type=checkbox]{accent-color:var(--accent);width:17px;height:17px;vertical-
 body.admin-mode .hero{width:calc(100vw - 248px);margin:0 calc(50% - (100vw - 248px)/2)}
 @media (max-width:900px){body.admin-mode .hero{width:100vw;margin:0 calc(50% - 50vw)}}
 .wide-card.reveal.in:hover{transform:translateY(-4px)}
+
+/* ---------- 资源搜索加载动画 ---------- */
+.search-loading{padding:44px 0 36px;text-align:center}
+.radar{position:relative;width:84px;height:84px;margin:0 auto 20px}
+.radar-ring{position:absolute;inset:0;border-radius:50%;border:2px solid var(--accent);opacity:0;animation:radarPulse 2.4s ease-out infinite}
+.radar-ring.r2{animation-delay:.8s}.radar-ring.r3{animation-delay:1.6s}
+.radar-dot{position:absolute;left:50%;top:50%;width:14px;height:14px;margin:-7px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 6px rgba(23,92,64,.14);animation:dotBreath 1.6s ease-in-out infinite}
+@keyframes radarPulse{0%{transform:scale(.18);opacity:.55}100%{transform:scale(1);opacity:0}}
+@keyframes dotBreath{0%,100%{transform:scale(1)}50%{transform:scale(1.25)}}
+.search-loading-title{font-size:17px;font-weight:700;color:var(--text);letter-spacing:.02em}
+.search-loading-title .dots i{font-style:normal;animation:dotFade 1.4s infinite}
+.search-loading-title .dots i:nth-child(2){animation-delay:.2s}
+.search-loading-title .dots i:nth-child(3){animation-delay:.4s}
+@keyframes dotFade{0%,60%,100%{opacity:.15}30%{opacity:1}}
+.search-loading-sub{position:relative;height:22px;margin-top:6px;color:var(--muted);font-size:13.5px}
+.search-loading-sub span{position:absolute;left:0;right:0;opacity:0;animation:subCycle 6s infinite}
+.search-loading-sub span:nth-child(2){animation-delay:2s}
+.search-loading-sub span:nth-child(3){animation-delay:4s}
+@keyframes subCycle{0%{opacity:0;transform:translateY(4px)}6%,28%{opacity:1;transform:none}34%,100%{opacity:0}}
+.skeleton-rows{max-width:640px;margin:28px auto 0;display:grid;gap:12px;padding:0 8px}
+.skeleton-row{height:64px;border-radius:16px;background:linear-gradient(100deg,var(--surface-2) 40%,#fff 50%,var(--surface-2) 60%);background-size:200% 100%;animation:shimmer 1.6s linear infinite;border:1px solid var(--line-soft)}
+.skeleton-row:nth-child(2){animation-delay:.15s;opacity:.75}
+.skeleton-row:nth-child(3){animation-delay:.3s;opacity:.5}
+@keyframes shimmer{from{background-position:120% 0}to{background-position:-80% 0}}
