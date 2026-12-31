@@ -23,6 +23,22 @@ function assertWritable() {
 
 function playKey() { return crypto.randomBytes(12).toString('base64url'); }
 
+/** 原文件扩展名（小写，无点）；无扩展名回退 mkv——飞牛影视等播放器靠 URL 扩展名识别容器 */
+function extOf(fileName) {
+  const m = String(fileName || '').match(/\.([A-Za-z0-9]{2,5})$/);
+  return m ? m[1].toLowerCase() : 'mkv';
+}
+/** 播放路径：/play/<id>.<原扩展名>?k=密钥 */
+function playPath(id, fileName, key) {
+  return '/play/' + id + '.' + extOf(fileName) + (key ? '?k=' + encodeURIComponent(key) : '');
+}
+function isLocalBase(base) { return /\/\/(localhost|127\.0\.0\.1)(:|$)/.test(base || ''); }
+function warnIfLocalBase(base) {
+  if (!config.get().publicBaseUrl && isLocalBase(base)) {
+    logger.warn('strm', 'STRM 播放地址是本机地址（' + base + '），飞牛影视等外部播放器打不开；请在设置→STRM 填对外访问地址（NAS 局域网地址如 http://192.168.x.x:3200），然后点「重写全部 STRM 地址」');
+  }
+}
+
 /**
  * 为已落位文件生成 STRM：写本地 .strm 文件 + 落库。
  * actions: organize 计划动作（含 fileId/pickcode/toName/relDir/season/episode/subtitle）
@@ -30,9 +46,7 @@ function playKey() { return crypto.randomBytes(12).toString('base64url'); }
  */
 function generateStrm(title, subscriptionId, actions, origin) {
   const base = (config.get().publicBaseUrl || origin || 'http://127.0.0.1:3200').replace(/\/$/, '');
-  if (/\/\/(localhost|127\.0\.0\.1)(:|$)/.test(base)) {
-    logger.warn('strm', 'STRM 播放地址是本机地址（' + base + '），外部播放器可能打不开；请在设置填对外访问地址或从对外链接访问后重新处理');
-  }
+  warnIfLocalBase(base);
   const made = [];
   const seenPath = new Set();
   for (const a of actions) {
@@ -48,7 +62,7 @@ function generateStrm(title, subscriptionId, actions, origin) {
     });
     const abs = path.join(strmRoot(), relPath);
     fs.mkdirSync(path.dirname(abs), { recursive: true });
-    fs.writeFileSync(abs, base + '/play/' + id + '?k=' + key + '\n');
+    fs.writeFileSync(abs, base + playPath(id, a.toName, key) + '\n');
     made.push({ id, relPath, fileName: a.toName, season: a.season, episode: a.episode });
   }
   if (made.length) logger.info('strm', '生成 ' + made.length + ' 个 STRM：《' + title.title + '》', made.map(m => m.relPath));
@@ -99,9 +113,33 @@ function publicStrmFile(f) {
   }));
   return {
     id: f.id, fileName: f.fileName, relPath: f.relPath, season: f.season, episode: f.episode,
-    playUrl: '/play/' + f.id + (key ? '?k=' + encodeURIComponent(key) : ''),
+    playUrl: playPath(f.id, f.fileName, key),
     subtitle: subs[0] || null, subtitles: subs
   };
 }
 
-module.exports = { assertWritable, generateStrm, removeStrmFiles, removeStrmRecords, STRM_ROOT, strmRoot, playKey, findSubtitleFile, findSubtitleFiles, publicStrmFile };
+/** 按当前对外地址批量重写全部存量 .strm（新格式带扩展名）；返回 {total, ok, failed, base} */
+function rewriteAllStrm(origin) {
+  const base = (config.get().publicBaseUrl || origin || 'http://127.0.0.1:3200').replace(/\/$/, '');
+  warnIfLocalBase(base);
+  const root = path.resolve(strmRoot());
+  const files = db.listAllStrmFiles();
+  let ok = 0, failed = 0;
+  for (const f of files) {
+    try {
+      const abs = path.resolve(root, String(f.relPath || ''));
+      if (!abs.startsWith(root + path.sep)) throw new Error('路径不在 STRM 目录内');
+      const key = f.playKey || config.get().playKey || '';
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, base + playPath(f.id, f.fileName, key) + '\n');
+      ok++;
+    } catch (e) {
+      failed++;
+      logger.warn('strm', '重写 STRM 失败（' + f.relPath + '）：' + e.message);
+    }
+  }
+  logger.info('strm', '重写全部 STRM 地址：共 ' + files.length + ' 个，成功 ' + ok + '，失败 ' + failed + '，对外地址 ' + base);
+  return { total: files.length, ok, failed, base };
+}
+
+module.exports = { assertWritable, generateStrm, removeStrmFiles, removeStrmRecords, STRM_ROOT, strmRoot, playKey, findSubtitleFile, findSubtitleFiles, publicStrmFile, extOf, playPath, rewriteAllStrm };
