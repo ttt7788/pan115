@@ -1,0 +1,6 @@
+config.json
+data/
+strm/
+shots/
+.env-proxy
+logs/
