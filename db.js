@@ -210,6 +210,7 @@ function listAllStrmFiles() {
 function deleteStrmFiles(titleId) { db.prepare('DELETE FROM strm_files WHERE title_id=?').run(titleId); }
 function deleteStrmFile(id) { db.prepare('DELETE FROM strm_files WHERE id=?').run(id); }
 function updateStrmPickcode(id, pickcode) { db.prepare('UPDATE strm_files SET pickcode=? WHERE id=?').run(pickcode, id); }
+function updateStrmRelPath(id, relPath) { db.prepare('UPDATE strm_files SET rel_path=? WHERE id=?').run(relPath, id); }
 
 function addOrganizeRecord({ subscriptionId, titleId, kind, detail }) {
   db.prepare('INSERT INTO organize_records(subscription_id,title_id,kind,detail,created_at) VALUES(?,?,?,?,?)')
@@ -281,6 +282,6 @@ module.exports = {
   db, upsertTitle, getTitle, upsertResources, listResources, markResourceDead, clearResourceDead,
   getSubscription, createSubscription, updateSubscription, listSubscriptions, deleteSubscription, getResource,
   addOrganizeRecord, listOrganizeRecords,
-  addStrmFile, getStrmFile, listStrmFiles, listAllStrmFiles, deleteStrmFiles, deleteStrmFile, updateStrmPickcode,
+  addStrmFile, getStrmFile, listStrmFiles, listAllStrmFiles, deleteStrmFiles, deleteStrmFile, updateStrmPickcode, updateStrmRelPath,
   insertLogs, queryLogs, exportLogs, clearLogs, cleanupLogs
 };
