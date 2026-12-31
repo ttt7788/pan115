@@ -1,0 +1,127 @@
+{
+  "port": 3200,
+  "adminPassword": "改成你的管理员密码",
+  "siteName": "115影库",
+  "homeSections": {
+    "trending": true,
+    "movie": true,
+    "tv": true
+  },
+  "adultFilter": true,
+  "tmdbApiKey": "",
+  "tmdbReadToken": "",
+  "tmdbAuthMode": "v3",
+  "tmdbApiBase": "https://api.tmdb.org/3",
+  "tmdbLanguage": "zh-CN",
+  "tmdbRegion": "",
+  "tmdbImageBase": "https://image.tmdb.org/t/p",
+  "tmdbTimeoutSec": 15,
+  "tgChannels": [],
+  "pansouChannels": [
+    "tgsearchers7"
+  ],
+  "pansouEnabled": true,
+  "pansouApiUrl": "",
+  "searchTimeoutSec": 15,
+  "searchQualityPreference": "2160p",
+  "searchMinSizeMB": 0,
+  "searchExcludeKeywords": [],
+  "searchPerSourceLimit": 30,
+  "pan115Cookie": "",
+  "pan115Accounts": [],
+  "rootDirName": "115影库",
+  "dirs": {
+    "pending": "待整理",
+    "library": "媒体库",
+    "redundant": "冗余数据",
+    "existing": "已存在"
+  },
+  "dirCids": {},
+  "transferConcurrency": 2,
+  "organize": {
+    "enabled": true,
+    "categoryYaml": "# 二级分类规则：从上到下顺序匹配，第一条命中的生效\n# match 条件：type=movie|tv（电影/剧集）、lang=原语言代码（如 zh/ja/ko/en）、genre=TMDB 类型编号（16 动画 / 99 纪录片 / 10764 真人秀 / 10767 脱口秀）\n# category 为媒体库下的相对目录（用 / 分层）\n- match: type=movie, genre=16\n  category: 电影/动画电影\n- match: type=movie, lang=zh\n  category: 电影/华语电影\n- match: type=movie\n  category: 电影/外语电影\n- match: type=tv, genre=99\n  category: 电视剧/纪录片\n- match: type=tv, genre=10764\n  category: 电视剧/综艺\n- match: type=tv, genre=10767\n  category: 电视剧/综艺\n- match: type=tv, genre=16, lang=ja\n  category: 电视剧/日番\n- match: type=tv, genre=16\n  category: 电视剧/国漫\n- match: type=tv, lang=zh\n  category: 电视剧/国产剧\n- match: type=tv, lang=ja\n  category: 电视剧/日韩剧\n- match: type=tv, lang=ko\n  category: 电视剧/日韩剧\n- match: type=tv, lang=en\n  category: 电视剧/欧美剧\n- match: type=tv\n  category: 电视剧/其它",
+    "namingTemplate": "{title}.{year}.{quality}",
+    "episodeNamingTemplate": "{title}.S{season:02}E{episode:02}",
+    "seasonDirTemplate": "Season {season:02}",
+    "lowConfidence": "review"
+  },
+  "wash": {
+    "enabled": true,
+    "dimensions": [
+      {
+        "key": "resolution",
+        "enabled": true
+      },
+      {
+        "key": "hdr",
+        "enabled": true
+      },
+      {
+        "key": "source",
+        "enabled": true
+      },
+      {
+        "key": "codec",
+        "enabled": true
+      },
+      {
+        "key": "audio",
+        "enabled": true
+      },
+      {
+        "key": "fps",
+        "enabled": true
+      },
+      {
+        "key": "subtitle",
+        "enabled": true
+      }
+    ],
+    "excludeCam": true,
+    "sizeStrategy": "larger",
+    "keepEarlierOnTie": true
+  },
+  "publicBaseUrl": "",
+  "playKey": "",
+  "strm": {
+    "videoExtensions": "mkv,mp4,avi,ts,m2ts,mov,wmv,flv,rmvb,iso,mpg,mpeg,webm",
+    "syncSubtitles": true,
+    "syncNfo": true,
+    "syncPoster": true,
+    "forceRefreshMetadata": false,
+    "outputDir": "strm"
+  },
+  "subtitle": {
+    "enabled": true,
+    "language": "chs",
+    "format": "any",
+    "strictness": "normal",
+    "rateLimitPerMinute": 5,
+    "assrt": {
+      "enabled": true,
+      "token": ""
+    },
+    "opensubtitles": {
+      "enabled": true,
+      "apiKey": "",
+      "username": "",
+      "password": ""
+    }
+  },
+  "log": {
+    "level": "info",
+    "retentionDays": 14
+  },
+  "network": {
+    "proxy": "",
+    "tgNotifyEnabled": false,
+    "tgBotToken": "",
+    "tgChatId": "",
+    "notifyEvents": {
+      "transferDone": true,
+      "organizeDone": true,
+      "failed": true
+    }
+  }
+}
