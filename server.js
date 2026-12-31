@@ -23,6 +23,7 @@ const metadata = require('./metadata');
 const offline = require('./offline');
 const manualOrganize = require('./manual-organize');
 const strmLib = require('./strm');
+const { proxyFetch, parseProxy } = require('./proxy-fetch');
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const IMG_CACHE = path.join(__dirname, 'data', 'imgcache');
@@ -549,6 +550,44 @@ const server = http.createServer(async (req, res) => {
       config.save({ playKey: crypto.randomBytes(12).toString('base64url') });
       return sendJson(res, 200, { ok: true, playKey: config.get().playKey, settings: config.masked() });
     }
+    if (pathname === '/api/settings/proxy-test' && req.method === 'POST') {
+      const body = await readBody(req);
+      const cur = config.get();
+      let proxy = typeof body.proxy === 'string' ? body.proxy.trim() : '';
+      if (proxy.includes('••••')) proxy = (cur.network || {}).proxy || '';
+      const enabled = body.proxyEnabled !== false;
+      if (enabled && proxy && !parseProxy(proxy)) {
+        return sendJson(res, 400, { error: '代理地址格式不对，应如 http://127.0.0.1:7890' });
+      }
+      const useProxy = enabled ? proxy : '';
+      const channel = ((cur.tgChannels || []).find(c => c && c.enabled !== false) || {}).name || 'telegram';
+      const tmdbBase = (cur.tmdbApiBase || 'https://api.tmdb.org/3').replace(/\/$/, '');
+      const tmdbUrl = tmdbBase + '/configuration' + (cur.tmdbApiKey && !cur.tmdbReadToken && cur.tmdbAuthMode !== 'v4'
+        ? '?api_key=' + encodeURIComponent(cur.tmdbApiKey) : '');
+      const tmdbHeaders = (cur.tmdbReadToken || (cur.tmdbApiKey && cur.tmdbAuthMode === 'v4'))
+        ? { Authorization: 'Bearer ' + (cur.tmdbReadToken || cur.tmdbApiKey) } : {};
+      const probe = async (label, url, headers) => {
+        const t0 = Date.now();
+        const ctl = new AbortController();
+        const timer = setTimeout(() => ctl.abort(), 12000);
+        try {
+          const r = await proxyFetch(url, { headers, signal: ctl.signal, proxy: useProxy, maxBytes: 2 * 1024 * 1024 });
+          await r.text().catch(() => '');
+          const ms = Date.now() - t0;
+          if (r.ok) return { ok: true, ms, message: label + ' 连通（' + ms + 'ms）' };
+          return { ok: true, ms, message: label + ' 可达但返回 HTTP ' + r.status + '（' + ms + 'ms，网络通，可能是 Key 未配置）' };
+        } catch (e) {
+          return { ok: false, ms: Date.now() - t0, message: label + ' 不通：' + (e.name === 'AbortError' ? '连接超时' : e.message) };
+        } finally { clearTimeout(timer); }
+      };
+      const [tmdbR, tgR] = await Promise.all([
+        probe('TMDB', tmdbUrl, tmdbHeaders),
+        probe('TG 频道', 'https://t.me/s/' + encodeURIComponent(channel), { 'User-Agent': 'Mozilla/5.0' })
+      ]);
+      const via = useProxy ? '经代理 ' + parseProxy(useProxy).display : '直连（未用代理）';
+      logger.info('system', '代理测试（' + via + '）：' + tmdbR.message + '；' + tgR.message);
+      return sendJson(res, 200, { ok: tmdbR.ok && tgR.ok, via, tmdb: tmdbR, tg: tgR });
+    }
     if (pathname === '/api/settings' && req.method === 'POST') {
       const body = await readBody(req);
       const err = config.validatePatch(body);
@@ -673,12 +712,16 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-/* HTTP 代理：写入环境变量（Node 需以 NODE_USE_ENV_PROXY=1 启动才对 fetch 生效，改后重启服务） */
+/* 代理：TMDB/TG/盘搜/字幕经 proxy-fetch.js 现读配置即时生效；
+   环境变量仅作其余 fetch 的兜底，未配置代理时不动（保留云端注入的出网代理） */
 function applyProxyEnv() {
-  const proxy = config.get().network && config.get().network.proxy;
-  if (proxy) {
-    process.env.http_proxy = proxy; process.env.https_proxy = proxy;
-    process.env.HTTP_PROXY = proxy; process.env.HTTPS_PROXY = proxy;
+  const n = config.get().network || {};
+  if (n.proxy && n.proxyEnabled !== false) {
+    process.env.http_proxy = n.proxy; process.env.https_proxy = n.proxy;
+    process.env.HTTP_PROXY = n.proxy; process.env.HTTPS_PROXY = n.proxy;
+  } else if (n.proxy && n.proxyEnabled === false) {
+    delete process.env.http_proxy; delete process.env.https_proxy;
+    delete process.env.HTTP_PROXY; delete process.env.HTTPS_PROXY;
   }
 }
 applyProxyEnv();
