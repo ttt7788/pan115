@@ -8,11 +8,11 @@ const logger = require('./logger');
 
 function strmRoot() {
   const rel = (config.get().strm && config.get().strm.outputDir) || 'strm';
-  const abs = path.join(__dirname, rel);
+  const abs = path.isAbsolute(rel) ? rel : path.join(require('./paths').DATA_ROOT, rel);
   fs.mkdirSync(abs, { recursive: true });
   return abs;
 }
-const STRM_ROOT = path.join(__dirname, 'strm');
+const STRM_ROOT = require('./paths').strmDir;
 fs.mkdirSync(STRM_ROOT, { recursive: true });
 
 function playKey() { return crypto.randomBytes(12).toString('base64url'); }
