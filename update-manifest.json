@@ -97,13 +97,13 @@
   },
   {
    "name": "public/style.css",
-   "size": 38951,
-   "sha256": "2d2658e845a91a6967665c72caf598256d5bf9ece7a64f21a86009343d092f60"
+   "size": 38764,
+   "sha256": "f838176c3654edeff862a2ab6b0005c0b247bf63f770d3d1ee8e74f86024185d"
   },
   {
    "name": "public/index.html",
-   "size": 5548,
-   "sha256": "9eac9a853544351d702761eacec458506a4722dc48b1705b63dc9aed0e81caf8"
+   "size": 5540,
+   "sha256": "c510260eefd1ab1e876f6441a44e3f7a18d06b8c2367c4fdbcd9231356eeda6a"
   },
   {
    "name": "public/vendor/artplayer.js",
