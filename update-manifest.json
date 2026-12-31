@@ -2,8 +2,8 @@
  "files": [
   {
    "name": "server.js",
-   "size": 43397,
-   "sha256": "f99f015d020dbe1c1d7a68ed11c2b2bf1013c4d835e59dc6451480bc27738048"
+   "size": 43760,
+   "sha256": "879bb60b91f503967dbd034e3119d8185bedfbbdd98129b3544cce26d61e23e7"
   },
   {
    "name": "config.js",
@@ -12,8 +12,8 @@
   },
   {
    "name": "db.js",
-   "size": 13787,
-   "sha256": "f07ca2aeb533398d7e52119425a50290d57bd352297391bed9ddb7fa7754d63c"
+   "size": 14099,
+   "sha256": "8f1092207cc0662653c5cd1cf3b5855736b1511512a5fd7f8fd87abf9df8c328"
   },
   {
    "name": "logger.js",
@@ -62,8 +62,8 @@
   },
   {
    "name": "strm.js",
-   "size": 5042,
-   "sha256": "cb27046f2e2672744bfffaebde5a0bd3b2adff89c3f75ae0ee5a78fde17447e8"
+   "size": 6853,
+   "sha256": "b16df63570470e577e3f9f3d989621aa46e8833bb0cb7ef6f29be6e3ed679652"
   },
   {
    "name": "proxy-fetch.js",
@@ -102,8 +102,8 @@
   },
   {
    "name": "public/app.js",
-   "size": 99046,
-   "sha256": "90d54510b1a1343e7a9d18dd8034bb6cd78945416756f04a35c6137b8ea6e5a6"
+   "size": 100246,
+   "sha256": "2467642571582347c08a83135d4034a885a39409fd0a5c7c542e9eef8e1dada9"
   },
   {
    "name": "public/style.css",
@@ -113,7 +113,7 @@
   {
    "name": "public/index.html",
    "size": 5466,
-   "sha256": "90327b64871022c6a3c67ad0a2b25bb9f28d56463ff0d1588c955c7b7e3dca51"
+   "sha256": "2e784e34e38436c9109b4584f666c3031963be5dd4cd76d1ccc45c14dfbc480f"
   },
   {
    "name": "public/vendor/artplayer.js",
