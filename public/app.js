@@ -1237,8 +1237,10 @@ async function renderSettings() {
         </div>
         <div class="row" style="justify-content:flex-start;margin:10px 0 4px">
           <button class="ghost-btn" id="proxy-test" type="button">测试连接</button>
+          <button class="ghost-btn" id="proxy-self-test" type="button">单独测代理</button>
           <span class="muted" id="proxy-test-result"></span>
         </div>
+        <div class="muted" id="proxy-self-test-result" style="white-space:pre-line;margin-top:6px"></div>
         <h3 style="margin-top:26px">TG 通知</h3>
         <div class="form-grid">
           ${F.check('set-notify-on', '启用 TG 通知', s.network.tgNotifyEnabled)}
@@ -1392,6 +1394,18 @@ async function renderSettings() {
       } catch (e) { out.textContent = e.message; }
       btn.disabled = false;
     });
+    document.getElementById('proxy-self-test').addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget; btn.disabled = true;
+      const out = document.getElementById('proxy-self-test-result');
+      out.textContent = '正在单独测试代理（端口 + 握手）…';
+      try {
+        const r = await api('/api/settings/proxy-self-test', postJson({ proxy: val('set-proxy') }));
+        out.textContent = '结论：' + r.verdict + (r.proxy ? '（' + r.proxy + '）' : '')
+          + '\n' + (r.steps || []).map(st => (st.ok ? '✓ ' : '✗ ') + st.name + '：' + st.message).join('\n')
+          + (r.hint ? '\n提示：' + r.hint : '');
+      } catch (e) { out.textContent = e.message; }
+      btn.disabled = false;
+    });
     document.getElementById('code-update').addEventListener('click', async (ev) => {
       const btn = ev.currentTarget; btn.disabled = true;
       const out = document.getElementById('code-update-result');
@@ -1401,6 +1415,32 @@ async function renderSettings() {
         const r = await api('/api/update/pull', { method: 'POST' });
         out.textContent = r.message + (r.updated && r.updated.length ? '：' + r.updated.join('、') : '');
         toast(r.message);
+        if (r.restarting) {
+          out.textContent = '更新完成，正在自动重启…';
+          toast('更新完成，正在自动重启…');
+          // 轮询健康接口，服务恢复后自动刷新页面（无需手动重启）
+          const startedAt = Date.now();
+          let sawDown = false;
+          const poll = async () => {
+            try {
+              const resp = await fetch('/api/site?t=' + Date.now(), { cache: 'no-store' });
+              if (resp.ok && (sawDown || Date.now() - startedAt > 6000)) {
+                out.textContent = '重启完成，正在刷新页面…';
+                location.reload();
+                return;
+              }
+              if (!resp.ok) sawDown = true;
+            } catch { sawDown = true; }
+            if (Date.now() - startedAt > 60000) {
+              out.textContent = '自动重启等待超时，请手动刷新页面';
+              btn.disabled = false;
+              return;
+            }
+            setTimeout(poll, 1000);
+          };
+          setTimeout(poll, 1500);
+          return; // 重启中保持按钮禁用，刷新后恢复
+        }
       } catch (e) { out.textContent = e.message; toast(e.message); }
       btn.disabled = false;
     });
