@@ -1,0 +1,1508 @@
+'use strict';
+const app = document.getElementById('app');
+let authed = false;
+let siteName = '115影库';
+let heroTimer = null;
+let routeSeq = 0;
+
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const img = u => u ? '/img?u=' + encodeURIComponent(u) : '';
+const poster = t => img(t.poster) || 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="300" height="450"><rect width="100%" height="100%" fill="#f1eee6"/><text x="50%" y="52%" fill="#a1a1a6" font-size="20" text-anchor="middle">' + esc(t.title || '') + '</text></svg>');
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.remove('hidden');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => el.classList.add('hidden'), 3200);
+}
+async function api(path, opts) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 90000);
+  let r;
+  try { r = await fetch(path, { ...(opts || {}), signal: ctl.signal }); }
+  catch (e) { throw new Error(e.name === 'AbortError' ? '请求超时，请重试' : e.message); }
+  finally { clearTimeout(timer); }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    if (r.status === 401 && authed && !path.startsWith('/api/login') && !path.startsWith('/api/me')) {
+      authed = false; refreshAuth().then(openLogin).catch(() => {});
+    }
+    throw new Error(j.error || ('请求失败 ' + r.status));
+  }
+  return j;
+}
+async function copyText(text, okMsg) {
+  try { await navigator.clipboard.writeText(text); toast(okMsg); }
+  catch { toast('复制失败，请手动复制'); }
+}
+const postJson = body => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+const loading = text => '<div class="loading"><div class="spinner"></div>' + esc(text || '加载中…') + '</div>';
+
+/* ---------------- ArtPlayer 网页播放（MIT，public/vendor） ---------------- */
+let artPlayer = null;
+let playerState = { playlist: [], index: -1, title: '', subtitleIndex: 0 };
+const PLAYER_PREFS_KEY = 'pan115-player-prefs';
+const PLAYER_PROGRESS_KEY = 'pan115-player-progress';
+function playerPrefs() {
+  try { return { rate: 1, autoNext: true, subSize: 20, subColor: '#ffffff', subBg: 'none', ...JSON.parse(localStorage.getItem(PLAYER_PREFS_KEY) || '{}') }; }
+  catch { return { rate: 1, autoNext: true, subSize: 20, subColor: '#ffffff', subBg: 'none' }; }
+}
+function savePlayerPrefs(patch) {
+  try { localStorage.setItem(PLAYER_PREFS_KEY, JSON.stringify({ ...playerPrefs(), ...patch })); } catch { /* 隐私模式 */ }
+}
+function playerProgressAll() {
+  try { return JSON.parse(localStorage.getItem(PLAYER_PROGRESS_KEY) || '{}') || {}; } catch { return {}; }
+}
+function savePlayerProgress(id, t, d) {
+  try {
+    const all = playerProgressAll();
+    if (!t || t < 10 || (d && t / d >= 0.95)) delete all[id];
+    else all[id] = { t: Math.floor(t), d: Math.floor(d || 0), at: Date.now() };
+    localStorage.setItem(PLAYER_PROGRESS_KEY, JSON.stringify(all));
+  } catch { /* 隐私模式 */ }
+}
+function resumeAt(id) {
+  const p = playerProgressAll()[id];
+  if (!p || !(p.t > 10)) return 0;
+  if (p.d && p.t / p.d >= 0.95) return 0;
+  return p.t;
+}
+function epLabel(f) {
+  return f.season != null && f.episode != null
+    ? ' S' + String(f.season).padStart(2, '0') + 'E' + String(f.episode).padStart(2, '0') : '';
+}
+function sortPlaylist(list) {
+  return [...(list || [])].filter(f => f && f.playUrl).sort((a, b) =>
+    (a.season ?? 999) - (b.season ?? 999) || (a.episode ?? 999) - (b.episode ?? 999) || a.id - b.id);
+}
+function destroyArt() {
+  if (artPlayer) {
+    try { const f = playerState.playlist[playerState.index]; if (f) savePlayerProgress(f.id, artPlayer.currentTime, artPlayer.duration); } catch { /* ignore */ }
+    try { artPlayer.destroy(true); } catch { /* 已销毁 */ }
+    artPlayer = null;
+  }
+}
+function closePlayer() {
+  destroyArt();
+  playerState = { playlist: [], index: -1, title: '', subtitleIndex: 0 };
+  document.getElementById('player-box').innerHTML = '';
+  document.getElementById('player-modal').classList.add('hidden');
+}
+function fmtTime(sec) {
+  sec = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60;
+  return (h ? h + ':' : '') + String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
+}
+function renderPlayerChrome() {
+  const { playlist, index, title } = playerState;
+  const file = playlist[index];
+  const prefs = playerPrefs();
+  document.getElementById('player-title').textContent = (title || '') + epLabel(file) || file.fileName || '播放';
+  document.getElementById('player-file').textContent = file.fileName || file.relPath || '';
+  document.getElementById('player-file').title = file.relPath || '';
+  const nextBtn = document.getElementById('player-next');
+  nextBtn.disabled = index >= playlist.length - 1;
+  nextBtn.classList.toggle('hidden', playlist.length < 2);
+  document.getElementById('player-auto-next').checked = prefs.autoNext !== false;
+  document.getElementById('player-sub-size').value = String(prefs.subSize || 20);
+  document.getElementById('player-sub-color').value = prefs.subColor || '#ffffff';
+  document.getElementById('player-sub-bg').value = prefs.subBg || 'none';
+  const subs = file.subtitles && file.subtitles.length ? file.subtitles : (file.subtitle ? [file.subtitle] : []);
+  const sel = document.getElementById('player-subtitle');
+  sel.innerHTML = subs.length
+    ? subs.map((x, i) => `<option value="${i}">${esc(x.name || ('字幕 ' + (i + 1)))}</option>`).join('') + '<option value="-1">关闭字幕</option>'
+    : '<option value="-1">无字幕</option>';
+  sel.value = String(playerState.subtitleIndex);
+  sel.disabled = !subs.length;
+  const eps = document.getElementById('player-eps');
+  eps.classList.toggle('hidden', playlist.length < 2);
+  eps.innerHTML = playlist.length < 2 ? '' : playlist.map((f, i) =>
+    `<button type="button" class="player-ep ${i === index ? 'active' : ''}" data-i="${i}">${esc(epLabel(f).trim() || ('第 ' + (i + 1) + ' 条'))}</button>`).join('');
+  eps.querySelectorAll('.player-ep').forEach(b => b.addEventListener('click', () => playAt(Number(b.dataset.i))));
+}
+function playAt(index, keepTime) {
+  const file = playerState.playlist[index];
+  if (!file) return;
+  destroyArt();
+  playerState.index = index;
+  if (!keepTime) playerState.subtitleIndex = 0;
+  renderPlayerChrome();
+  const prefs = playerPrefs();
+  const name = (playerState.title || '') + epLabel(file);
+  const opts = {
+    container: '#player-box', url: file.playUrl, title: name,
+    autoplay: true, playbackRate: true, fullscreen: true, fullscreenWeb: true,
+    pip: true, setting: true, hotkey: true, theme: '#175c40', lang: 'zh-cn'
+  };
+  const subs = file.subtitles && file.subtitles.length ? file.subtitles : (file.subtitle ? [file.subtitle] : []);
+  const sub = subs[playerState.subtitleIndex];
+  if (sub && sub.url) {
+    opts.subtitle = { url: sub.url, type: sub.type || 'srt', encoding: 'utf-8',
+      style: { color: prefs.subColor || '#fff', fontSize: (prefs.subSize || 20) + 'px',
+        backgroundColor: prefs.subBg && prefs.subBg !== 'none' ? prefs.subBg : 'transparent',
+        textShadow: '0 1px 3px rgba(0,0,0,.9)' } };
+  }
+  artPlayer = new Artplayer(opts);
+  const startAt = keepTime || resumeAt(file.id);
+  let seeked = false;
+  artPlayer.on('video:loadedmetadata', () => {
+    try { if (prefs.rate && prefs.rate !== 1) artPlayer.playbackRate = prefs.rate; } catch { /* ignore */ }
+    if (startAt > 10 && !seeked) {
+      seeked = true;
+      try { artPlayer.currentTime = startAt; } catch { /* ignore */ }
+      if (!keepTime) toast('已从上次 ' + fmtTime(startAt) + ' 处继续播放');
+    }
+  });
+  let lastSave = 0;
+  artPlayer.on('video:timeupdate', () => {
+    const now = Date.now();
+    if (now - lastSave < 5000) return;
+    lastSave = now;
+    savePlayerProgress(file.id, artPlayer.currentTime, artPlayer.duration);
+  });
+  artPlayer.on('video:pause', () => savePlayerProgress(file.id, artPlayer.currentTime, artPlayer.duration));
+  artPlayer.on('video:ratechange', () => { try { savePlayerPrefs({ rate: artPlayer.playbackRate }); } catch { /* ignore */ } });
+  artPlayer.on('video:ended', () => {
+    savePlayerProgress(file.id, 0, 0);
+    if (playerPrefs().autoNext !== false && playerState.index < playerState.playlist.length - 1) {
+      toast('自动播放下一集');
+      playAt(playerState.index + 1);
+    }
+  });
+  artPlayer.on('error', () => {
+    toast('播放失败：浏览器可能不支持该编码（MKV/H.265/杜比视界/Atmos），建议用 PotPlayer 打开 STRM');
+    const hint = document.getElementById('player-hint');
+    if (hint) hint.textContent = '播放失败：浏览器可能不支持该编码（MKV / H.265 / 杜比视界 / Atmos）。建议用 PotPlayer 打开 STRM 文件播放。';
+  });
+}
+function openPlayer(file, titleName, playlist) {
+  if (!file || !file.playUrl) { toast('该 STRM 没有播放地址'); return; }
+  if (typeof Artplayer === 'undefined') { toast('播放器加载失败，请刷新页面'); return; }
+  const list = sortPlaylist(playlist && playlist.length ? playlist : [file]);
+  const index = Math.max(0, list.findIndex(f => f.id === file.id));
+  document.getElementById('player-modal').classList.remove('hidden');
+  document.getElementById('player-hint').textContent = '网页播放走 302 直链；MKV / H.265 / 杜比视界 / Atmos 等编码浏览器可能不支持，播不了请用 PotPlayer 打开 STRM 文件。';
+  playerState = { playlist: list, index, title: titleName || '', subtitleIndex: 0 };
+  playAt(index);
+}
+document.getElementById('player-close').addEventListener('click', closePlayer);
+document.getElementById('player-modal').addEventListener('click', e => { if (e.target.id === 'player-modal') closePlayer(); });
+document.getElementById('player-next').addEventListener('click', () => playAt(playerState.index + 1));
+document.getElementById('player-auto-next').addEventListener('change', e => savePlayerPrefs({ autoNext: e.target.checked }));
+document.getElementById('player-subtitle').addEventListener('change', e => {
+  playerState.subtitleIndex = Number(e.target.value);
+  playAt(playerState.index, artPlayer ? artPlayer.currentTime : 0);
+});
+for (const [id, key, num] of [['player-sub-size', 'subSize', true], ['player-sub-color', 'subColor'], ['player-sub-bg', 'subBg']]) {
+  document.getElementById(id).addEventListener('change', e => {
+    savePlayerPrefs({ [key]: num ? Number(e.target.value) : e.target.value });
+    playAt(playerState.index, artPlayer ? artPlayer.currentTime : 0);
+  });
+}
+
+function badgeHtml(t) {
+  return `<span class="badge ${t.mediaType === 'tv' ? 'tv' : ''}">${t.mediaType === 'tv' ? '剧集' : '电影'}</span>`
+    + (authed && t.subscriptionStatus === 'done' ? '<span class="badge done">已入库</span>'
+      : authed && t.subscribed ? '<span class="badge">已订阅</span>' : '');
+}
+function cardHtml(t) {
+  return `<a class="card reveal" href="#/title/${t.mediaType}/${t.tmdbId}">
+    <div class="card-media"><img class="poster" loading="lazy" src="${poster(t)}" alt="${esc(t.title)}">
+      <div class="card-hover">
+        <div class="hover-title">${esc(t.title)}</div>
+        <div class="hover-meta"><span class="rate">★ ${t.rating || '-'}</span><span>${t.year || ''}</span>${badgeHtml(t)}</div>
+        <p>${esc((t.overview || '暂无简介').slice(0, 90))}</p>
+        <span class="hover-cta">查看详情 →</span>
+      </div>
+    </div>
+    <div class="meta"><div class="name">${esc(t.title)}</div>
+      <div class="sub"><span>${t.year || ''}</span><span class="rate">★ ${t.rating || '-'}</span>${badgeHtml(t)}</div>
+    </div></a>`;
+}
+function rankCardHtml(t, i) {
+  return `<a class="rank-card reveal" href="#/title/${t.mediaType}/${t.tmdbId}">
+    <span class="rank-num">${i + 1}</span>
+    <span class="rank-poster"><img loading="lazy" src="${poster(t)}" alt="${esc(t.title)}">
+      <span class="rank-shade"></span>
+      <span class="rank-info"><span class="name">${esc(t.title)}</span>
+      <span class="sub">${t.year || ''} · <span class="rate">★ ${t.rating || '-'}</span></span></span>
+    </span></a>`;
+}
+function wideCardHtml(t) {
+  const bg = t.backdrop ? img(t.backdrop) : poster(t);
+  return `<a class="wide-card reveal" href="#/title/${t.mediaType}/${t.tmdbId}">
+    <img loading="lazy" src="${bg}" alt="${esc(t.title)}">
+    <span class="wide-shade"></span>
+    <span class="wide-info"><span class="name">${esc(t.title)}</span>
+      <span class="sub"><span class="rate">★ ${t.rating || '-'}</span> ${t.year || ''} ${(t.genres || []).slice(0, 2).map(g => esc(g.name)).join(' · ')}</span>
+    </span></a>`;
+}
+function skeletonRows() {
+  const sk = '<div class="sk-card"><div class="sk-poster"></div><div class="sk-line"></div><div class="sk-line short"></div></div>';
+  return [1, 2].map(() => `<section class="poster-row"><div class="sk-title"></div><div class="row-scroll">${sk.repeat(7)}</div></section>`).join('');
+}
+let revealIo = null;
+function observeReveal() {
+  if (revealIo) revealIo.disconnect();
+  revealIo = new IntersectionObserver(es => es.forEach(e => {
+    if (e.isIntersecting) { e.target.classList.add('in'); revealIo.unobserve(e.target); }
+  }), { threshold: 0.08 });
+  document.querySelectorAll('.reveal:not(.in)').forEach(el => revealIo.observe(el));
+}
+
+/* ---------------- 首页（Netflix 式 Hero 轮播 + 横向海报行） ---------------- */
+async function renderResources() {
+  const seq = routeSeq;
+  clearInterval(heroTimer);
+  document.body.classList.add('on-home');
+  app.innerHTML = `
+    <section class="hero" id="hero">
+      <div class="hero-slides" id="hero-slides"><div class="hero-skeleton"></div></div>
+      <div class="hero-shade"></div>
+      <div class="hero-inner">
+        <div class="hero-kicker" id="hero-kicker">${esc(siteName)} · 115 私人影库</div>
+        <h1 id="hero-title">想看什么，<em>搜一下</em>就入库</h1>
+        <div class="hero-meta" id="hero-meta"></div>
+        <p class="sub" id="hero-sub">TMDB 找片 · TG + 盘搜找 115 资源 · 订阅自动转存、整理分类、生成 STRM</p>
+        <div class="hero-actions" id="hero-actions"></div>
+        <form class="searchbox" id="search-form">
+          <svg class="search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input id="search-input" placeholder="输入片名，如：诛仙 / 肖申克的救赎" autocomplete="off">
+          <button class="primary-btn" type="submit">搜索</button>
+        </form>
+        <div class="hero-tags" id="hero-tags"></div>
+      </div>
+      <div class="hero-nav">
+        <span class="hero-count" id="hero-count"></span>
+        <div class="hero-dots" id="hero-dots"></div>
+      </div>
+    </section>
+    <div id="home-rows">${skeletonRows()}</div>
+    <footer class="site-footer">${esc(siteName)} · 搜索 TMDB 海报详情，订阅后自动转存 115、整理分类并生成 STRM</footer>`;
+  document.getElementById('search-form').addEventListener('submit', e => {
+    e.preventDefault();
+    const q = document.getElementById('search-input').value.trim();
+    if (q) location.hash = '#/search/' + encodeURIComponent(q);
+  });
+  try {
+    const data = await api('/api/home');
+    if (seq !== routeSeq) return;
+    if (data.siteName) { siteName = data.siteName; applySiteName(); }
+    const hero = (data.hero || []).filter(t => t.backdrop);
+    const slides = document.getElementById('hero-slides');
+    const dots = document.getElementById('hero-dots');
+    slides.innerHTML = hero.map((t, i) =>
+      `<img class="hero-img ${i === 0 ? 'active' : ''}" src="${img(t.backdrop)}" alt="">`).join('');
+    dots.innerHTML = hero.map((_, i) => `<span class="${i === 0 ? 'active' : ''}" data-i="${i}"></span>`).join('');
+    let cur = 0;
+    const show = i => {
+      cur = i;
+      slides.querySelectorAll('.hero-img').forEach((el, k) => el.classList.toggle('active', k === i));
+      dots.querySelectorAll('span').forEach((el, k) => el.classList.toggle('active', k === i));
+      const t = hero[i];
+      if (!t) return;
+      document.getElementById('hero-count').textContent =
+        String(i + 1).padStart(2, '0') + ' / ' + String(hero.length).padStart(2, '0');
+      const titleEl = document.getElementById('hero-title');
+      titleEl.classList.remove('swap'); void titleEl.offsetWidth; titleEl.classList.add('swap');
+      titleEl.innerHTML = `<a href="#/title/${t.mediaType}/${t.tmdbId}">${esc(t.title)}</a>`;
+      document.getElementById('hero-meta').innerHTML =
+        `<span class="pill rate-pill">★ ${t.rating || '-'}</span><span class="pill">${t.year || ''}</span>`
+        + `<span class="pill">${t.mediaType === 'tv' ? '剧集' : '电影'}</span>`
+        + (t.genres || []).slice(0, 3).map(g => `<span class="pill ghost">${esc(g.name)}</span>`).join('');
+      document.getElementById('hero-sub').textContent = (t.overview || '').slice(0, 130) || '暂无简介';
+      document.getElementById('hero-actions').innerHTML =
+        `<a class="hero-btn solid" href="#/title/${t.mediaType}/${t.tmdbId}">▶ 查看详情</a>`
+        + (authed
+          ? `<a class="hero-btn glass" href="#/title/${t.mediaType}/${t.tmdbId}">${t.subscribed ? '✓ 已订阅' : '＋ 订阅到 115'}</a>`
+          : `<button class="hero-btn glass" id="hero-login">＋ 订阅到 115</button>`);
+      const lb = document.getElementById('hero-login');
+      if (lb) lb.addEventListener('click', openLogin);
+    };
+    if (hero.length) show(0);
+    dots.querySelectorAll('span').forEach(el =>
+      el.addEventListener('click', () => show(Number(el.dataset.i))));
+    if (hero.length > 1) {
+      const myTimer = setInterval(() => {
+        if (seq !== routeSeq || !document.getElementById('hero')) { clearInterval(myTimer); return; }
+        show((cur + 1) % hero.length);
+      }, 6500);
+      heroTimer = myTimer;
+    }
+    const firstRow = (data.rows || [])[0];
+    document.getElementById('hero-tags').innerHTML = (firstRow ? firstRow.list.slice(0, 6) : [])
+      .map(t => `<span data-q="${esc(t.title)}">${esc(t.title)}</span>`).join('');
+    document.querySelectorAll('#hero-tags span').forEach(el =>
+      el.addEventListener('click', () => { location.hash = '#/search/' + encodeURIComponent(el.dataset.q); }));
+    document.getElementById('home-rows').innerHTML = (data.rows || []).map(row => {
+      let cards;
+      if (row.key === 'trending') cards = row.list.slice(0, 10).map(rankCardHtml).join('');
+      else if (row.key === 'movie') cards = row.list.map(wideCardHtml).join('');
+      else cards = row.list.map(cardHtml).join('');
+      return `<section class="poster-row">
+        <div class="row-head"><h2 class="section-title">${esc(row.title)}</h2></div>
+        <div class="row-scroll">${cards}</div>
+      </section>`;
+    }).join('') || '<div class="empty">资源页分区已全部关闭，可在设置 → 基本里重新开启。</div>';
+    observeReveal();
+  } catch (e) {
+    (document.getElementById('home-rows') || {}).innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
+  }
+}
+
+async function renderSearch(q) {
+  const seq = routeSeq;
+  clearInterval(heroTimer);
+  app.innerHTML = `<h2 class="section-title">「${esc(q)}」的搜索结果</h2><div id="results">${loading('正在 TMDB 搜索…')}</div>`;
+  try {
+    const { list } = await api('/api/search?q=' + encodeURIComponent(q));
+    if (seq !== routeSeq) return;
+    document.getElementById('results').innerHTML = list.length
+      ? '<div class="grid">' + list.map(cardHtml).join('') + '</div>'
+      : '<div class="empty">TMDB 没找到这部片，换个片名试试。</div>';
+    observeReveal();
+  } catch (e) {
+    (document.getElementById('results') || {}).innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
+  }
+}
+
+/* ---------------- 详情（资源/转存/订阅均为后台，未登录锁定） ---------------- */
+async function renderDetail(mediaType, tmdbId) {
+  const seq = routeSeq;
+  clearInterval(heroTimer);
+  app.innerHTML = loading('正在加载详情…');
+  let title;
+  try {
+    const detailData = await api(`/api/title/${encodeURIComponent(mediaType)}/${encodeURIComponent(tmdbId)}`);
+    title = detailData.title;
+    var detailStrm = detailData.strm || [];
+    if (seq !== routeSeq) return;
+  } catch (e) {
+    app.innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
+    return;
+  }
+  const genres = (title.genres || []).map(g => g.name).join(' · ');
+  const seasons = title.seasons && title.seasons.length
+    ? '<div class="seasons">' + title.seasons.map(s => `第 ${s.season} 季 · ${s.episodes} 集`).join('　') + '</div>' : '';
+  app.innerHTML = `
+    <section class="detail-hero">
+      ${title.backdrop ? `<img class="backdrop" src="${img(title.backdrop)}" alt="">` : ''}
+      <div class="shade"></div>
+      <div class="detail-inner">
+        <img class="detail-poster" src="${poster(title)}" alt="${esc(title.title)}">
+        <div class="detail-info">
+          <h1>${esc(title.title)}</h1>
+          ${title.originalTitle && title.originalTitle !== title.title ? `<div class="orig">${esc(title.originalTitle)}</div>` : ''}
+          <div class="detail-meta">
+            <span class="rate">★ ${title.rating || '-'}</span><span>${title.year || ''}</span>
+            <span class="badge ${title.mediaType === 'tv' ? 'tv' : ''}">${title.mediaType === 'tv' ? '剧集' : '电影'}</span>
+            ${genres ? `<span>${esc(genres)}</span>` : ''}
+            ${title.extra && title.extra.runtime ? `<span>${title.extra.runtime} 分钟</span>` : ''}
+          </div>
+          <p class="detail-overview">${esc(title.overview || '暂无简介')}</p>
+          ${seasons}
+          <div class="detail-actions">
+            ${authed
+              ? `<button class="primary-btn" id="subscribe-btn">${title.subscribed ? '已订阅 · 再次检查' : '＋ 订阅到 115'}</button>
+                 <a class="ghost-btn" href="#/subs" style="display:inline-flex;align-items:center">查看订阅状态</a>`
+              : `<button class="primary-btn" id="login-to-sub">登录后订阅 / 转存</button>`}
+          </div>
+        </div>
+      </div>
+    </section>
+    ${authed && detailStrm.length ? `<h2 class="section-title">已入库 · 在线播放</h2><div class="strm-list detail-strm">${detailStrm.map(f => `<div class="strm-line" title="${esc(f.relPath || '')}"><span>${esc((f.season != null && f.episode != null ? 'S' + String(f.season).padStart(2, '0') + 'E' + String(f.episode).padStart(2, '0') + ' · ' : '') + (f.fileName || f.relPath || ''))}</span><button class="ghost-btn detail-play" data-id="${f.id}" type="button">▶ 播放</button></div>`).join('')}</div>` : ''}
+    <h2 class="section-title">115 资源（TG + 盘搜）</h2>
+    <div id="resources">${authed ? loading('正在 TG 频道与盘搜搜索 115 资源…') : '<div class="empty locked">🔒 资源列表、转存与订阅属于后台功能，登录后可见。</div>'}</div>`;
+
+  async function doSubscribe(resourceId, btn, resourceIds) {
+    btn.disabled = true;
+    const old = btn.textContent;
+    btn.textContent = '已提交，流水线处理中…';
+    try {
+      await api('/api/subscribe', postJson({
+        titleId: title.id, resourceId: resourceId || undefined,
+        resourceIds: resourceIds && resourceIds.length > 1 ? resourceIds : undefined,
+        origin: location.origin
+      }));
+      toast(resourceIds && resourceIds.length > 1
+        ? '已提交一键全部转存（' + resourceIds.length + ' 集），逐集转存 → 整理 → 生成 STRM'
+        : resourceId ? '已按所选链接转存，正在整理 → 生成 STRM' : '订阅成功，正在自动转存 → 整理 → 生成 STRM');
+      setTimeout(() => { if (location.hash.startsWith('#/title/')) location.hash = '#/subs'; }, 900);
+    } catch (e) { toast(e.message); btn.disabled = false; btn.textContent = old; }
+  }
+  document.querySelectorAll('.detail-play').forEach(b => b.addEventListener('click', () => {
+    openPlayer(detailStrm.find(f => f.id === Number(b.dataset.id)), title.title, detailStrm);
+  }));
+  const subBtn = document.getElementById('subscribe-btn');
+  if (subBtn) subBtn.addEventListener('click', () => doSubscribe(null, subBtn));
+  const loginBtn = document.getElementById('login-to-sub');
+  if (loginBtn) loginBtn.addEventListener('click', openLogin);
+  if (!authed) return;
+
+  try {
+    const data = await api(`/api/title/${encodeURIComponent(mediaType)}/${encodeURIComponent(tmdbId)}/resources`);
+    if (seq !== routeSeq) return;
+    const box = document.getElementById('resources');
+    const magnets = data.magnets || [];
+    if (!data.total && !magnets.length) {
+      box.innerHTML = '<div class="empty">暂时没搜到 115 资源。可以先订阅，之后资源补充进来会自动处理。</div>';
+      return;
+    }
+    const epTag = e => 'E' + String(e).padStart(2, '0');
+    const itemActions = r => `
+          <div class="res-actions">
+            <button class="transfer-btn" data-id="${r.id}">${r.dead ? '重试转存' : '转存'}</button>
+            ${r.url && /^https?:\/\//i.test(r.url) ? `<a href="${esc(r.url)}" target="_blank" rel="noopener noreferrer">打开链接</a>` : ''}
+            ${r.receiveCode ? `<button data-code="${esc(r.receiveCode)}" class="copy-code">提取码 ${esc(r.receiveCode)}</button>` : ''}
+          </div>`;
+    const itemRow = (r, ep) => `
+        <div class="res-item ${r.dead ? 'dead' : ''} ${ep ? 'res-ep' : ''}">
+          <div class="res-main">
+            <div class="res-name" title="${esc(r.name)}">${ep && r.episode != null ? '<span class="ep-badge">' + epTag(r.episode) + '</span> ' : ''}${esc(r.name)}</div>
+            <div class="res-sub">
+              ${r.qualityScore != null ? `<span class="q-score" title="${esc(r.qualitySummary || '')}">综合分 ${r.qualityScore} · ${esc(r.qualityGrade || '')}</span>` : ''}
+              ${(r.qualityTags || []).map(tag => `<span class="q-tag ${r.cam && tag === '枪版' ? 'cam' : ''}">${esc(tag)}</span>`).join('')}
+              ${r.sizeText ? `<span>${esc(r.sizeText)}</span>` : ''}
+              <span>来源 ${esc(r.source)}</span>
+              ${r.dead ? `<span title="${esc(r.deadReason || '')}">坏链${r.deadReason ? '：' + esc(r.deadReason) : ''}</span>` : ''}
+            </div>
+          </div>
+          ${itemActions(r)}
+        </div>`;
+    const groupCard = g => {
+      if (!g.items || !g.items.length) return '';
+      if (g.kind === 'single' || g.items.length === 1 && g.kind !== 'episodes') {
+        const r = g.items[0];
+        return itemRow({ ...r, qualityTags: g.kind === 'pack' ? ['整包', ...(r.qualityTags || [])] : r.qualityTags });
+      }
+      const first = g.items.find(i => !i.dead) || g.items[0];
+      return `
+        <div class="res-group ${g.dead ? 'dead' : ''}">
+          <div class="res-item res-group-head">
+            <div class="res-main">
+              <div class="res-name" title="${esc(first.name)}">${esc(first.name.replace(/S\d{1,2}[\s._-]?E\d{1,3}/i, '').replace(/\s+/g, ' ').trim())}</div>
+              <div class="res-sub">
+                <span class="q-score" title="${esc(g.qualitySummary || '')}">综合分 ${g.displayScore} · ${esc(g.grade || '')}</span>
+                ${(g.qualityTags || []).map(tag => `<span class="q-tag">${esc(tag)}</span>`).join('')}
+                <span class="group-eps">${esc(g.label)}：${esc(g.episodesText)}</span>
+                ${g.missing && g.missing.length ? `<span class="group-missing">缺 ${esc(g.missingText)}</span>` : ''}
+                ${g.sizeText ? `<span>共 ${esc(g.sizeText)}</span>` : ''}
+                <span>来源 ${esc(g.source)}</span>
+              </div>
+            </div>
+            <div class="res-actions">
+              <button class="transfer-btn group-transfer" data-ids="${(g.resourceIds || []).join(',')}">${g.dead ? '重试全部转存' : '一键全部转存'}</button>
+              <button class="group-toggle" type="button">展开 ${g.items.length} 集</button>
+            </div>
+          </div>
+          <div class="res-group-items hidden">${g.items.map(r => itemRow(r, true)).join('')}</div>
+        </div>`;
+    };
+    const groups = data.groups && data.groups.length ? data.groups : null;
+    const magnetRow = (m, i) => `
+        <div class="res-item">
+          <div class="res-main">
+            <div class="res-name" title="${esc(m.name)}">${esc(m.name)}</div>
+            <div class="res-sub">
+              ${m.qualityScore != null ? `<span class="q-score" title="${esc(m.qualitySummary || '')}">综合分 ${m.qualityScore} · ${esc(m.qualityGrade || '')}</span>` : ''}
+              ${(m.qualityTags || []).map(tag => `<span class="q-tag ${m.cam && tag === '枪版' ? 'cam' : ''}">${esc(tag)}</span>`).join('')}
+              ${m.sizeText ? `<span>${esc(m.sizeText)}</span>` : ''}
+              <span>来源 ${esc(m.source)}</span>
+            </div>
+          </div>
+          <div class="res-actions">
+            <button class="transfer-btn offline-btn" data-i="${i}">推送离线下载</button>
+            <button class="copy-magnet" data-i="${i}">复制磁力</button>
+          </div>
+        </div>`;
+    box.innerHTML = (data.total
+      ? '<div class="res-list">' + (groups ? groups.map(groupCard).join('') : data.items.map(r => itemRow(r)).join('')) + '</div>'
+      : '<div class="empty">暂时没搜到 115 资源，下面有磁力可以推送离线下载。</div>')
+      + (magnets.length
+        ? '<h2 class="section-title">磁力资源</h2><div class="res-list">' + magnets.map(magnetRow).join('') + '</div>'
+        : '');
+    box.querySelectorAll('.offline-btn').forEach(b => b.addEventListener('click', async () => {
+      const m = magnets[Number(b.dataset.i)];
+      if (!m || b.disabled) return;
+      b.disabled = true;
+      const old = b.textContent;
+      b.textContent = '推送中…';
+      try {
+        const r = await api('/api/offline', postJson({ magnet: m.magnet, titleId: title.id, origin: location.origin }));
+        toast((r.task && r.task.message) || '已推送 115 离线下载');
+        b.textContent = '已推送';
+      } catch (e) { toast(e.message); b.disabled = false; b.textContent = old; }
+    }));
+    box.querySelectorAll('.copy-magnet').forEach(b => b.addEventListener('click', () => {
+      const m = magnets[Number(b.dataset.i)];
+      if (m) copyText(m.magnet, '磁力链接已复制');
+    }));
+    box.querySelectorAll('.transfer-btn[data-id]').forEach(b =>
+      b.addEventListener('click', () => doSubscribe(Number(b.dataset.id), b)));
+    box.querySelectorAll('.group-transfer').forEach(b =>
+      b.addEventListener('click', () => doSubscribe(null, b, b.dataset.ids.split(',').map(Number).filter(Boolean))));
+    box.querySelectorAll('.group-toggle').forEach(b =>
+      b.addEventListener('click', () => {
+        const items = b.closest('.res-group').querySelector('.res-group-items');
+        const open = items.classList.toggle('hidden') === false;
+        b.textContent = open ? '收起' : '展开 ' + items.children.length + ' 集';
+      }));
+    box.querySelectorAll('.copy-code').forEach(b => b.addEventListener('click', () =>
+      copyText(b.dataset.code, '提取码已复制')));
+  } catch (e) {
+    (document.getElementById('resources') || {}).innerHTML = '<div class="empty">资源搜索失败：' + esc(e.message) + '</div>';
+  }
+}
+
+/* ---------------- 订阅（后台） ---------------- */
+const STATUS_TEXT = { waiting: '等待资源', transferring: '转存中', organizing: '整理中', needs_review: '待确认', done: '已完成', failed: '异常' };
+async function renderSubs() {
+  const seq = routeSeq;
+  clearInterval(heroTimer);
+  if (!authed) { app.innerHTML = '<div class="empty locked">🔒 订阅属于后台功能，请先登录。</div>'; openLogin(); return; }
+  app.innerHTML = '<h2 class="section-title">我的订阅</h2><div id="subs">' + loading() + '</div>';
+  try {
+    const { list } = await api('/api/subscriptions');
+    if (seq !== routeSeq) return;
+    const box = document.getElementById('subs');
+    if (!list.length) { box.innerHTML = '<div class="empty">还没有订阅。去首页搜一部片，点「订阅到 115」或某条资源的「转存」。</div>'; return; }
+    box.innerHTML = list.map(s => {
+      const d = s.detail || {};
+      const cur = d.currentVersion
+        ? `<div class="cur-version one-line" title="${esc(d.currentVersion.summary || '')}">已入库版本：${esc(d.currentVersion.name || '')} ${d.currentVersion.quality ? '· ' + esc(d.currentVersion.quality) : ''}${d.currentVersion.displayScore != null ? ' · 综合分 ' + d.currentVersion.displayScore : ''}</div>` : '';
+      /* 卡片保留海报/标题/状态/年份/已入库版本/STRM 列表/按钮；摘要框与动态行不显示（去日志页看） */
+      const strmList = (s.strm && s.strm.length) ? `
+        <div class="strm-list"><div class="strm-head">STRM（${s.strm.length} 个）</div>
+        ${s.strm.map(f => `<div class="strm-line" title="${esc(f.relPath || '')}"><span>${esc(f.relPath || f.fileName || '')}</span><button class="ghost-btn strm-play" data-sub="${s.id}" data-id="${f.id}" type="button">▶ 播放</button></div>`).join('')}
+        </div>` : '';
+      const review = s.status === 'needs_review' && d.pendingPlan ? `
+        <div class="review-box">
+          <div class="one-line" title="${esc(d.pendingPlan.reason || '')}">待确认整理：${esc(d.pendingPlan.reason || '')}${d.pendingPlan.categoryReason ? '（' + esc(d.pendingPlan.categoryReason) + '）' : ''}</div>
+          <div class="row" style="justify-content:flex-start">
+            <button class="primary-btn approve" data-id="${s.id}">确认整理</button>
+            <button class="ghost-btn skip" data-id="${s.id}">跳过（留在待整理）</button>
+          </div>
+        </div>` : '';
+      const alertReason = s.status === 'failed' || s.status === 'waiting'
+        ? (d.lastError || ((d.events || []).slice(-1)[0] || {}).msg || '') : '';
+      const alert = alertReason
+        ? `<div class="sub-alert one-line" title="${esc(alertReason)}">${esc(alertReason)}（详情见日志页）</div>` : '';
+      return `
+      <div class="sub-item">
+        <img src="${poster(s)}" alt="">
+        <div class="sub-body">
+          <div class="sub-head"><h3>${esc(s.title || s.titleId)}</h3>
+            <span class="status ${esc(s.status)}">${STATUS_TEXT[s.status] || esc(s.status)}</span>
+            <span class="muted">${s.year || ''}</span></div>
+          ${cur}${alert}${review}${strmList}
+          <div class="row" style="justify-content:flex-start">
+            <button class="ghost-btn retry" data-id="${s.id}">重新处理</button>
+            ${s.strm && s.strm.length ? '<button class="ghost-btn extras-retry" data-id="' + s.id + '">重试补齐海报/NFO/字幕</button>' : ''}
+            <button class="ghost-btn del" data-id="${s.id}">取消订阅</button>
+          </div>
+        </div>
+      </div>`;
+    }).join('');
+    box.querySelectorAll('.strm-play').forEach(b => b.addEventListener('click', () => {
+      const s = list.find(x => x.id === Number(b.dataset.sub));
+      const f = s && (s.strm || []).find(x => x.id === Number(b.dataset.id));
+      openPlayer(f, s ? (s.title || '') : '', s ? s.strm : [f]);
+    }));
+    box.querySelectorAll('.retry').forEach(b => b.addEventListener('click', async () => {
+      await api('/api/subscriptions/' + b.dataset.id + '/retry', postJson({ origin: location.origin }));
+      toast('已重新触发流水线'); setTimeout(renderSubs, 1500);
+    }));
+    box.querySelectorAll('.extras-retry').forEach(b => b.addEventListener('click', async () => {
+      b.disabled = true; b.textContent = '补齐中…';
+      try {
+        await api('/api/subscriptions/' + b.dataset.id + '/extras/retry', { method: 'POST' });
+        toast('补齐完成，详情见日志页');
+      } catch (e) { toast(e.message); }
+      renderSubs();
+    }));
+    box.querySelectorAll('.del').forEach(b => b.addEventListener('click', async () => {
+      await api('/api/subscriptions/' + b.dataset.id, { method: 'DELETE' });
+      toast('订阅已取消（已转存文件不删除）'); renderSubs();
+    }));
+    box.querySelectorAll('.approve').forEach(b => b.addEventListener('click', async () => {
+      b.disabled = true; b.textContent = '整理中…';
+      try { await api('/api/subscriptions/' + b.dataset.id + '/review/approve', postJson({ origin: location.origin })); toast('整理完成'); }
+      catch (e) { toast(e.message); }
+      renderSubs();
+    }));
+    box.querySelectorAll('.skip').forEach(b => b.addEventListener('click', async () => {
+      await api('/api/subscriptions/' + b.dataset.id + '/review/skip', { method: 'POST' });
+      toast('已跳过，文件保留在待整理'); renderSubs();
+    }));
+    if (list.some(s => ['transferring', 'organizing'].includes(s.status))) {
+      clearTimeout(renderSubs._t);
+      renderSubs._t = setTimeout(() => { if (location.hash === '#/subs') renderSubs(); }, 4000);
+    }
+  } catch (e) {
+    (document.getElementById('subs') || {}).innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
+  }
+}
+
+/* ---------------- 整理（后台） ---------------- */
+async function renderOrganize() {
+  const seq = routeSeq;
+  clearInterval(heroTimer);
+  if (!authed) { app.innerHTML = '<div class="empty locked">🔒 整理属于后台功能，请先登录。</div>'; openLogin(); return; }
+  app.innerHTML = `<h2 class="section-title">整理</h2>
+    <div class="panel">
+      <h3>待整理目录</h3>
+      <p class="muted">预览只生成计划、不移动文件；执行整理时高置信直接落位，低置信进待确认。只移动不删除。</p>
+      <div class="row" style="justify-content:flex-start">
+        <button class="primary-btn" id="org-preview">生成整理预览</button>
+        <button class="ghost-btn" id="org-run">执行整理</button>
+      </div>
+      <div id="org-result"></div>
+    </div>
+    <div class="panel">
+      <h3>手动整理（非系统转存）</h3>
+      <p class="muted">整理你自己放进 115 网盘的电影/剧集：选源目录 → 扫描预览匹配 TMDB → 勾选确认后只移动不删除落位媒体库并生成 STRM。默认源为待整理目录，系统订阅目录（sub-*）自动跳过。</p>
+      <div class="row" style="justify-content:flex-start;flex-wrap:wrap">
+        <button class="ghost-btn" id="manual-up">返回上级</button>
+        <button class="ghost-btn" id="manual-root">网盘根目录</button>
+        <button class="ghost-btn" id="manual-default">待整理目录</button>
+        <span class="muted">当前源：<strong id="manual-path">待整理</strong></span>
+      </div>
+      <div id="manual-dirs" style="margin-top:10px">${loading('正在读取目录…')}</div>
+      <div class="row" style="justify-content:flex-start;margin-top:12px">
+        <button class="primary-btn" id="manual-scan">扫描预览</button>
+        <button class="ghost-btn" id="manual-run">执行选中整理</button>
+      </div>
+      <div id="manual-result"></div>
+    </div>
+    <div class="panel"><h3>整理 / 洗版记录</h3><div id="org-records">${loading()}</div></div>`;
+  const result = document.getElementById('org-result');
+  document.getElementById('org-preview').addEventListener('click', async () => {
+    result.innerHTML = loading('正在扫描待整理并生成计划…');
+    try {
+      const data = await api('/api/organize/preview');
+      if (!data.items.length) {
+        result.innerHTML = '<div class="empty">' + esc(data.note || '待整理目录是空的，没有要整理的文件。') + '</div>';
+        return;
+      }
+      result.innerHTML = data.items.map(it => `
+        <div class="plan-item">
+          <div class="plan-head"><strong>${esc(it.title || it.name)}</strong>
+            <span class="status ${it.confidence === 'high' ? 'done' : 'needs_review'}">${it.confidence === 'high' ? '高置信' : '低置信'}</span>
+            ${it.categoryWillCreate ? '<span class="badge">分类目录将自动创建：媒体库/' + esc(it.categoryPath) + '</span>' : ''}
+            <span class="muted">${esc(it.categoryReason || it.reason || '')}</span></div>
+          <div class="plan-lines">${it.actions.map(a => esc(a.fromName) + ' → ' + esc(a.relDir) + '/' + esc(a.toName) + (a.categoryWillCreate ? ' <span class="muted">（分类目录将自动创建）</span>' : '')).join('<br>') || '无可落位文件'}
+          ${(it.skipped || []).length ? '<br><span class="muted">跳过：' + it.skipped.map(x => esc(x.name) + '（' + esc(x.reason) + '）').join('；') + '</span>' : ''}</div>
+        </div>`).join('');
+    } catch (e) { result.innerHTML = '<div class="empty">' + esc(e.message) + '</div>'; }
+  });
+  document.getElementById('org-run').addEventListener('click', async () => {
+    result.innerHTML = loading('正在执行整理…');
+    try {
+      const data = await api('/api/organize/run', postJson({ origin: location.origin }));
+      result.innerHTML = '<div class="plan-lines">' +
+        (data.results.length ? data.results.map(r => esc(r.title || r.name || '') + '：' + esc(r.result) + (r.reason ? '（' + esc(r.reason) + '）' : '')).join('<br>') : '没有要整理的内容。') + '</div>';
+      toast('整理执行完毕');
+      loadRecords();
+    } catch (e) { result.innerHTML = '<div class="empty">' + esc(e.message) + '</div>'; }
+  });
+  async function loadRecords() {
+    try {
+      const { list } = await api('/api/organize/records');
+      document.getElementById('org-records').innerHTML = list.length
+        ? '<div class="plan-lines">' + list.map(r =>
+            `${new Date(r.createdAt).toLocaleString('zh-CN')} · ${esc(r.title || '')} · ${esc(r.kind)} ${esc(r.detail.category || r.detail.reason || '')}`).join('<br>') + '</div>'
+        : '<div class="empty">暂无记录。</div>';
+    } catch (e) { document.getElementById('org-records').innerHTML = '<div class="empty">' + esc(e.message) + '</div>'; }
+  }
+  loadRecords();
+  /* 手动整理：目录浏览 + 扫描预览 + 执行 */
+  const manualState = { stack: [], sourceCid: '', sourceName: '待整理', items: [], executable: true, guardReason: '' };
+  const manualDirs = document.getElementById('manual-dirs');
+  const manualResult = document.getElementById('manual-result');
+  function manualPathText() {
+    document.getElementById('manual-path').textContent =
+      manualState.stack.length ? manualState.stack.map(x => x.name).join(' / ') : manualState.sourceName;
+  }
+  async function manualBrowse(cid, name, push) {
+    manualDirs.innerHTML = loading('正在读取目录…');
+    try {
+      const data = await api('/api/organize/manual/browse?cid=' + encodeURIComponent(cid));
+      if (push) manualState.stack.push({ cid: data.cid, name });
+      manualState.sourceCid = data.cid;
+      manualState.sourceName = name;
+      if (!manualState.stack.length) manualState.stack = [{ cid: data.cid, name }];
+      manualPathText();
+      const dirs = data.entries.filter(e => e.isDir);
+      const files = data.entries.filter(e => !e.isDir);
+      manualDirs.innerHTML = (dirs.length
+        ? '<div class="plan-lines">' + dirs.map(e =>
+            '<button class="ghost-btn manual-dir" data-cid="' + esc(e.id) + '" data-name="' + esc(e.name) + '" style="margin:0 8px 8px 0">📁 ' + esc(e.name) + (e.tag ? '（' + esc(e.tag) + '）' : '') + '</button>').join('') + '</div>'
+        : '<div class="muted">当前目录下没有子文件夹。</div>')
+        + (files.length ? '<div class="muted" style="margin-top:6px">文件 ' + files.length + ' 个：' + files.slice(0, 8).map(e => esc(e.name)).join('、') + (files.length > 8 ? '…' : '') + '</div>' : '');
+      manualDirs.querySelectorAll('.manual-dir').forEach(btn => btn.addEventListener('click', () =>
+        manualBrowse(btn.dataset.cid, btn.dataset.name, true)));
+      return data;
+    } catch (e) {
+      manualDirs.innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
+      return null;
+    }
+  }
+  document.getElementById('manual-up').addEventListener('click', () => {
+    if (manualState.stack.length <= 1) { toast('已在最上层'); return; }
+    manualState.stack.pop();
+    const top = manualState.stack[manualState.stack.length - 1];
+    manualState.stack.pop();
+    manualBrowse(top.cid, top.name, true);
+  });
+  document.getElementById('manual-root').addEventListener('click', () => {
+    manualState.stack = [];
+    manualBrowse('0', '网盘根目录', true);
+  });
+  document.getElementById('manual-default').addEventListener('click', async () => {
+    const data = await api('/api/organize/manual/browse?cid=0').catch(() => null);
+    manualState.stack = [];
+    if (data && data.defaultSourceCid) manualBrowse(data.defaultSourceCid, data.defaultSourceName || '待整理', true);
+    else toast('待整理目录尚未创建，先从根目录逐级选择');
+  });
+  document.getElementById('manual-scan').addEventListener('click', async () => {
+    manualResult.innerHTML = loading('正在扫描源目录并匹配 TMDB…');
+    try {
+      const data = await api('/api/organize/manual/scan', postJson({ cid: manualState.sourceCid }));
+      manualState.items = data.items || [];
+      manualState.executable = data.executable;
+      manualState.guardReason = data.guardReason || '';
+      if (!manualState.items.length) {
+        manualResult.innerHTML = '<div class="empty">源目录顶层没有可整理的文件夹/视频（系统订阅目录与媒体库已跳过）。</div>';
+        return;
+      }
+      manualResult.innerHTML = (data.executable ? '' : '<div class="empty">⚠ ' + esc(data.guardReason) + '（可预览，不能执行）</div>')
+        + manualState.items.map((it, i) => `
+        <div class="plan-item">
+          <div class="plan-head">
+            <label><input type="checkbox" class="manual-check" data-i="${i}" ${it.selected ? 'checked' : ''}> <strong>${esc(it.entryName)}</strong></label>
+            <span class="status ${it.confidence === 'high' ? 'done' : 'needs_review'}">${it.confidence === 'high' ? '高置信' : it.confidence === 'medium' ? '中置信·请核对' : '低置信·默认不执行'}</span>
+            <span class="muted">${it.videoCount} 个视频${it.episodes && it.episodes.length ? ' · ' + esc(it.episodes.join('、')) : ''}${it.alreadyInLibrary ? ' · 已入库 STRM ' + it.alreadyInLibrary + ' 个' : ''}</span>
+          </div>
+          <div class="plan-lines">解析：${esc(it.parsedTitle)}${it.parsedYear ? ' (' + it.parsedYear + ')' : ''}
+            → 匹配：${it.match ? esc(it.match.title) + (it.match.year ? ' (' + it.match.year + ')' : '') + ' · ' + (it.match.mediaType === 'tv' ? '剧集' : '电影') : '未匹配'}
+            <span class="muted">（${esc(it.reason || '')}）</span><br>
+            <label>TMDB 编号 <input class="manual-tmdb" data-i="${i}" type="number" min="1" value="${it.match ? it.match.tmdbId : ''}" style="width:110px"></label>
+            <label>类型 <select class="manual-type" data-i="${i}">
+              <option value="movie" ${it.match && it.match.mediaType === 'movie' ? 'selected' : ''}>电影</option>
+              <option value="tv" ${it.match && it.match.mediaType === 'tv' ? 'selected' : ''}>剧集</option>
+            </select></label>
+            <div class="muted">${(it.fileNames || []).map(esc).join('<br>')}</div>
+          </div>
+        </div>`).join('');
+    } catch (e) { manualResult.innerHTML = '<div class="empty">' + esc(e.message) + '</div>'; }
+  });
+  document.getElementById('manual-run').addEventListener('click', async () => {
+    const picked = [];
+    manualResult.querySelectorAll('.manual-check:checked').forEach(box => {
+      const i = Number(box.dataset.i);
+      const it = manualState.items[i];
+      if (!it) return;
+      picked.push({
+        entryId: it.entryId, entryName: it.entryName,
+        tmdbId: Number(manualResult.querySelector('.manual-tmdb[data-i="' + i + '"]').value),
+        mediaType: manualResult.querySelector('.manual-type[data-i="' + i + '"]').value
+      });
+    });
+    if (!picked.length) { toast('先扫描预览并勾选要整理的条目'); return; }
+    if (!manualState.executable) { toast(manualState.guardReason || '当前源目录不能执行整理'); return; }
+    if (!confirm('确认整理选中的 ' + picked.length + ' 项？文件将移动到媒体库（只移动不删除）并生成 STRM。')) return;
+    manualResult.innerHTML = loading('正在执行手动整理…');
+    try {
+      const data = await api('/api/organize/manual/run', postJson({
+        sourceCid: manualState.sourceCid, items: picked, origin: location.origin
+      }));
+      manualResult.innerHTML = '<div class="plan-lines">' + data.results.map(r =>
+        esc(r.entryName || '') + (r.title ? ' → 《' + esc(r.title) + '》' : '') + '：' + esc(r.result)
+        + (r.strm != null ? '（STRM ' + r.strm + ' 个）' : '') + (r.reason ? '（' + esc(r.reason) + '）' : '')).join('<br>') + '</div>';
+      toast('手动整理执行完毕');
+      loadRecords();
+    } catch (e) { manualResult.innerHTML = '<div class="empty">' + esc(e.message) + '</div>'; }
+  });
+  (async () => {
+    const data = await api('/api/organize/manual/browse?cid=0').catch(() => null);
+    if (data && data.defaultSourceCid) manualBrowse(data.defaultSourceCid, data.defaultSourceName || '待整理', true);
+    else manualBrowse('0', '网盘根目录', true);
+  })();
+}
+
+
+/* ---------------- 日志（后台） ---------------- */
+const LOG_MODULES = [['all', '全部模块'], ['system', '系统'], ['search', '搜索'], ['transfer', '转存'],
+  ['organize', '整理'], ['wash', '洗版'], ['strm', 'STRM'], ['subtitle', '字幕'], ['metadata', '海报/NFO'],
+  ['pan115', '115'], ['tmdb', 'TMDB']];
+const LOG_LEVELS = [['all', '全部级别'], ['info', '信息'], ['warn', '警告'], ['error', '错误'], ['debug', '调试']];
+let logTimer = null;
+async function renderLogs() {
+  const seq = routeSeq;
+  clearInterval(heroTimer);
+  clearInterval(logTimer);
+  if (!authed) { app.innerHTML = '<div class="empty locked">🔒 日志属于后台功能，请先登录。</div>'; openLogin(); return; }
+  app.innerHTML = `<h2 class="section-title">日志</h2>
+    <div class="panel log-panel">
+      <div class="log-toolbar">
+        <select id="log-level">${LOG_LEVELS.map(([v, t]) => `<option value="${v}">${t}</option>`).join('')}</select>
+        <select id="log-module">${LOG_MODULES.map(([v, t]) => `<option value="${v}">${t}</option>`).join('')}</select>
+        <input id="log-q" placeholder="关键词搜索（如片名、失败）">
+        <label class="chan-on"><input type="checkbox" id="log-auto" checked> 自动刷新</label>
+        <button class="ghost-btn" id="log-refresh">刷新</button>
+        <button class="ghost-btn" id="log-export">导出</button>
+        <button class="ghost-btn" id="log-clear">清空</button>
+      </div>
+      <p class="muted" id="log-meta">加载中…</p>
+      <div id="log-list">${loading()}</div>
+    </div>`;
+  const levelText = { debug: '调试', info: '信息', warn: '警告', error: '错误' };
+  const moduleText = Object.fromEntries(LOG_MODULES);
+  async function load() {
+    if (location.hash !== '#/logs') { clearInterval(logTimer); return; }
+    const level = document.getElementById('log-level').value;
+    const mod = document.getElementById('log-module').value;
+    const q = document.getElementById('log-q').value.trim();
+    try {
+      const data = await api('/api/logs?level=' + level + '&module=' + mod + '&q=' + encodeURIComponent(q) + '&limit=300');
+      const box = document.getElementById('log-list');
+      if (!box) return;
+      document.getElementById('log-meta').textContent =
+        '共 ' + data.total + ' 条（内存缓冲），当前筛选显示 ' + data.list.length + ' 条，最新在上。点击一行展开详情。';
+      box.innerHTML = data.list.length ? data.list.map(e => `
+        <div class="log-row ${esc(e.level)}" data-id="${e.id}">
+          <span class="log-time">${new Date(e.at).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })}</span>
+          <span class="log-level ${esc(e.level)}">${levelText[e.level] || esc(e.level)}</span>
+          <span class="log-module">${esc(moduleText[e.module] || e.module)}</span>
+          <span class="log-msg">${esc(e.msg)}</span>
+          ${e.detail ? '<pre class="log-detail hidden">' + esc(JSON.stringify(e.detail, null, 2)) + '</pre>' : ''}
+        </div>`).join('')
+        : '<div class="empty">没有符合条件的日志。</div>';
+      box.querySelectorAll('.log-row').forEach(row => row.addEventListener('click', () => {
+        const d = row.querySelector('.log-detail');
+        if (d) d.classList.toggle('hidden');
+      }));
+    } catch (e) {
+      const box = document.getElementById('log-list');
+      if (box) box.innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
+    }
+  }
+  const reload = () => load();
+  document.getElementById('log-level').addEventListener('change', reload);
+  document.getElementById('log-module').addEventListener('change', reload);
+  let qTimer = null;
+  document.getElementById('log-q').addEventListener('input', () => { clearTimeout(qTimer); qTimer = setTimeout(load, 400); });
+  document.getElementById('log-refresh').addEventListener('click', load);
+  document.getElementById('log-auto').addEventListener('change', e => {
+    clearInterval(logTimer);
+    if (e.target.checked) logTimer = setInterval(load, 3000);
+  });
+  document.getElementById('log-export').addEventListener('click', () => {
+    const level = document.getElementById('log-level').value;
+    const mod = document.getElementById('log-module').value;
+    const q = document.getElementById('log-q').value.trim();
+    window.open('/api/logs/export?level=' + level + '&module=' + mod + '&q=' + encodeURIComponent(q), '_blank');
+  });
+  document.getElementById('log-clear').addEventListener('click', async () => {
+    if (!confirm('清空全部日志（内存与落盘文件）？')) return;
+    await api('/api/logs/clear', { method: 'POST' });
+    toast('日志已清空');
+    load();
+  });
+  load();
+  logTimer = setInterval(load, 3000);
+}
+
+/* ---------------- 设置（后台）：分组 Tab 配置 ---------------- */
+const SETTING_TABS = [
+  ['basic', '基本'], ['tmdb', 'TMDB'], ['search', '资源搜索'], ['pan115', '115 网盘'], ['dirs', '网盘目录'],
+  ['organize', '整理分类'], ['wash', '洗版'], ['strm', 'STRM 播放'], ['subtitle', '字幕'], ['network', '网络通知']
+];
+async function renderSettings() {
+  const seq = routeSeq;
+  clearInterval(heroTimer);
+  if (!authed) { app.innerHTML = '<div class="empty locked">🔒 设置属于后台功能，请先登录。</div>'; openLogin(); return; }
+  app.innerHTML = '<h2 class="section-title">设置</h2>' + loading();
+  let qrPoll = null;
+  try {
+    const { settings: s } = await api('/api/settings');
+    if (seq !== routeSeq) return;
+    const { apps, defaultApp } = await api('/api/pan115/qr/apps');
+    const F = {
+      text: (id, label, val, hint, ph) => `<div class="field"><label>${label}</label><input id="${id}" value="${esc(val == null ? '' : val)}" placeholder="${esc(ph || '')}">${hint ? `<div class="hint">${hint}</div>` : ''}</div>`,
+      num: (id, label, val, hint) => `<div class="field"><label>${label}</label><input id="${id}" type="number" value="${esc(val == null ? '' : val)}">${hint ? `<div class="hint">${hint}</div>` : ''}</div>`,
+      pass: (id, label, hint) => `<div class="field"><label>${label}</label><input id="${id}" type="password" autocomplete="off" placeholder="留空不修改">${hint ? `<div class="hint">${hint}</div>` : ''}</div>`,
+      check: (id, label, on, hint) => `<div class="field check-field"><label><input type="checkbox" id="${id}" ${on ? 'checked' : ''}> ${label}</label>${hint ? `<div class="hint">${hint}</div>` : ''}</div>`,
+      select: (id, label, val, opts, hint) => `<div class="field"><label>${label}</label><select id="${id}">${opts.map(([v, t]) => `<option value="${v}" ${String(val) === v ? 'selected' : ''}>${t}</option>`).join('')}</select>${hint ? `<div class="hint">${hint}</div>` : ''}</div>`,
+      area: (id, label, val, rows, hint) => `<div class="field full"><label>${label}</label><textarea id="${id}" rows="${rows}" spellcheck="false">${esc(val || '')}</textarea>${hint ? `<div class="hint">${hint}</div>` : ''}</div>`
+    };
+    const fmtTime = ts => ts ? new Date(ts).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—';
+    const accountsHtml = (s.pan115Accounts || []).map(a => `
+      <div class="acct-item">
+        <div class="acct-main">
+          <strong>${esc(a.label)}</strong>
+          ${a.userName ? `<span class="muted">${esc(a.userName)}</span>` : ''}
+          ${a.online === true ? '<span class="badge done">在线</span>'
+            : a.online === false ? '<span class="badge off">已失效</span>'
+            : '<span class="badge">未验证</span>'}
+          <div class="muted" style="font-size:12.5px">
+            登录 ${fmtTime(a.createdAt)}${a.lastSeenAt ? ' · 最近验证 ' + fmtTime(a.lastSeenAt) : ''}
+          </div>
+        </div>
+        <div class="res-actions">
+          <button class="ghost-btn acct-check" data-id="${a.id}">刷新状态</button>
+          <button class="ghost-btn acct-relogin" data-id="${a.id}" data-app="${esc(a.app)}">重新登录</button>
+          <button class="ghost-btn acct-del" data-id="${a.id}">删除</button>
+        </div>
+      </div>`).join('') || '<p class="muted">还没有 115 账号，用下方扫码登录添加。</p>';
+    const channelRows = (s.tgChannels || []).map(ch => `
+      <div class="chan-row">
+        <input class="chan-name" value="${esc(ch.name)}" placeholder="频道名（不带 @）">
+        <label class="chan-on"><input type="checkbox" class="chan-enabled" ${ch.enabled !== false ? 'checked' : ''}> 启用</label>
+        <button class="ghost-btn chan-del" type="button">删除</button>
+      </div>`).join('');
+    const dimMeta = {};
+    (s.wash.dimensionMeta || []).forEach(d => { dimMeta[d.key] = d; });
+    const dimRows = (s.wash.dimensions || []).map((d, i, arr) => {
+      const meta = dimMeta[d.key] || { label: d.key, hint: '' };
+      return `<div class="dim-row" data-key="${esc(d.key)}">
+        <span class="dim-rank">${i + 1}</span>
+        <div class="dim-main"><strong>${esc(meta.label)}</strong><div class="hint">${esc(meta.hint)}</div></div>
+        <label class="chan-on"><input type="checkbox" class="dim-enabled" ${d.enabled !== false ? 'checked' : ''}> 启用</label>
+        <div class="dim-move">
+          <button class="ghost-btn dim-up" type="button" ${i === 0 ? 'disabled' : ''} title="提高优先级">↑</button>
+          <button class="ghost-btn dim-down" type="button" ${i === arr.length - 1 ? 'disabled' : ''} title="降低优先级">↓</button>
+        </div>
+      </div>`;
+    }).join('');
+    app.innerHTML = `<h2 class="section-title">设置</h2>
+    <div class="settings-layout">
+      <nav class="settings-tabs">${SETTING_TABS.map(([k, t], i) =>
+        `<button class="stab ${i === 0 ? 'active' : ''}" data-tab="${k}">${t}</button>`).join('')}
+        <button class="stab danger" id="set-reset">恢复默认</button>
+      </nav>
+      <div class="settings-panels">
+      <section class="panel stab-panel" data-panel="basic">
+        <h3>基本</h3>
+        <div class="form-grid">
+          ${F.text('set-site-name', '站名', s.siteName, '显示在顶栏 Logo 与浏览器标题')}
+          ${F.check('set-adult', '成人内容过滤', s.adultFilter, '开启后 TMDB 搜索与热门不展示成人条目')}
+          ${F.check('set-sec-trending', '资源页显示「本周热门 Top 10」', s.homeSections.trending)}
+          ${F.check('set-sec-movie', '资源页显示「热门电影」', s.homeSections.movie)}
+          ${F.check('set-sec-tv', '资源页显示「热门剧集」', s.homeSections.tv)}
+        </div>
+        <div class="form-grid" style="margin-top:8px">
+          ${F.pass('set-cur-password', '当前管理员密码（改密码时填）')}
+          ${F.pass('set-password', '新管理员密码（至少 8 位）')}
+        </div>
+        <div class="form-grid" style="margin-top:8px">
+          ${F.text('set-update-source', '代码更新源地址', s.updateSource || '', '填云端访问链接，本地一键拉取最新代码；云端本身留空')}
+        </div>
+        <button class="primary-btn save-tab" data-save="basic">保存基本设置</button>
+        <button class="ghost-btn" id="code-update" type="button">一键更新代码</button>
+        <span class="muted" id="code-update-result"></span>
+      </section>
+      <section class="panel stab-panel hidden" data-panel="tmdb">
+        <h3>TMDB</h3>
+        <p class="muted">状态：${s.tmdbConfigured ? '已配置' : '未配置'}。API Key（v3）与 Read Access Token（v4）填一个即可，都填时优先 Token。</p>
+        <div class="form-grid">
+          ${F.pass('set-tmdb-key', 'API Key（v3）' + (s.tmdbApiKeySet ? ' · 已设置' : ''))}
+          ${F.pass('set-tmdb-token', 'Read Access Token（v4）' + (s.tmdbReadTokenSet ? ' · 已设置' : ''))}
+          ${F.select('set-tmdb-mode', '认证方式', s.tmdbAuthMode, [['v3', 'API Key（v3）'], ['v4', 'Bearer Token（v4）']])}
+          ${F.text('set-tmdb-lang', '语言', s.tmdbLanguage, '如 zh-CN / zh-TW / en-US')}
+          ${F.text('set-tmdb-region', '地区', s.tmdbRegion, '两位大写，如 CN / US，留空不限')}
+          ${F.num('set-tmdb-timeout', '请求超时（秒）', s.tmdbTimeoutSec)}
+          ${F.text('set-tmdb-base', '接口地址', s.tmdbApiBase, '一般不用改；可用反代地址')}
+          ${F.text('set-tmdb-img', '图片域名', s.tmdbImageBase, '海报/背景图地址前缀，可填图片反代')}
+        </div>
+        <button class="primary-btn save-tab" data-save="tmdb">保存 TMDB 设置</button>
+      </section>
+      <section class="panel stab-panel hidden" data-panel="search">
+        <h3>资源搜索</h3>
+        <div class="field full"><label>TG 频道（公开频道，搜索 115 资源）</label>
+          <div id="chan-list">${channelRows}</div>
+          <button class="ghost-btn" id="chan-add" type="button">＋ 添加频道</button>
+        </div>
+        <div class="form-grid">
+          ${F.check('set-pansou-on', '启用盘搜（盘搜式频道 + PanSou API）', s.pansouEnabled)}
+          ${F.text('set-pansou-api', 'PanSou API 地址', s.pansouApiUrl, '自建 PanSou 服务地址，留空只用频道搜索', 'http://127.0.0.1:8888')}
+          ${F.area('set-pansou-ch', '盘搜式搜索频道（每行一个）', (s.pansouChannels || []).join('\n'), 2)}
+          ${F.num('set-search-timeout', '搜索超时（秒）', s.searchTimeoutSec)}
+          ${F.select('set-search-quality', '画质偏好（优先排序）', s.searchQualityPreference,
+            [['2160p', '2160p / 4K'], ['1080p', '1080p'], ['720p', '720p'], ['', '不偏好']])}
+          ${F.num('set-search-minsize', '最小体积过滤（MB，0=不过滤）', s.searchMinSizeMB)}
+          ${F.num('set-search-limit', '每源结果上限', s.searchPerSourceLimit)}
+          ${F.area('set-search-exclude', '排除关键词（每行一个，标题含该词的资源丢弃）', (s.searchExcludeKeywords || []).join('\n'), 2)}
+        </div>
+        <button class="primary-btn save-tab" data-save="search">保存搜索设置</button>
+      </section>
+      <section class="panel stab-panel hidden" data-panel="pan115">
+        <h3>115 多端登录</h3>
+        <p class="muted">多端登录只是让账号在多个设备端同时在线，互不踢下线。转存、整理、播放会自动使用在线的端，某端失效会自动换另一个。</p>
+        <div id="acct-list">${accountsHtml}</div>
+        <div class="qr-box">
+          <div class="qr-form">
+            <div class="field"><label>登录端类型</label>
+              <select id="qr-app">${apps.map(a => `<option value="${a.id}" ${a.id === defaultApp ? 'selected' : ''}>${esc(a.label)}</option>`).join('')}</select></div>
+            <button class="primary-btn" id="qr-start">扫码登录</button>
+            <p class="qr-hint">选择一个还没登录过的端类型，点「扫码登录」后用 115 手机 App 扫二维码。多个端可以同时在线，互不踢下线。</p>
+          </div>
+          <div id="qr-area"><div class="qr-placeholder">二维码将显示在这里</div></div>
+        </div>
+        <div class="form-grid" style="margin-top:18px">
+          ${F.pass('set-cookie', '115 Cookie（手动添加）', 'UID/CID/SEID；优先用上方扫码')}
+        </div>
+        <button class="primary-btn save-tab" data-save="pan115">保存网盘设置</button>
+      </section>
+      <section class="panel stab-panel hidden" data-panel="dirs">
+        <h3>网盘目录</h3>
+        <p class="muted">转存与整理时按这里的目录名在 115 中自动创建目录（二级分类目录也会自动建齐）；cid 留空自动创建并缓存，填了直接用。</p>
+        <div class="form-grid">
+          ${F.text('set-root-dir', '根目录名', s.rootDirName, '115 根目录下建这个文件夹')}
+          ${F.text('set-dir-pending', '待整理目录名', s.dirs.pending)}
+          ${F.text('set-dir-library', '媒体库目录名', s.dirs.library)}
+          ${F.text('set-dir-redundant', '冗余数据目录名', s.dirs.redundant, '洗版旧版移到这里')}
+          ${F.text('set-dir-existing', '已存在目录名', s.dirs.existing, '重复文件去重目录')}
+          ${F.num('set-transfer-concurrency', '转存并发', s.transferConcurrency)}
+          ${F.text('set-cid-root', '根目录 cid', s.dirCids.root || '', '留空自动创建并缓存；填了直接用')}
+          ${F.text('set-cid-pending', '待整理 cid', s.dirCids.pending || '')}
+          ${F.text('set-cid-library', '媒体库 cid', s.dirCids.library || '')}
+          ${F.text('set-cid-redundant', '冗余数据 cid', s.dirCids.redundant || '')}
+          ${F.text('set-cid-existing', '已存在 cid', s.dirCids.existing || '')}
+        </div>
+        <button class="primary-btn save-tab" data-save="dirs">保存网盘目录设置</button>
+      </section>
+      <section class="panel stab-panel hidden" data-panel="organize">
+        <h3>整理分类</h3>
+        <div class="form-grid">
+          ${F.check('set-org-enabled', '自动整理（转存后自动分类落位）', s.organize.enabled, '关闭后文件留在待整理，进待确认手动整理')}
+          ${F.select('set-org-low', '低置信策略', s.organize.lowConfidence,
+            [['review', '进待确认（人工确认后整理）'], ['skip', '跳过整理（留在待整理）']])}
+          ${F.text('set-org-naming', '电影命名模板', s.organize.namingTemplate, '变量：{title} {year} {quality} {tmdb}')}
+          ${F.text('set-org-ep-naming', '剧集命名模板', s.organize.episodeNamingTemplate, '变量：{title} {season:02} {episode:02} {quality} {year} {tmdb}')}
+          ${F.text('set-org-season', 'Season 目录命名', s.organize.seasonDirTemplate, '变量：{season:02}')}
+          ${F.area('set-org-yaml', '二级分类规则（YAML，顺序匹配）', s.organize.categoryYaml, 14,
+            'match 条件：type=movie|tv、lang=原语言、genre=TMDB 类型编号；category 为媒体库下相对目录')}
+        </div>
+        <button class="primary-btn save-tab" data-save="organize">保存整理设置</button>
+      </section>
+      <section class="panel stab-panel hidden" data-panel="wash">
+        <h3>洗版</h3>
+        <p class="muted">多维画质判定：按下面维度的顺序逐项比较（靠前优先），再比体积档与版本标记；严格更优才替换，旧版移入冗余数据，只移动不删除。</p>
+        <div class="form-grid">
+          ${F.check('set-wash-enabled', '自动洗版', s.wash.enabled, '出现严格更优版本时自动替换')}
+          ${F.check('set-wash-tie', '同级保留先到', s.wash.keepEarlierOnTie, '关闭后同档同分的新资源也会替换')}
+          ${F.check('set-wash-cam', '排除枪版', s.wash.excludeCam, 'CAM/TS/TC 枪版自动订阅与洗版不选（手动转存仍可）')}
+          ${F.select('set-wash-size', '体积策略', s.wash.sizeStrategy,
+            [['larger', '越大越好（码率优先）'], ['smaller', '越小越好（省空间）'], ['any', '不限体积']], '整包按单集平均体积；编码效率参与判定')}
+        </div>
+        <div class="field full"><label>画质维度优先级（用 ↑↓ 调整顺序，靠前优先；可逐维关闭）</label>
+          <div id="dim-list">${dimRows}</div>
+        </div>
+        <button class="primary-btn save-tab" data-save="wash">保存洗版设置</button>
+      </section>
+      <section class="panel stab-panel hidden" data-panel="strm">
+        <h3>STRM 播放</h3>
+        <div class="form-grid">
+          ${F.text('set-base', '对外访问地址（strm_base_url）', s.publicBaseUrl, 'STRM 里播放地址的前缀；留空用当前访问地址。固定域名填这里', 'https://your-domain.example')}
+          ${F.text('set-strm-ext', '视频扩展名', s.strm.videoExtensions, '逗号分隔，整理时识别视频文件用')}
+          ${F.text('set-strm-out', 'STRM 输出目录', s.strm.outputDir, '项目内相对路径')}
+          ${F.check('set-strm-sub', '自动下载字幕（生成 STRM 后搜中文字幕到同目录）', s.strm.syncSubtitles, '字幕源与偏好在「字幕」Tab 配置')}
+          ${F.check('set-strm-nfo', '生成 NFO 元数据（movie.nfo / tvshow.nfo / 每集 .nfo）', s.strm.syncNfo)}
+          ${F.check('set-strm-poster', '同步海报（poster.jpg / fanart.jpg / season 海报）', s.strm.syncPoster)}
+          ${F.check('set-strm-force', '强制刷新已有海报/NFO/字幕', s.strm.forceRefreshMetadata, '关闭时已存在的文件不覆盖')}
+        </div>
+        <div class="field"><label>播放密钥 ${s.playKeySet ? '（已设置 ' + esc(s.playKeyMasked) + '）' : '（未设置，生成 STRM 时自动创建）'}</label>
+          <div class="row" style="justify-content:flex-start;margin-top:4px">
+            <button class="ghost-btn" id="playkey-reveal">查看密钥</button>
+            <button class="ghost-btn" id="playkey-rotate">轮换密钥</button>
+            <span class="muted" id="playkey-value" style="word-break:break-all"></span>
+          </div>
+          <div class="hint">轮换后新生成的 STRM 用新密钥；旧 STRM 的单文件密钥仍有效。</div>
+        </div>
+        <button class="primary-btn save-tab" data-save="strm">保存 STRM 设置</button>
+      </section>
+      <section class="panel stab-panel hidden" data-panel="subtitle">
+        <h3>字幕</h3>
+        <p class="muted">生成 STRM 后自动搜索中文字幕，下载到 STRM 同目录，命名与 STRM 同名加语言后缀（如 .chs.srt）。共 7 个渠道合并搜索、按匹配度选最佳；Subf2m 与 SubtitleCat 免登录，SubHD 搜索可匿名。凭据留空不修改，日志会记录每渠道候选数与失败原因。</p>
+        <div class="form-grid">
+          ${F.check('set-sub-enabled', '启用字幕自动下载', s.subtitle.enabled)}
+          ${F.select('set-sub-lang', '语言偏好', s.subtitle.language,
+            [['chs', '简体中文'], ['cht', '繁体中文'], ['bilingual', '双语（中英）']])}
+          ${F.select('set-sub-format', '格式偏好', s.subtitle.format,
+            [['any', '不限（ASS 优先）'], ['srt', 'SRT 优先'], ['ass', 'ASS 优先']])}
+          ${F.select('set-sub-strict', '匹配严格度', s.subtitle.strictness,
+            [['strict', '严格（片名+季集精确匹配）'], ['normal', '正常'], ['loose', '宽松（尽量补上）']])}
+          ${F.num('set-sub-rate', '字幕源配额（次/分钟）', s.subtitle.rateLimitPerMinute ?? 5, 'ASSRT 配额为 5 次/分钟；超限自动排队等待，不会直接失败')}
+        </div>
+        <h3 style="margin-top:26px">ASSRT（射手网）</h3>
+        <p class="muted">状态：${s.subtitle.assrt.tokenSet ? '已配置 Token ' + esc(s.subtitle.assrt.tokenMasked) : '未配置'}。在 assrt.net 注册登录后，用户中心获取 32 位 Token。</p>
+        <div class="form-grid">
+          ${F.check('set-sub-assrt-on', '启用 ASSRT', s.subtitle.assrt.enabled)}
+          ${F.pass('set-sub-assrt-token', 'ASSRT Token' + (s.subtitle.assrt.tokenSet ? ' · 已设置' : ''))}
+        </div>
+        <h3 style="margin-top:26px">OpenSubtitles</h3>
+        <p class="muted">状态：${s.subtitle.opensubtitles.apiKeySet ? '已配置 API Key ' + esc(s.subtitle.opensubtitles.apiKeyMasked) : '未配置'}。在 opensubtitles.com 个人资料的 API consumers 里创建 API Key；填上账号密码可提高每日下载额度。</p>
+        <div class="form-grid">
+          ${F.check('set-sub-os-on', '启用 OpenSubtitles', s.subtitle.opensubtitles.enabled)}
+          ${F.pass('set-sub-os-key', 'API Key' + (s.subtitle.opensubtitles.apiKeySet ? ' · 已设置' : ''))}
+          ${F.text('set-sub-os-user', '用户名（可选）', s.subtitle.opensubtitles.username)}
+          ${F.pass('set-sub-os-pass', '密码（可选）' + (s.subtitle.opensubtitles.passwordSet ? ' · 已设置' : ''))}
+        </div>
+        <h3 style="margin-top:26px">SubHD</h3>
+        <p class="muted">状态：${s.subtitle.subhd.cookieSet ? '已配置 Cookie' : s.subtitle.subhd.email ? '已配置账号 ' + esc(s.subtitle.subhd.email) : '未配置（搜索可匿名，下载可能需要登录或微信验证）'}。可用邮箱登录，也可粘贴浏览器 Cookie（两者都填优先 Cookie，并填同一浏览器 User-Agent）。</p>
+        <div class="form-grid">
+          ${F.check('set-sub-subhd-on', '启用 SubHD', s.subtitle.subhd.enabled)}
+          ${F.text('set-sub-subhd-email', '邮箱', s.subtitle.subhd.email)}
+          ${F.pass('set-sub-subhd-pass', '密码' + (s.subtitle.subhd.passwordSet ? ' · 已设置' : ''))}
+          ${F.pass('set-sub-subhd-cookie', 'Cookie（可选）' + (s.subtitle.subhd.cookieSet ? ' · 已设置' : ''))}
+          ${F.text('set-sub-subhd-ua', 'User-Agent（用 Cookie 时填）', s.subtitle.subhd.userAgent)}
+          ${F.text('set-sub-subhd-base', '站点地址', s.subtitle.subhd.baseUrl)}
+        </div>
+        <h3 style="margin-top:26px">字幕库（Zimuku）</h3>
+        <p class="muted">状态：${s.subtitle.zimuku.cookieSet ? '已配置 Cookie' : '未配置 Cookie'}。实验性渠道，默认关闭；站点常有访问验证，建议粘贴浏览器 Cookie，域名失效可换备用地址（如 https://zmk.pw）。</p>
+        <div class="form-grid">
+          ${F.check('set-sub-zimuku-on', '启用字幕库', s.subtitle.zimuku.enabled)}
+          ${F.pass('set-sub-zimuku-cookie', 'Cookie（推荐）' + (s.subtitle.zimuku.cookieSet ? ' · 已设置' : ''))}
+          ${F.text('set-sub-zimuku-base', '站点地址', s.subtitle.zimuku.baseUrl)}
+        </div>
+        <h3 style="margin-top:26px">SubDL</h3>
+        <p class="muted">状态：${s.subtitle.subdl.apiKeySet ? '已配置 API Key ' + esc(s.subtitle.subdl.apiKeyMasked) : '未配置'}。在 subdl.com 登录后，API 面板复制密钥。</p>
+        <div class="form-grid">
+          ${F.check('set-sub-subdl-on', '启用 SubDL', s.subtitle.subdl.enabled)}
+          ${F.pass('set-sub-subdl-key', 'API Key' + (s.subtitle.subdl.apiKeySet ? ' · 已设置' : ''))}
+        </div>
+        <h3 style="margin-top:26px">Subf2m / SubtitleCat（免登录）</h3>
+        <p class="muted">无需凭据，网页抓取；触发站点防护时日志会明确提示，可稍后重试。</p>
+        <div class="form-grid">
+          ${F.check('set-sub-subf2m-on', '启用 Subf2m', s.subtitle.subf2m.enabled)}
+          ${F.check('set-sub-subtitlecat-on', '启用 SubtitleCat', s.subtitle.subtitlecat.enabled)}
+        </div>
+        <button class="primary-btn save-tab" data-save="subtitle">保存字幕设置</button>
+      </section>
+      <section class="panel stab-panel hidden" data-panel="network">
+        <h3>网络通知</h3>
+        <div class="form-grid">
+          ${F.text('set-proxy', 'HTTP 代理', s.network.proxy, '如 http://127.0.0.1:7890；保存后需重启服务生效', 'http://127.0.0.1:7890')}
+          ${F.check('set-notify-on', '启用 TG 通知', s.network.tgNotifyEnabled)}
+          ${F.pass('set-bot-token', 'TG Bot Token' + (s.network.tgBotTokenSet ? ' · 已设置 ' + s.network.tgBotTokenMasked : ''))}
+          ${F.text('set-chat-id', 'TG Chat ID', s.network.tgChatId, '留空或保持脱敏值表示不修改')}
+          ${F.check('set-ev-transfer', '通知：转存完成', s.network.notifyEvents.transferDone)}
+          ${F.check('set-ev-organize', '通知：整理完成', s.network.notifyEvents.organizeDone)}
+          ${F.check('set-ev-failed', '通知：处理失败', s.network.notifyEvents.failed)}
+        </div>
+        <h3 style="margin-top:26px">日志</h3>
+        <p class="muted">运行日志在后台「日志」页查看（搜索/转存/整理/洗版/STRM/字幕/115/TMDB 全链路），按日落盘到 logs/ 目录。</p>
+        <div class="form-grid">
+          ${F.select('set-log-level', '日志级别', s.log.level,
+            [['debug', '调试（最详细）'], ['info', '信息'], ['warn', '警告'], ['error', '仅错误']])}
+          ${F.num('set-log-days', '日志保留天数', s.log.retentionDays)}
+        </div>
+        <button class="primary-btn save-tab" data-save="network">保存网络通知设置</button>
+      </section>
+      </div>
+    </div>`;
+
+    /* Tab 切换 */
+    document.querySelectorAll('.stab[data-tab]').forEach(btn => btn.addEventListener('click', () => {
+      document.querySelectorAll('.stab[data-tab]').forEach(b => b.classList.toggle('active', b === btn));
+      document.querySelectorAll('.stab-panel').forEach(p =>
+        p.classList.toggle('hidden', p.dataset.panel !== btn.dataset.tab));
+    }));
+    const val = id => document.getElementById(id).value.trim();
+    const num = id => Number(document.getElementById(id).value);
+    const chk = id => document.getElementById(id).checked;
+    const lines = id => val(id).split('\n').map(x => x.trim()).filter(Boolean);
+    const collectors = {
+      basic: () => {
+        const body = {
+          siteName: val('set-site-name'), adultFilter: chk('set-adult'), updateSource: val('set-update-source'),
+          homeSections: { trending: chk('set-sec-trending'), movie: chk('set-sec-movie'), tv: chk('set-sec-tv') }
+        };
+        const pw = document.getElementById('set-password').value;
+        if (pw) { body.adminPassword = pw; body.currentPassword = document.getElementById('set-cur-password').value; }
+        return body;
+      },
+      tmdb: () => ({
+        tmdbApiKey: val('set-tmdb-key'), tmdbReadToken: val('set-tmdb-token'),
+        tmdbAuthMode: val('set-tmdb-mode'), tmdbLanguage: val('set-tmdb-lang'),
+        tmdbRegion: val('set-tmdb-region').toUpperCase(), tmdbTimeoutSec: num('set-tmdb-timeout'),
+        tmdbApiBase: val('set-tmdb-base'), tmdbImageBase: val('set-tmdb-img')
+      }),
+      search: () => ({
+        tgChannels: [...document.querySelectorAll('.chan-row')].map(row => ({
+          name: row.querySelector('.chan-name').value.trim(),
+          enabled: row.querySelector('.chan-enabled').checked
+        })).filter(c => c.name),
+        pansouEnabled: chk('set-pansou-on'), pansouApiUrl: val('set-pansou-api'),
+        pansouChannels: lines('set-pansou-ch'), searchTimeoutSec: num('set-search-timeout'),
+        searchQualityPreference: val('set-search-quality'), searchMinSizeMB: num('set-search-minsize'),
+        searchPerSourceLimit: num('set-search-limit'), searchExcludeKeywords: lines('set-search-exclude')
+      }),
+      pan115: () => ({ pan115Cookie: val('set-cookie') }),
+      dirs: () => ({
+        rootDirName: val('set-root-dir'),
+        dirs: {
+          pending: val('set-dir-pending'), library: val('set-dir-library'),
+          redundant: val('set-dir-redundant'), existing: val('set-dir-existing')
+        },
+        dirCids: {
+          root: val('set-cid-root'), pending: val('set-cid-pending'), library: val('set-cid-library'),
+          redundant: val('set-cid-redundant'), existing: val('set-cid-existing')
+        },
+        transferConcurrency: num('set-transfer-concurrency')
+      }),
+      organize: () => ({
+        organize: {
+          enabled: chk('set-org-enabled'), lowConfidence: val('set-org-low'),
+          namingTemplate: val('set-org-naming'), episodeNamingTemplate: val('set-org-ep-naming'),
+          seasonDirTemplate: val('set-org-season'), categoryYaml: document.getElementById('set-org-yaml').value
+        }
+      }),
+      wash: () => ({
+        wash: {
+          enabled: chk('set-wash-enabled'), keepEarlierOnTie: chk('set-wash-tie'),
+          excludeCam: chk('set-wash-cam'),
+          dimensions: [...document.querySelectorAll('.dim-row')].map(row => ({
+            key: row.dataset.key,
+            enabled: row.querySelector('.dim-enabled').checked
+          })),
+          sizeStrategy: val('set-wash-size')
+        }
+      }),
+      strm: () => ({
+        publicBaseUrl: val('set-base'),
+        strm: {
+          videoExtensions: val('set-strm-ext').replace(/\s/g, ''), outputDir: val('set-strm-out'),
+          syncSubtitles: chk('set-strm-sub'), syncNfo: chk('set-strm-nfo'), syncPoster: chk('set-strm-poster'),
+          forceRefreshMetadata: chk('set-strm-force')
+        }
+      }),
+      subtitle: () => ({
+        subtitle: {
+          enabled: chk('set-sub-enabled'), language: val('set-sub-lang'),
+          format: val('set-sub-format'), strictness: val('set-sub-strict'),
+          rateLimitPerMinute: num('set-sub-rate'),
+          assrt: { enabled: chk('set-sub-assrt-on'), token: val('set-sub-assrt-token') },
+          opensubtitles: {
+            enabled: chk('set-sub-os-on'), apiKey: val('set-sub-os-key'),
+            username: val('set-sub-os-user'), password: val('set-sub-os-pass')
+          },
+          subhd: {
+            enabled: chk('set-sub-subhd-on'), email: val('set-sub-subhd-email'),
+            password: val('set-sub-subhd-pass'), cookie: val('set-sub-subhd-cookie'),
+            userAgent: val('set-sub-subhd-ua'), baseUrl: val('set-sub-subhd-base')
+          },
+          zimuku: {
+            enabled: chk('set-sub-zimuku-on'), cookie: val('set-sub-zimuku-cookie'),
+            baseUrl: val('set-sub-zimuku-base')
+          },
+          subdl: { enabled: chk('set-sub-subdl-on'), apiKey: val('set-sub-subdl-key') },
+          subf2m: { enabled: chk('set-sub-subf2m-on') },
+          subtitlecat: { enabled: chk('set-sub-subtitlecat-on') }
+        }
+      }),
+      network: () => ({
+        network: {
+          proxy: val('set-proxy'), tgNotifyEnabled: chk('set-notify-on'),
+          tgBotToken: val('set-bot-token'), tgChatId: val('set-chat-id'),
+          notifyEvents: {
+            transferDone: chk('set-ev-transfer'), organizeDone: chk('set-ev-organize'), failed: chk('set-ev-failed')
+          }
+        },
+        log: { level: val('set-log-level'), retentionDays: num('set-log-days') }
+      })
+    };
+    document.querySelectorAll('.save-tab').forEach(btn => btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try {
+        const r = await api('/api/settings', postJson(collectors[btn.dataset.save]()));
+        toast('已保存，即时生效');
+        if (r.settings && r.settings.siteName) { siteName = r.settings.siteName; applySiteName(); }
+        if (btn.dataset.save === 'basic' || btn.dataset.save === 'pan115') renderSettings();
+      } catch (e) { toast(e.message); }
+      btn.disabled = false;
+    }));
+    document.getElementById('code-update').addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget; btn.disabled = true;
+      const out = document.getElementById('code-update-result');
+      out.textContent = '正在检查更新…';
+      try {
+        await api('/api/settings', postJson({ updateSource: val('set-update-source') }));
+        const r = await api('/api/update/pull', { method: 'POST' });
+        out.textContent = r.message + (r.updated && r.updated.length ? '：' + r.updated.join('、') : '');
+        toast(r.message);
+      } catch (e) { out.textContent = e.message; toast(e.message); }
+      btn.disabled = false;
+    });
+    document.getElementById('set-reset').addEventListener('click', async () => {
+      if (!confirm('恢复默认设置？凭据、115 账号、管理员密码和目录 cid 会保留，其余设置重置。')) return;
+      await api('/api/settings/reset', { method: 'POST' });
+      toast('已恢复默认'); renderSettings();
+    });
+    document.getElementById('chan-add').addEventListener('click', () => {
+      const row = document.createElement('div');
+      row.className = 'chan-row';
+      row.innerHTML = '<input class="chan-name" placeholder="频道名（不带 @）">'
+        + '<label class="chan-on"><input type="checkbox" class="chan-enabled" checked> 启用</label>'
+        + '<button class="ghost-btn chan-del" type="button">删除</button>';
+      document.getElementById('chan-list').appendChild(row);
+      bindChanDel(row);
+    });
+    function bindChanDel(scope) {
+      scope.querySelectorAll('.chan-del').forEach(b => b.addEventListener('click', () => b.closest('.chan-row').remove()));
+    }
+    bindChanDel(document);
+    document.getElementById('playkey-reveal').addEventListener('click', async () => {
+      const r = await api('/api/settings/playkey/reveal', { method: 'POST' });
+      document.getElementById('playkey-value').textContent = r.playKey;
+    });
+    document.getElementById('playkey-rotate').addEventListener('click', async () => {
+      if (!confirm('轮换播放密钥？新生成的 STRM 将使用新密钥。')) return;
+      const r = await api('/api/settings/playkey/rotate', { method: 'POST' });
+      document.getElementById('playkey-value').textContent = r.playKey;
+      toast('播放密钥已轮换');
+    });
+
+    document.querySelectorAll('.acct-check').forEach(b => b.addEventListener('click', async () => {
+      b.disabled = true; b.textContent = '验证中…';
+      try {
+        const r = await api('/api/pan115/accounts/' + b.dataset.id + '/check', { method: 'POST' });
+        toast(r.online ? '该端在线' : '该端已失效：' + (r.error || '请重新登录'));
+      } catch (e) { toast(e.message); }
+      renderSettings();
+    }));
+    document.querySelectorAll('.acct-relogin').forEach(b => b.addEventListener('click', () => {
+      const sel = document.getElementById('qr-app');
+      if (sel && [...sel.options].some(o => o.value === b.dataset.app)) sel.value = b.dataset.app;
+      document.getElementById('qr-start').click();
+      document.getElementById('qr-start').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }));
+    document.querySelectorAll('.acct-del').forEach(b => b.addEventListener('click', async () => {
+      await api('/api/pan115/accounts/' + b.dataset.id, { method: 'DELETE' });
+      toast('账号已删除'); renderSettings();
+    }));
+    document.querySelectorAll('.dim-up, .dim-down').forEach(b => b.addEventListener('click', () => {
+      const row = b.closest('.dim-row');
+      if (b.classList.contains('dim-up') && row.previousElementSibling) {
+        row.parentNode.insertBefore(row, row.previousElementSibling);
+      } else if (b.classList.contains('dim-down') && row.nextElementSibling) {
+        row.parentNode.insertBefore(row.nextElementSibling, row);
+      }
+      document.querySelectorAll('.dim-row').forEach((r, i, arr) => {
+        r.querySelector('.dim-rank').textContent = i + 1;
+        r.querySelector('.dim-up').disabled = i === 0;
+        r.querySelector('.dim-down').disabled = i === arr.length - 1;
+      });
+    }));
+
+    document.getElementById('qr-start').addEventListener('click', async () => {
+      const area = document.getElementById('qr-area');
+      const appId = document.getElementById('qr-app').value;
+      area.innerHTML = '<div class="qr-placeholder">' + loading('正在向 115 申请二维码…') + '</div>';
+      clearInterval(qrPoll);
+      try {
+        const token = await api('/api/pan115/qr/token', postJson({ app: appId }));
+        area.innerHTML = `<div class="qr-card">
+          <img class="qr-img" src="${esc(token.imageUrl)}" alt="115 登录二维码">
+          <div class="muted" id="qr-status">请用 115 手机 App 扫码（${esc(token.appLabel)}）</div></div>`;
+        qrPoll = setInterval(async () => {
+          if (!document.getElementById('qr-status')) { clearInterval(qrPoll); return; }
+          try {
+            const st = await api('/api/pan115/qr/status', postJson({ uid: token.uid, time: token.time, sign: token.sign, app: appId }));
+            const el = document.getElementById('qr-status');
+            if (el) el.textContent = st.text;
+            if (st.status === 2) {
+              clearInterval(qrPoll);
+              toast('115 扫码登录成功：' + (st.account ? st.account.label : ''));
+              renderSettings();
+            } else if (st.status < 0) {
+              clearInterval(qrPoll);
+            }
+          } catch (e) {
+            const el = document.getElementById('qr-status');
+            if (el) el.textContent = e.message;
+          }
+        }, 2500);
+      } catch (e) {
+        area.innerHTML = '<div class="qr-placeholder">' + esc(e.message) + '</div>';
+      }
+    });
+  } catch (e) {
+    app.innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
+  }
+}
+
+/* 登录 */
+function openLogin() { document.getElementById('login-modal').classList.remove('hidden'); document.getElementById('login-password').focus(); }
+function closeLogin() { document.getElementById('login-modal').classList.add('hidden'); }
+async function refreshAuth() {
+  try { authed = (await api('/api/me')).authed; } catch { authed = false; }
+  document.getElementById('auth-btn').textContent = authed ? '退出登录' : '登录';
+  document.querySelectorAll('.backend-nav').forEach(el => el.classList.toggle('hidden', !authed));
+}
+document.getElementById('auth-btn').addEventListener('click', async () => {
+  if (authed) {
+    await api('/api/logout', { method: 'POST' });
+    await refreshAuth(); toast('已退出');
+    location.hash = '#/';
+    route();
+  } else openLogin();
+});
+document.getElementById('login-cancel').addEventListener('click', closeLogin);
+async function doLogin() {
+  const pw = document.getElementById('login-password').value;
+  try {
+    await api('/api/login', postJson({ password: pw }));
+    closeLogin(); await refreshAuth(); toast('登录成功'); route();
+  } catch (e) { document.getElementById('login-error').textContent = e.message; }
+}
+document.getElementById('login-submit').addEventListener('click', doLogin);
+document.getElementById('login-password').addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); });
+
+function applySiteName() {
+  document.title = siteName;
+  document.querySelectorAll('.logo').forEach(logo => {
+    logo.innerHTML = esc(siteName).replace(/^(115)(.*)$/, '$1<span>$2</span>');
+  });
+  const kicker = document.getElementById('hero-kicker');
+  if (kicker) kicker.textContent = siteName + ' · 115 私人影库';
+}
+async function loadSite() {
+  try { const s = await api('/api/site'); if (s.siteName) siteName = s.siteName; } catch { /* 默认名 */ }
+  applySiteName();
+}
+window.addEventListener('scroll', () => {
+  document.body.classList.toggle('scrolled', window.scrollY > 40);
+}, { passive: true });
+function route() {
+  routeSeq++;
+  const hash = location.hash || '#/';
+  const parts = hash.replace(/^#\//, '').split('/');
+  if (!authed) {
+    document.body.classList.remove('admin-mode', 'on-home');
+    app.innerHTML = '<div class="empty" style="margin-top:18vh">请先登录后台使用。</div>';
+    openLogin();
+    return;
+  }
+  const page = ['resources', 'search', 'title'].includes(parts[0]) ? 'resources' : parts[0];
+  document.body.classList.toggle('admin-mode', true);
+  document.body.classList.toggle('on-home', page === 'resources' && parts[0] === 'resources');
+  document.querySelectorAll('#admin-side [data-side]').forEach(a =>
+    a.classList.toggle('active', a.dataset.side === page));
+  window.scrollTo(0, 0);
+  if (parts[0] === 'search') {
+    let q = parts.slice(1).join('/');
+    try { q = decodeURIComponent(q); } catch { /* 畸形编码用原串 */ }
+    renderSearch(q);
+  }
+  else if (parts[0] === 'title') renderDetail(parts[1], parts[2]);
+  else if (parts[0] === 'subs') renderSubs();
+  else if (parts[0] === 'organize') renderOrganize();
+  else if (parts[0] === 'settings') renderSettings();
+  else if (parts[0] === 'logs') renderLogs();
+  else renderResources();
+}
+window.addEventListener('hashchange', route);
+loadSite().then(() => refreshAuth()).then(route);
