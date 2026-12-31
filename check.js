@@ -1136,6 +1136,74 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     }
   });
 
+
+  const proxyFetchMod = require('./proxy-fetch');
+  ok('代理地址解析与脱敏（密码不入日志）', () => {
+    const p = proxyFetchMod.parseProxy('http://user:s3cret@127.0.0.1:7890');
+    assert.strictEqual(p.host, '127.0.0.1');
+    assert.strictEqual(p.port, 7890);
+    assert.ok(!p.display.includes('s3cret'));
+    assert.ok(p.display.includes('••••'));
+    assert.strictEqual(proxyFetchMod.parseProxy(''), null);
+    assert.strictEqual(proxyFetchMod.parseProxy('不是地址'), null);
+    assert.strictEqual(proxyFetchMod.parseProxy('socks5://127.0.0.1:1080'), null);
+    const msg = proxyFetchMod.describeError(Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }), p);
+    assert.ok(msg.includes('连接被拒绝') && !msg.includes('s3cret'));
+    assert.ok(proxyFetchMod.describeError(new Error('fetch failed'), null).includes('代理'));
+  });
+  ok('CONNECT 隧道请求构造（含代理鉴权）', () => {
+    const p = proxyFetchMod.parseProxy('http://user:s3cret@127.0.0.1:7890');
+    const req = proxyFetchMod.buildConnectRequest('t.me', 443, p);
+    assert.ok(req.startsWith('CONNECT t.me:443 HTTP/1.1\r\n'));
+    assert.ok(req.includes('Host: t.me:443'));
+    assert.ok(req.includes('Proxy-Authorization: Basic ' + Buffer.from('user:s3cret').toString('base64')));
+    const noAuth = proxyFetchMod.buildConnectRequest('api.tmdb.org', 443, proxyFetchMod.parseProxy('http://127.0.0.1:7890'));
+    assert.ok(!noAuth.includes('Proxy-Authorization'));
+  });
+  await okAsync('代理转发 http 请求 + 407 可读报错（mock 代理）', async () => {
+    const http = require('http');
+    const target = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Set-Cookie': 'a=1' });
+      res.end(JSON.stringify({ url: req.url, method: req.method }));
+    });
+    await new Promise(r => target.listen(0, '127.0.0.2', r));
+    const seen = [];
+    const proxySrv = http.createServer((req, res) => {
+      seen.push(req.url);
+      const u = new URL(req.url);
+      const fh = { ...req.headers }; delete fh.connection;
+      const fwd = http.request({ host: u.hostname, port: u.port, path: u.pathname + u.search, method: req.method, headers: fh, agent: false }, up => {
+        res.writeHead(up.statusCode, up.headers);
+        up.pipe(res);
+      });
+      req.pipe(fwd);
+    });
+    proxySrv.on('connect', (req, socket) => {
+      socket.end('HTTP/1.1 407 Proxy Authentication Required\r\n\r\n');
+    });
+    await new Promise(r => proxySrv.listen(0, '127.0.0.1', r));
+    const proxyUrl = 'http://127.0.0.1:' + proxySrv.address().port;
+    try {
+      const r = await proxyFetchMod.proxyFetch(
+        'http://127.0.0.2:' + target.address().port + '/api/search?q=1',
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', proxy: proxyUrl });
+      assert.strictEqual(r.ok, true);
+      assert.strictEqual(r.headers.get('content-type'), 'application/json');
+      assert.deepStrictEqual(r.headers.getSetCookie(), ['a=1']);
+      const j = await r.json();
+      assert.strictEqual(j.method, 'POST');
+      assert.ok(seen[0].startsWith('http://127.0.0.2:'));
+      await assert.rejects(
+        proxyFetchMod.proxyFetch('https://t.me/s/test', { proxy: proxyUrl }),
+        /代理需要账号密码/);
+      await assert.rejects(
+        proxyFetchMod.proxyFetch('https://t.me/s/test', { proxy: 'http://127.0.0.1:1' }),
+        /代理连接失败/);
+    } finally {
+      target.close(); proxySrv.close();
+    }
+  });
+
   // 清理自检数据，恢复配置
   db.db.prepare("DELETE FROM organize_records WHERE title_id LIKE '%:99900%'").run();
   strm.removeStrmFiles(testTitle.id);
