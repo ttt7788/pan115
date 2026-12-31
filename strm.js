@@ -103,6 +103,59 @@ function removeStrmFiles(titleId) {
   db.deleteStrmFiles(titleId);
 }
 
+
+/**
+ * 删除一批 STRM 记录对应的本地文件：.strm 本体、同名 .nfo、同目录字幕，
+ * 以及片名目录海报/背景/NFO/季海报（keepRecords 仍在用同目录时保留共享元数据）。
+ * 只删 records 关联文件，路径穿越防护；返回 {deleted:[相对路径], missing:[], failed:[{path,error}]}
+ */
+function removeLocalFilesForRecords(records, keepRecords) {
+  const root = path.resolve(strmRoot());
+  const keep = keepRecords || [];
+  const titleDirOf = rel => String(rel || '').split('/').slice(0, -1).slice(0, 3).join('/');
+  const fileDirOf = rel => String(rel || '').split('/').slice(0, -1).join('/');
+  const keepTitleDirs = new Set(keep.map(f => titleDirOf(f.relPath)));
+  const keepSeasonDirs = new Set(keep.map(f => fileDirOf(f.relPath)));
+  const targets = new Set();
+  for (const f of records || []) {
+    if (!f.relPath) continue;
+    targets.add(f.relPath);
+    targets.add(f.relPath.replace(/\.strm$/i, '.nfo'));
+    for (const sub of findSubtitleFiles(f.relPath)) {
+      targets.add(path.posix.join(fileDirOf(f.relPath), sub.name));
+    }
+    const td = titleDirOf(f.relPath);
+    if (td && !keepTitleDirs.has(td)) {
+      for (const name of ['poster.jpg', 'fanart.jpg', 'movie.nfo', 'tvshow.nfo']) targets.add(td + '/' + name);
+      const season = Number(f.season) || 0;
+      if (season) targets.add(td + '/season' + String(season).padStart(2, '0') + '-poster.jpg');
+    }
+    const fd = fileDirOf(f.relPath);
+    if (fd && fd !== td && !keepSeasonDirs.has(fd)) targets.add(fd + '/poster.jpg');
+  }
+  const deleted = [], missing = [], failed = [];
+  const dirs = new Set();
+  for (const rel of targets) {
+    const abs = path.resolve(root, rel);
+    if (!(abs.startsWith(root + path.sep))) { failed.push({ path: rel, error: '路径不在 STRM 目录内' }); continue; }
+    dirs.add(path.dirname(abs));
+    try { fs.unlinkSync(abs); deleted.push(rel); }
+    catch (e) {
+      if (e.code === 'ENOENT') missing.push(rel);
+      else failed.push({ path: rel, error: e.message });
+    }
+  }
+  // 清理变空的目录（由深到浅，不删 STRM 根目录）
+  for (const dir of [...dirs].sort((a, b) => b.length - a.length)) {
+    let cur = dir;
+    while (cur.startsWith(root + path.sep)) {
+      try { fs.rmdirSync(cur); } catch { break; }
+      cur = path.dirname(cur);
+    }
+  }
+  return { deleted, missing, failed };
+}
+
 const SUBTITLE_EXTS = ['srt', 'ass', 'vtt'];
 /** STRM 同目录全部同名字幕（base.chs.srt / base.cht.ass 等）；路径穿越防护：结果必须在 STRM 根目录内 */
 function findSubtitleFiles(relPath) {
@@ -160,4 +213,4 @@ function rewriteAllStrm(origin) {
   return { total: files.length, ok, failed, base };
 }
 
-module.exports = { assertWritable, generateStrm, removeStrmFiles, removeStrmRecords, STRM_ROOT, strmRoot, playKey, findSubtitleFile, findSubtitleFiles, publicStrmFile, extOf, playPath, parsePlaySegment, rewriteAllStrm };
+module.exports = { assertWritable, generateStrm, removeStrmFiles, removeStrmRecords, removeLocalFilesForRecords, STRM_ROOT, strmRoot, playKey, findSubtitleFile, findSubtitleFiles, publicStrmFile, extOf, playPath, parsePlaySegment, rewriteAllStrm };
