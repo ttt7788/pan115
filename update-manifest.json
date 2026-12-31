@@ -2,8 +2,8 @@
  "files": [
   {
    "name": "server.js",
-   "size": 45096,
-   "sha256": "781ee65c038ec8c0b498baac46607343ffd4b325b1428d46896f7a74715ea5bc"
+   "size": 45141,
+   "sha256": "352dd228dce59d8a430ef8807ea164a018e25c4c1a59216699312e4ac746afa8"
   },
   {
    "name": "config.js",
@@ -62,8 +62,8 @@
   },
   {
    "name": "strm.js",
-   "size": 6853,
-   "sha256": "b16df63570470e577e3f9f3d989621aa46e8833bb0cb7ef6f29be6e3ed679652"
+   "size": 7540,
+   "sha256": "d32556840cba7795c0f228e5c9c11e2645a704bda62e048b4c7a0af9db55d095"
   },
   {
    "name": "play-proxy.js",
