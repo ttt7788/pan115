@@ -1720,6 +1720,44 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(appSrc2.includes('单独测代理'));
   });
 
+
+  await okAsync('播放反代：Range 透传 + 206/Content-Range 转发（mock 上游）', async () => {
+    const playProxy = require('./play-proxy');
+    const { EventEmitter } = require('events');
+    const { Writable } = require('stream');
+    let seen = null;
+    const fetchImpl = async (url, opts) => {
+      seen = { url, opts };
+      return new Response(Buffer.from('0123456789'), {
+        status: 206,
+        headers: { 'Content-Range': 'bytes 0-9/100', 'Content-Length': '10', 'Accept-Ranges': 'bytes' }
+      });
+    };
+    const upstream = await playProxy.fetchUpstream('https://cdn.example/x.mkv', {
+      range: 'bytes=0-9', method: 'GET', userAgent: pan.UA, fetchImpl
+    });
+    assert.strictEqual(seen.opts.headers.Range, 'bytes=0-9');
+    assert.strictEqual(seen.opts.headers['User-Agent'], pan.UA);
+    const req = new EventEmitter(); req.method = 'GET'; req.headers = { range: 'bytes=0-9' };
+    const chunks = []; let head = null;
+    const res = new Writable({ write(c, e, cb) { chunks.push(c); cb(); } });
+    res.writeHead = (status, headers) => { head = { status, headers }; };
+    const status = await playProxy.streamToClient(req, res, upstream, { fileName: '片.mkv' });
+    assert.strictEqual(status, 206);
+    assert.strictEqual(head.status, 206);
+    assert.strictEqual(head.headers['Content-Range'], 'bytes 0-9/100');
+    assert.strictEqual(head.headers['Content-Length'], '10');
+    assert.strictEqual(head.headers['Content-Type'], 'video/x-matroska');
+    assert.strictEqual(Buffer.concat(chunks).toString(), '0123456789');
+    // 上游错误状态抛错带 status；默认播放模式 302
+    await assert.rejects(
+      playProxy.streamToClient(req, res, new Response('no', { status: 403 }), { fileName: '片.mkv' }),
+      e => e.status === 403);
+    assert.strictEqual(config.defaults().strm.playMode, 'redirect');
+    assert.strictEqual(config.validatePatch({ strm: { playMode: 'proxy' } }), null);
+    assert.ok(config.validatePatch({ strm: { playMode: 'x' } }));
+  });
+
   // 清理自检数据，恢复配置
   db.db.prepare("DELETE FROM organize_records WHERE title_id LIKE '%:99900%'").run();
   strm.removeStrmFiles(testTitle.id);
