@@ -1,0 +1,704 @@
+'use strict';
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const config = require('./config');
+const db = require('./db');
+const tmdb = require('./tmdb');
+const search = require('./search');
+const pan = require('./pan115');
+const pipeline = require('./pipeline');
+const playLogSeen = new Map();
+const codeUpdate = require('./update');
+function updateKey() {
+  const c = config.get();
+  if (c.playKey) return c.playKey;
+  return crypto.createHash('sha256').update('pan115-update:' + (c.adminPassword || '')).digest('hex');
+} // 播放成功日志去重：id -> 上次记录时间
+const resourceGroup = require('./resource-group');
+const quality = require('./quality');
+const logger = require('./logger');
+const metadata = require('./metadata');
+const offline = require('./offline');
+const manualOrganize = require('./manual-organize');
+const strmLib = require('./strm');
+
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const IMG_CACHE = path.join(__dirname, 'data', 'imgcache');
+fs.mkdirSync(IMG_CACHE, { recursive: true });
+
+/* ---------------- 登录会话（HMAC 签名 Cookie） ---------------- */
+function sessionSecret() {
+  const cfg = config.get();
+  return crypto.createHash('sha256').update('pan115:' + (cfg.adminPassword || '')).digest();
+}
+function makeSession() {
+  const exp = Date.now() + 7 * 24 * 3600 * 1000;
+  const payload = Buffer.from(JSON.stringify({ exp })).toString('base64url');
+  const sig = crypto.createHmac('sha256', sessionSecret()).update(payload).digest('base64url');
+  return payload + '.' + sig;
+}
+function isAuthed(req) {
+  const cookie = String(req.headers.cookie || '');
+  const m = /(?:^|;\s*)pan115_session=([^;]+)/.exec(cookie);
+  if (!m) return false;
+  const [payload, sig] = m[1].split('.');
+  if (!payload || !sig) return false;
+  const expect = crypto.createHmac('sha256', sessionSecret()).update(payload).digest('base64url');
+  if (sig.length !== expect.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expect))) return false;
+  try { return JSON.parse(Buffer.from(payload, 'base64url').toString()).exp > Date.now(); } catch { return false; }
+}
+const loginAttempts = new Map();
+function safeEqual(a, b) {
+  const ba = Buffer.from(String(a || '')), bb = Buffer.from(String(b || ''));
+  return ba.length === bb.length && ba.length > 0 && crypto.timingSafeEqual(ba, bb);
+}
+function loginRateLimited(ip) {
+  const now = Date.now();
+  if (loginAttempts.size > 1000) for (const [k, v] of loginAttempts) if (now > v.resetAt) loginAttempts.delete(k);
+  const rec = loginAttempts.get(ip);
+  return !!(rec && now <= rec.resetAt && rec.count >= 20);
+}
+function recordLoginFailure(ip) {
+  const now = Date.now();
+  const rec = loginAttempts.get(ip) || { count: 0, resetAt: now + 10 * 60 * 1000 };
+  if (now > rec.resetAt) { rec.count = 0; rec.resetAt = now + 10 * 60 * 1000; }
+  rec.count++;
+  loginAttempts.set(ip, rec);
+}
+
+/* ---------------- 工具 ---------------- */
+function sendJson(res, status, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(body);
+}
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    let settled = false;
+    req.on('data', c => {
+      if (settled) return;
+      size += c.length;
+      if (size > 256 * 1024) { settled = true; reject(new Error('请求体过大')); req.destroy(); }
+      else chunks.push(c);
+    });
+    req.on('end', () => {
+      if (!chunks.length) return resolve({});
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { reject(new Error('JSON 解析失败')); }
+    });
+    req.on('error', reject);
+  });
+}
+function originOf(req, body) {
+  // 隧道转发时 Host 是 localhost:3200，真实对外地址以浏览器 location.origin 为准（校验格式）
+  const claimed = body && typeof body.origin === 'string' ? body.origin.trim() : '';
+  if (claimed) {
+    try {
+      const u = new URL(claimed);
+      if ((u.protocol === 'https:' || u.protocol === 'http:') && u.host && !u.username && !u.password) {
+        return u.protocol + '//' + u.host;
+      }
+    } catch { /* 非法 origin 忽略 */ }
+  }
+  const proto = req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
+  const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '127.0.0.1:3200');
+  const host = /^[A-Za-z0-9.\-\[\]:]+$/.test(rawHost) ? rawHost : '127.0.0.1:3200';
+  return proto + '://' + host;
+}
+function publicTitle(t, authed) {
+  if (!t) return null;
+  if (!authed) return { ...t, subscribed: false, subscriptionStatus: null };
+  const sub = db.getSubscription(t.id);
+  return { ...t, subscribed: !!sub, subscriptionStatus: sub ? sub.status : null };
+}
+function publicResources(list, title) {
+  return list.filter(r => r.panType === '115').map(r => {
+    const q = quality.qualityOfResource(r, config.get().wash);
+    const info = title ? resourceGroup.identify(r, title, config.get().wash) : { season: null, episode: null, pack: false };
+    return {
+      id: r.id, panType: r.panType, name: r.name, sizeText: r.sizeText,
+      season: info.season, episode: info.episode, pack: info.pack,
+      quality: q.quality, qualityTags: q.tags, qualityScore: q.displayScore,
+      qualityGrade: q.grade, qualitySummary: q.summary, cam: q.cam,
+      score: q.compareScore, source: r.source, dead: r.dead, deadReason: r.deadReason || '',
+      url: r.url, receiveCode: r.receiveCode, shareCode: r.shareCode
+    };
+  }).sort((a, b) => (a.dead ? 1 : 0) - (b.dead ? 1 : 0) || b.score - a.score);
+}
+
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
+function serveStatic(req, res, pathname) {
+  const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\//, '');
+  const abs = path.join(PUBLIC_DIR, rel);
+  if (!(abs === PUBLIC_DIR || abs.startsWith(PUBLIC_DIR + path.sep)) || !fs.existsSync(abs) || fs.statSync(abs).isDirectory()) return false;
+  res.writeHead(200, { 'Content-Type': MIME[path.extname(abs)] || 'application/octet-stream', 'Cache-Control': 'no-store' });
+  fs.createReadStream(abs).pipe(res);
+  return true;
+}
+
+/* TMDB 海报代理：只允许 image.tmdb.org，带磁盘缓存 */
+async function serveImage(req, res, u) {
+  let url;
+  try { url = new URL(u); } catch { res.writeHead(400); return res.end(); }
+  let imgHost = 'image.tmdb.org';
+  try { imgHost = new URL(config.get().tmdbImageBase || 'https://image.tmdb.org/t/p').hostname; } catch { /* 用默认 */ }
+  if ((url.hostname !== 'image.tmdb.org' && url.hostname !== imgHost) || url.protocol !== 'https:') { res.writeHead(403); return res.end(); }
+  const key = crypto.createHash('sha1').update(url.toString()).digest('hex');
+  const cacheFile = path.join(IMG_CACHE, key);
+  if (fs.existsSync(cacheFile)) {
+    res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'public, max-age=604800' });
+    return fs.createReadStream(cacheFile).pipe(res);
+  }
+  try {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 15000);
+    let r;
+    try { r = await fetch(url, { signal: ctl.signal }); } finally { clearTimeout(timer); }
+    if (!r.ok) { res.writeHead(502); return res.end(); }
+    if (!/^image\//i.test(r.headers.get('content-type') || '')) { res.writeHead(502); return res.end(); }
+    if (Number(r.headers.get('content-length')) > 8 * 1024 * 1024) { res.writeHead(502); return res.end(); }
+    const buf = Buffer.from(await r.arrayBuffer());
+    if (buf.length > 8 * 1024 * 1024) { res.writeHead(502); return res.end(); }
+    const tmpFile = cacheFile + '.' + process.pid + '.' + Date.now() + '.tmp';
+    fs.writeFileSync(tmpFile, buf);
+    fs.renameSync(tmpFile, cacheFile);
+    res.writeHead(200, { 'Content-Type': r.headers.get('content-type') || 'image/jpeg', 'Cache-Control': 'public, max-age=604800' });
+    res.end(buf);
+  } catch { res.writeHead(502); res.end(); }
+}
+
+/* ---------------- 路由 ---------------- */
+const server = http.createServer(async (req, res) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  const u = new URL(req.url, 'http://localhost');
+  const pathname = u.pathname;
+  const authed = isAuthed(req);
+  try {
+    if (pathname === '/img') return serveImage(req, res, u.searchParams.get('u') || '');
+
+    if (pathname.startsWith('/play/')) {
+      const id = Number(pathname.split('/')[2]);
+      const file = Number.isInteger(id) && id > 0 ? db.getStrmFile(id) : null;
+      const given = u.searchParams.get('k') || '';
+      const keyOk = file && [file.playKey, config.get().playKey].some(k => k && safeEqual(given, k));
+      if (!file || !keyOk) { res.writeHead(404); return res.end('not found'); }
+      const logPlaySuccess = () => {
+        // 播放器拖动/分段会多次请求同一地址，60 秒内同一文件只记一条
+        const now = Date.now();
+        if (playLogSeen.get(id) && now - playLogSeen.get(id) < 60000) return;
+        if (playLogSeen.size > 500) for (const [k, v] of playLogSeen) if (now - v > 60000) playLogSeen.delete(k);
+        playLogSeen.set(id, now);
+        const t = file.titleId ? db.getTitle(file.titleId) : null;
+        const name = t ? '《' + t.title + '》' + (t.year ? '（' + t.year + '）' : '') : file.fileName;
+        const ep = file.season != null && file.episode != null
+          ? ' S' + String(file.season).padStart(2, '0') + 'E' + String(file.episode).padStart(2, '0') : '';
+        logger.info('strm', '播放成功：' + name + ep + '（' + file.fileName + '）');
+      };
+      try {
+        let pickcode = file.pickcode;
+        if (!pickcode) {
+          const info = await pan.getFileInfo(file.fileId);
+          pickcode = info.pickcode;
+          if (pickcode) db.updateStrmPickcode(id, pickcode);
+        }
+        try {
+          const url = await pan.downloadUrl(pickcode, req.headers['user-agent']);
+          logPlaySuccess();
+          res.writeHead(302, { Location: url, 'Cache-Control': 'no-store' });
+          return res.end();
+        } catch (e) {
+          // pickcode 过期：按 fid 刷新后重试一次
+          const info = await pan.getFileInfo(file.fileId);
+          if (info.pickcode && info.pickcode !== pickcode) {
+            db.updateStrmPickcode(id, info.pickcode);
+            const url = await pan.downloadUrl(info.pickcode, req.headers['user-agent']);
+            logPlaySuccess();
+            res.writeHead(302, { Location: url, 'Cache-Control': 'no-store' });
+            return res.end();
+          }
+          throw e;
+        }
+      } catch (e) {
+        logger.error('strm', 'STRM 播放失败（' + file.relPath + '）：' + e.message);
+        res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+        return res.end('播放失败：' + e.message);
+      }
+    }
+
+    if (pathname === '/api/update/manifest' || pathname === '/api/update/file') {
+      const given = req.headers['x-update-key'] || '';
+      const key = updateKey();
+      if (!safeEqual(given, key)) {
+        return sendJson(res, 401, { error: '更新密钥不一致' });
+      }
+      if (pathname === '/api/update/manifest') return sendJson(res, 200, { files: codeUpdate.manifest() });
+      const buf = codeUpdate.readFile(u.searchParams.get('name') || '');
+      if (!buf) return sendJson(res, 404, { error: '文件不在更新清单内' });
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store' });
+      return res.end(buf);
+    }
+    if (pathname === '/api/update/pull' && req.method === 'POST') {
+      if (!authed) return sendJson(res, 401, { error: '请先登录' });
+      try {
+        const c = config.get();
+        const r = await codeUpdate.pullUpdate(c.updateSource, updateKey());
+        return sendJson(res, 200, r);
+      } catch (e) {
+        logger.warn('update', '一键更新失败：' + e.message);
+        return sendJson(res, 502, { error: e.message });
+      }
+    }
+
+    if (pathname === '/api/me') return sendJson(res, 200, { authed });
+    if (pathname === '/api/site') {
+      const c = config.get();
+      return sendJson(res, 200, { siteName: c.siteName || '115影库', homeSections: c.homeSections });
+    }
+    if (pathname === '/api/login' && req.method === 'POST') {
+      const ip = req.socket.remoteAddress || '';
+      if (loginRateLimited(ip)) return sendJson(res, 429, { error: '登录尝试过多，请稍后再试' });
+      const body = await readBody(req);
+      const pw = String(body.password || '');
+      const expect = String(config.get().adminPassword || '');
+      const ok = !!expect && safeEqual(pw, expect);
+      if (!ok) { recordLoginFailure(ip); logger.warn('system', '管理员登录失败（密码不正确）'); return sendJson(res, 401, { error: '密码不正确' }); }
+      logger.info('system', '管理员登录成功');
+      res.setHeader('Set-Cookie', 'pan115_session=' + makeSession() + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + 7 * 24 * 3600);
+      return sendJson(res, 200, { ok: true });
+    }
+    if (pathname === '/api/logout' && req.method === 'POST') {
+      res.setHeader('Set-Cookie', 'pan115_session=; Path=/; HttpOnly; Max-Age=0');
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (['/api/home', '/api/trending', '/api/search'].includes(pathname)
+      || /^\/api\/title\/(movie|tv)\/\d+$/.test(pathname)) {
+      if (!authed) return sendJson(res, 401, { error: '后台功能，请先登录' });
+    }
+    if (pathname === '/api/home') {
+      const settled = await Promise.allSettled([
+        tmdb.trending(), tmdb.trendingByType('movie'), tmdb.trendingByType('tv')
+      ]);
+      if (settled.every(r => r.status === 'rejected')) throw settled[0].reason;
+      const [all, movies, tvs] = settled.map(r => r.status === 'fulfilled' ? r.value : []);
+      for (const t of [...all, ...movies, ...tvs]) db.upsertTitle(t);
+      const hero = all.filter(t => t.backdrop).slice(0, 6);
+      const sec = config.get().homeSections || {};
+      const rows = [];
+      if (sec.trending !== false) rows.push({ key: 'trending', title: '本周热门 Top 10', list: all.map(t => publicTitle(t, authed)) });
+      if (sec.movie !== false) rows.push({ key: 'movie', title: '热门电影', list: movies.map(t => publicTitle(t, authed)) });
+      if (sec.tv !== false) rows.push({ key: 'tv', title: '热门剧集', list: tvs.map(t => publicTitle(t, authed)) });
+      return sendJson(res, 200, {
+        siteName: config.get().siteName || '115影库',
+        hero: hero.map(t => publicTitle(t, authed)),
+        rows
+      });
+    }
+    if (pathname === '/api/trending') {
+      const list = await tmdb.trending();
+      for (const t of list) db.upsertTitle(t);
+      return sendJson(res, 200, { list: list.map(t => publicTitle(t, authed)) });
+    }
+    if (pathname === '/api/search') {
+      const q = (u.searchParams.get('q') || '').trim();
+      if (!q) return sendJson(res, 400, { error: '请输入片名' });
+      logger.info('search', 'TMDB 搜索：' + q);
+      const list = await tmdb.search(q);
+      for (const t of list) db.upsertTitle(t);
+      return sendJson(res, 200, { list: list.map(t => publicTitle(t, authed)) });
+    }
+    const titleMatch = /^\/api\/title\/(movie|tv)\/(\d+)$/.exec(pathname);
+    if (titleMatch) {
+      const t = await tmdb.detail(titleMatch[1], Number(titleMatch[2]));
+      if (!t) return sendJson(res, 404, { error: '未找到该条目' });
+      db.upsertTitle(t);
+      return sendJson(res, 200, { title: publicTitle(db.getTitle(t.id), authed), strm: authed ? db.listStrmFiles(t.id).map(f => strmLib.publicStrmFile(f)) : [] });
+    }
+    const resMatch = /^\/api\/title\/(movie|tv)\/(\d+)\/resources$/.exec(pathname);
+    if (resMatch) {
+      if (!authed) return sendJson(res, 401, { error: '资源列表属于后台功能，请先登录' });
+      const id = resMatch[1] + ':' + resMatch[2];
+      let title = db.getTitle(id);
+      if (!title) {
+        const t = await tmdb.detail(resMatch[1], Number(resMatch[2]));
+        if (!t) return sendJson(res, 404, { error: '未找到该条目' });
+        title = db.upsertTitle(t);
+      }
+      const beforeCodes = new Set(db.listResources(id).map(r => r.shareCode));
+      const found = await search.searchResources(title.title, title.year);
+      const found115 = Array.isArray(found) ? found : (found.resources || []);
+      const magnets = Array.isArray(found) ? [] : (found.magnets || []);
+      if (found115.length) db.upsertResources(id, found115);
+      const list = db.listResources(id);
+      // 等待资源的订阅：真有新资源补充进来才自动重试流水线
+      const sub = db.getSubscription(id);
+      if (sub && sub.status === 'waiting' && list.some(r => !r.dead && !beforeCodes.has(r.shareCode))) {
+        setImmediate(() => pipeline.processSubscription(id, originOf(req)).catch(() => {}));
+      }
+      const items = publicResources(list, title);
+      const groups = resourceGroup.groupResources(items, title, config.get().wash);
+      logger.info('search', '《' + title.title + '》资源识别分组：' + items.length + ' 条 → ' + groups.length + ' 组（'
+        + groups.map(g => g.kind === 'pack' ? '整包' : g.kind === 'episodes' ? g.label : '单条').join('、') + '）');
+      return sendJson(res, 200, { total: items.length, items, groups, magnets });
+    }
+
+    /* 以下需要登录 */
+    const needAuth = pathname.startsWith('/api/subscribe') || pathname.startsWith('/api/subscriptions')
+      || pathname.startsWith('/api/settings') || pathname.startsWith('/api/organize')
+      || pathname.startsWith('/api/pan115') || pathname.startsWith('/api/logs')
+      || pathname.startsWith('/api/offline') || pathname === '/api/strm-subtitle';
+    if (needAuth && !authed) return sendJson(res, 401, { error: '后台功能，请先登录' });
+
+    if (pathname === '/api/offline' && req.method === 'POST') {
+      const body = await readBody(req);
+      try {
+        const r = await offline.pushOffline({
+          magnet: String(body.magnet || ''), titleId: String(body.titleId || ''),
+          origin: originOf(req, body)
+        });
+        return sendJson(res, 200, { ok: true, task: r });
+      } catch (e) {
+        logger.warn('transfer', '磁力推送离线失败：' + e.message);
+        return sendJson(res, 502, { error: e.message });
+      }
+    }
+    if (pathname === '/api/offline/status' && req.method === 'GET') {
+      const t = offline.taskStatus(u.searchParams.get('hash') || '');
+      if (!t) return sendJson(res, 404, { error: '未找到该离线任务（服务重启后状态不保留，看日志）' });
+      return sendJson(res, 200, { task: t });
+    }
+
+    if (pathname === '/api/subscribe' && req.method === 'POST') {
+      const body = await readBody(req);
+      const titleId = String(body.titleId || '');
+      if (!db.getTitle(titleId)) return sendJson(res, 404, { error: '条目不在本地库，请先打开详情页' });
+      let resourceId = body.resourceId ? Number(body.resourceId) : null;
+      if (resourceId) {
+        const r = db.getResource(resourceId);
+        if (!r || r.titleId !== titleId) return sendJson(res, 404, { error: '该 115 资源不存在或不属于这部片' });
+        if (r.dead) { db.clearResourceDead(r.id); logger.info('transfer', '手动转存坏链资源，清除坏链标记重试（原原因：' + (r.deadReason || '未知') + '）'); }
+      }
+      let resourceIds = Array.isArray(body.resourceIds)
+        ? [...new Set(body.resourceIds.map(Number).filter(Boolean))].slice(0, 200) : null;
+      if (resourceIds && resourceIds.length) {
+        resourceIds = resourceIds.filter(id => {
+          const r = db.getResource(id);
+          if (r && r.titleId === titleId && r.dead) db.clearResourceDead(r.id); // 手动指定即重试
+          return r && r.titleId === titleId;
+        });
+        if (!resourceIds.length) return sendJson(res, 404, { error: '所选 115 资源不存在或不属于这部片' });
+        if (resourceIds.length === 1) { resourceId = resourceIds[0]; resourceIds = null; }
+      } else resourceIds = null;
+      const sub = pipeline.subscribe(titleId, originOf(req, body), resourceId, resourceIds);
+      return sendJson(res, 200, { ok: true, subscription: sub });
+    }
+    if (pathname === '/api/subscriptions') {
+      const list = db.listSubscriptions().map(s => ({ ...s, strm: db.listStrmFiles(s.titleId).map(f => strmLib.publicStrmFile(f)) }));
+      return sendJson(res, 200, { list });
+    }
+    if (pathname === '/api/strm-subtitle' && req.method === 'GET') {
+      const id = Number(u.searchParams.get('id'));
+      const file = Number.isInteger(id) && id > 0 ? db.getStrmFile(id) : null;
+      const wantName = u.searchParams.get('name') || '';
+      const subs = file ? strmLib.findSubtitleFiles(file.relPath) : [];
+      const sub = wantName ? subs.find(x => x.name === wantName) : subs[0];
+      if (!sub) return sendJson(res, 404, { error: '该 STRM 没有同目录字幕' });
+      const types = { srt: 'application/x-subrip; charset=utf-8', ass: 'text/x-ssa; charset=utf-8', vtt: 'text/vtt; charset=utf-8' };
+      res.writeHead(200, { 'Content-Type': types[sub.ext] || 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+      return fs.createReadStream(sub.abs).pipe(res);
+    }
+    const retryMatch = /^\/api\/subscriptions\/(\d+)\/retry$/.exec(pathname);
+    if (retryMatch && req.method === 'POST') {
+      const sub = db.listSubscriptions().find(s => s.id === Number(retryMatch[1]));
+      if (!sub) return sendJson(res, 404, { error: '订阅不存在' });
+      const body = await readBody(req).catch(() => ({}));
+      setImmediate(() => pipeline.processSubscription(sub.titleId, originOf(req, body)).catch(() => {}));
+      return sendJson(res, 200, { ok: true });
+    }
+    const delMatch = /^\/api\/subscriptions\/(\d+)$/.exec(pathname);
+    if (delMatch && req.method === 'DELETE') {
+      db.deleteSubscription(Number(delMatch[1]));
+      return sendJson(res, 200, { ok: true });
+    }
+
+    const reviewMatch = /^\/api\/subscriptions\/(\d+)\/review\/(approve|skip)$/.exec(pathname);
+    if (reviewMatch && req.method === 'POST') {
+      const body = await readBody(req).catch(() => ({}));
+      const sub = reviewMatch[2] === 'approve'
+        ? await pipeline.approveReview(Number(reviewMatch[1]), originOf(req, body))
+        : pipeline.skipReview(Number(reviewMatch[1]));
+      return sendJson(res, 200, { ok: true, subscription: sub });
+    }
+    const extrasMatch = /^\/api\/subscriptions\/(\d+)\/extras\/retry$/.exec(pathname);
+    if (extrasMatch && req.method === 'POST') {
+      const extras = await metadata.retryExtrasForSubscription(Number(extrasMatch[1]));
+      return sendJson(res, 200, { ok: true, extras });
+    }
+    if (pathname === '/api/logs' && req.method === 'GET') {
+      return sendJson(res, 200, {
+        ...logger.query({
+          level: u.searchParams.get('level') || 'all',
+          module: u.searchParams.get('module') || 'all',
+          keyword: u.searchParams.get('q') || '',
+          limit: Number(u.searchParams.get('limit')) || 300,
+          sinceId: Number(u.searchParams.get('sinceId')) || 0
+        }),
+        modules: logger.MODULES, levels: logger.LEVEL_LABELS
+      });
+    }
+    if (pathname === '/api/logs/clear' && req.method === 'POST') {
+      logger.clear();
+      logger.info('system', '日志已清空');
+      return sendJson(res, 200, { ok: true });
+    }
+    if (pathname === '/api/logs/export' && req.method === 'GET') {
+      const text = logger.exportText({
+        level: u.searchParams.get('level') || 'all',
+        module: u.searchParams.get('module') || 'all',
+        keyword: u.searchParams.get('q') || ''
+      });
+      res.writeHead(200, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="pan115-logs.txt"',
+        'Cache-Control': 'no-store'
+      });
+      return res.end(text);
+    }
+    if (pathname === '/api/organize/preview') {
+      return sendJson(res, 200, await pipeline.previewPending());
+    }
+    if (pathname === '/api/organize/run' && req.method === 'POST') {
+      const body = await readBody(req).catch(() => ({}));
+      return sendJson(res, 200, await pipeline.organizePending(originOf(req, body)));
+    }
+    if (pathname === '/api/organize/manual/browse' && req.method === 'GET') {
+      try { return sendJson(res, 200, await manualOrganize.browseDir(u.searchParams.get('cid') || '0')); }
+      catch (e) { return sendJson(res, 502, { error: e.message }); }
+    }
+    if (pathname === '/api/organize/manual/scan' && req.method === 'POST') {
+      const body = await readBody(req).catch(() => ({}));
+      try { return sendJson(res, 200, await manualOrganize.scanManual(body.cid)); }
+      catch (e) { return sendJson(res, 502, { error: e.message }); }
+    }
+    if (pathname === '/api/organize/manual/run' && req.method === 'POST') {
+      const body = await readBody(req);
+      try {
+        return sendJson(res, 200, await manualOrganize.runManual({
+          sourceCid: body.sourceCid, items: body.items, origin: originOf(req, body)
+        }));
+      } catch (e) { return sendJson(res, 400, { error: e.message }); }
+    }
+    if (pathname === '/api/organize/records') {
+      return sendJson(res, 200, { list: db.listOrganizeRecords(50) });
+    }
+    if (pathname === '/api/pan115/qr/apps') {
+      return sendJson(res, 200, { apps: pan.qrApps(), defaultApp: pan.DEFAULT_QR_APP });
+    }
+    if (pathname === '/api/pan115/qr/token' && req.method === 'POST') {
+      const body = await readBody(req);
+      const app = pan.QR_APPS[body.app] ? body.app : pan.DEFAULT_QR_APP;
+      const token = await pan.qrcodeToken();
+      return sendJson(res, 200, { ...token, app, appLabel: pan.appLabel(app) });
+    }
+    if (pathname === '/api/pan115/qr/status' && req.method === 'POST') {
+      const body = await readBody(req);
+      const st = await pan.qrcodeStatus({ uid: body.uid, time: body.time, sign: body.sign });
+      if (st.status !== 2) return sendJson(res, 200, st);
+      const login = await pan.qrcodeLogin(body.uid, body.app);
+      const acct = config.addPan115Account({
+        app: login.app, label: pan.appLabel(login.app), cookie: login.cookie,
+        userName: login.userName
+      });
+      return sendJson(res, 200, { ...st, account: { id: acct.id, app: acct.app, label: acct.label, userName: acct.userName }, settings: config.masked() });
+    }
+    if (pathname === '/api/pan115/accounts' && req.method === 'GET') {
+      return sendJson(res, 200, { accounts: config.masked().pan115Accounts });
+    }
+    const acctCheckMatch = /^\/api\/pan115\/accounts\/([A-Za-z0-9]+)\/check$/.exec(pathname);
+    if (acctCheckMatch && req.method === 'POST') {
+      const result = await pan.checkAccount(acctCheckMatch[1]);
+      return sendJson(res, 200, { ...result, accounts: config.masked().pan115Accounts });
+    }
+    const acctMatch = /^\/api\/pan115\/accounts\/([A-Za-z0-9]+)$/.exec(pathname);
+    if (acctMatch && req.method === 'POST') {
+      const body = await readBody(req);
+      const ok = config.updatePan115Account(acctMatch[1], body);
+      if (!ok) return sendJson(res, 404, { error: '账号不存在' });
+      return sendJson(res, 200, { ok: true, accounts: config.masked().pan115Accounts });
+    }
+    if (acctMatch && req.method === 'DELETE') {
+      config.deletePan115Account(acctMatch[1]);
+      return sendJson(res, 200, { ok: true, accounts: config.masked().pan115Accounts });
+    }
+    if (pathname === '/api/settings' && req.method === 'GET') {
+      return sendJson(res, 200, { settings: config.masked() });
+    }
+    if (pathname === '/api/settings/reset' && req.method === 'POST') {
+      config.resetDefaults();
+      return sendJson(res, 200, { ok: true, settings: config.masked() });
+    }
+    if (pathname === '/api/settings/playkey/reveal' && req.method === 'POST') {
+      if (!config.get().playKey) config.save({ playKey: crypto.randomBytes(12).toString('base64url') });
+      return sendJson(res, 200, { playKey: config.get().playKey });
+    }
+    if (pathname === '/api/settings/playkey/rotate' && req.method === 'POST') {
+      config.save({ playKey: crypto.randomBytes(12).toString('base64url') });
+      return sendJson(res, 200, { ok: true, playKey: config.get().playKey, settings: config.masked() });
+    }
+    if (pathname === '/api/settings' && req.method === 'POST') {
+      const body = await readBody(req);
+      const err = config.validatePatch(body);
+      if (err) return sendJson(res, 400, { error: err });
+      const cur = config.get();
+      const patch = {};
+      // 字符串类（凭据类留空=不修改）
+      for (const k of ['siteName', 'tmdbAuthMode', 'tmdbApiBase', 'tmdbLanguage', 'tmdbRegion', 'tmdbImageBase',
+        'searchQualityPreference', 'rootDirName']) {
+        if (typeof body[k] === 'string' && body[k].trim()) patch[k] = body[k].trim();
+      }
+      for (const k of ['pansouApiUrl', 'publicBaseUrl', 'updateSource']) {
+        if (typeof body[k] === 'string') patch[k] = body[k].trim();
+      }
+      for (const k of ['tmdbApiKey', 'tmdbReadToken', 'pan115Cookie']) {
+        if (typeof body[k] === 'string' && body[k].trim()) patch[k] = body[k].trim();
+        if (body[k] === null) patch[k] = ''; // 显式清除
+      }
+      // 布尔与数字
+      for (const k of ['adultFilter', 'pansouEnabled']) {
+        if (typeof body[k] === 'boolean') patch[k] = body[k];
+      }
+      for (const k of ['tmdbTimeoutSec', 'searchTimeoutSec', 'searchMinSizeMB', 'searchPerSourceLimit',
+        'transferConcurrency']) {
+        if (body[k] !== undefined && body[k] !== '') patch[k] = Number(body[k]);
+      }
+      if (body.homeSections && typeof body.homeSections === 'object') {
+        patch.homeSections = { ...cur.homeSections };
+        for (const k of ['trending', 'movie', 'tv']) {
+          if (typeof body.homeSections[k] === 'boolean') patch.homeSections[k] = body.homeSections[k];
+        }
+      }
+      if (body.tgChannels !== undefined) patch.tgChannels = config.normalizeChannels(body.tgChannels);
+      if (Array.isArray(body.pansouChannels)) {
+        patch.pansouChannels = body.pansouChannels.map(x => String(x).trim().replace(/^@/, '')).filter(Boolean).slice(0, 30);
+      }
+      if (Array.isArray(body.searchExcludeKeywords)) {
+        patch.searchExcludeKeywords = body.searchExcludeKeywords.map(x => String(x).trim()).filter(Boolean).slice(0, 50);
+      }
+      if (body.dirs && typeof body.dirs === 'object') {
+        patch.dirs = { ...cur.dirs };
+        for (const k of ['pending', 'library', 'redundant', 'existing']) {
+          if (typeof body.dirs[k] === 'string' && body.dirs[k].trim()) patch.dirs[k] = body.dirs[k].trim();
+        }
+      }
+      if (body.dirCids && typeof body.dirCids === 'object') {
+        patch.dirCids = { ...cur.dirCids };
+        for (const k of ['root', 'pending', 'library', 'redundant', 'existing']) {
+          if (body.dirCids[k] !== undefined) patch.dirCids[k] = String(body.dirCids[k] || '').trim();
+        }
+      }
+      if (body.organize && typeof body.organize === 'object') {
+        patch.organize = { ...cur.organize, ...body.organize };
+      }
+      if (body.wash && typeof body.wash === 'object') {
+        patch.wash = config.normalizeWash({ ...cur.wash, ...body.wash });
+      }
+      if (body.strm && typeof body.strm === 'object') {
+        patch.strm = { ...cur.strm, ...body.strm };
+      }
+      if (body.subtitle && typeof body.subtitle === 'object') {
+        const sb = { ...cur.subtitle, ...body.subtitle };
+        sb.assrt = { ...cur.subtitle.assrt, ...(body.subtitle.assrt || {}) };
+        sb.opensubtitles = { ...cur.subtitle.opensubtitles, ...(body.subtitle.opensubtitles || {}) };
+        for (const k of ['subhd', 'zimuku', 'subdl', 'subf2m', 'subtitlecat']) {
+          sb[k] = { ...cur.subtitle[k], ...(body.subtitle[k] || {}) };
+        }
+        // 凭据留空或脱敏值 = 不修改；显式 null = 清除
+        const keepSecret = (incoming, old) => incoming === null ? ''
+          : (typeof incoming === 'string' && incoming.trim() && !incoming.includes('••••')) ? incoming.trim() : old;
+        sb.assrt.token = keepSecret((body.subtitle.assrt || {}).token, cur.subtitle.assrt.token);
+        sb.opensubtitles.apiKey = keepSecret((body.subtitle.opensubtitles || {}).apiKey, cur.subtitle.opensubtitles.apiKey);
+        sb.opensubtitles.password = keepSecret((body.subtitle.opensubtitles || {}).password, cur.subtitle.opensubtitles.password);
+        if (typeof sb.opensubtitles.username === 'string') sb.opensubtitles.username = sb.opensubtitles.username.trim();
+        sb.subdl.apiKey = keepSecret((body.subtitle.subdl || {}).apiKey, cur.subtitle.subdl.apiKey);
+        sb.subhd.password = keepSecret((body.subtitle.subhd || {}).password, cur.subtitle.subhd.password);
+        sb.subhd.cookie = keepSecret((body.subtitle.subhd || {}).cookie, cur.subtitle.subhd.cookie);
+        sb.zimuku.cookie = keepSecret((body.subtitle.zimuku || {}).cookie, cur.subtitle.zimuku.cookie);
+        for (const k of ['subhd', 'zimuku']) {
+          if (typeof sb[k].baseUrl === 'string') sb[k].baseUrl = sb[k].baseUrl.trim().replace(/\/+$/, '');
+        }
+        if (typeof sb.subhd.email === 'string') sb.subhd.email = sb.subhd.email.trim();
+        if (typeof sb.subhd.userAgent === 'string') sb.subhd.userAgent = sb.subhd.userAgent.trim();
+        if (sb.rateLimitPerMinute !== undefined) sb.rateLimitPerMinute = Number(sb.rateLimitPerMinute);
+        patch.subtitle = sb;
+      }
+      if (body.log && typeof body.log === 'object') {
+        patch.log = { ...cur.log, ...body.log };
+        if (patch.log.retentionDays !== undefined) patch.log.retentionDays = Number(patch.log.retentionDays);
+      }
+      if (body.network && typeof body.network === 'object') {
+        const n = { ...cur.network, ...body.network };
+        // 脱敏回显值（带 ••••）视为未修改
+        if (typeof n.proxy === 'string' && n.proxy.includes('••••')) n.proxy = cur.network.proxy;
+        if (typeof body.network.tgBotToken === 'string' && !body.network.tgBotToken.trim()) n.tgBotToken = cur.network.tgBotToken;
+        if (typeof body.network.tgChatId === 'string' && (!body.network.tgChatId.trim() || body.network.tgChatId.includes('••••'))) n.tgChatId = cur.network.tgChatId;
+        n.notifyEvents = { ...cur.network.notifyEvents, ...(body.network.notifyEvents || {}) };
+        patch.network = n;
+      }
+      if (typeof body.adminPassword === 'string' && body.adminPassword) {
+        if (body.adminPassword.length < 8) return sendJson(res, 400, { error: '管理员密码至少 8 位' });
+        if (body.currentPassword !== cur.adminPassword) {
+          return sendJson(res, 400, { error: '当前密码不正确，未修改' });
+        }
+        patch.adminPassword = body.adminPassword;
+      }
+      config.save(patch);
+      applyProxyEnv();
+      logger.info('system', '设置已保存：' + Object.keys(patch).join('、'));
+      return sendJson(res, 200, { ok: true, settings: config.masked() });
+    }
+
+    if (pathname.startsWith('/api/')) return sendJson(res, 404, { error: '接口不存在' });
+    if (serveStatic(req, res, pathname)) return;
+    // SPA 路由回退
+    if (serveStatic(req, res, '/')) return;
+    res.writeHead(404); res.end('not found');
+  } catch (e) {
+    logger.error('system', '接口异常 ' + req.method + ' ' + pathname + '：' + e.message, e);
+    if (!res.headersSent) sendJson(res, 500, { error: e.message || '服务器错误' });
+    else res.end();
+  }
+});
+
+/* HTTP 代理：写入环境变量（Node 需以 NODE_USE_ENV_PROXY=1 启动才对 fetch 生效，改后重启服务） */
+function applyProxyEnv() {
+  const proxy = config.get().network && config.get().network.proxy;
+  if (proxy) {
+    process.env.http_proxy = proxy; process.env.https_proxy = proxy;
+    process.env.HTTP_PROXY = proxy; process.env.HTTPS_PROXY = proxy;
+  }
+}
+applyProxyEnv();
+const port = Number(process.env.PORT || config.get().port || 3200);
+process.on('uncaughtException', e => {
+  logger.error('system', '未捕获异常：' + e.message, e);
+  console.error(e);
+});
+process.on('unhandledRejection', e => {
+  logger.error('system', '未处理 Promise 拒绝：' + (e && e.message || e), e instanceof Error ? e : undefined);
+});
+if (require.main === module) {
+  server.listen(port, '127.0.0.1', () => {
+    console.log('115影库 listening on http://127.0.0.1:' + port);
+    logger.info('system', '115影库已启动，监听 http://127.0.0.1:' + port
+      + '（日志级别 ' + config.get().log.level + '，保留 ' + config.get().log.retentionDays + ' 天）');
+    try {
+      const resumed = pipeline.resumeOnStartup(config.get().publicBaseUrl || ('http://127.0.0.1:' + port));
+      if (resumed) logger.info('system', '重启恢复：' + resumed + ' 个订阅自动续跑');
+    } catch (e) { logger.error('system', '重启恢复失败：' + e.message, e); }
+  });
+}
+module.exports = server;
