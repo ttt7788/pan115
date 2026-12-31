@@ -75,6 +75,29 @@ async function verifyDead(cand, err) {
   return { dead: true, reason: '复核分享顶层为空，确认坏链（' + (err && err.message) + '）' };
 }
 
+
+/** 本地文件系统错误（STRM 目录权限/磁盘满/只读等）：与资源好坏无关，不换候选、不重复转存 */
+const LOCAL_FS_CODES = new Set(['EACCES','EPERM','ENOSPC','EROFS','ENOTDIR','EISDIR','ENAMETOOLONG','ELOOP','EDQUOT','EFBIG']);
+function isLocalFsError(e) {
+  if (!e) return false;
+  if (e.localFs) return true;
+  return LOCAL_FS_CODES.has(e.code) && ['mkdir','open','write','writeFile','rename','unlink','rmdir','access','stat'].includes(e.syscall || 'mkdir');
+}
+/** 本地目录写失败：置 failed 写明原因，修好权限后点重试继续（已转存文件在待整理复用） */
+function failLocalFs(title, sub, detail, e) {
+  detail.lastError = '本地 STRM 目录写入失败：' + e.message + '。已停止处理（不换资源、不重复转存），请修好目录权限后点重试，已转存文件会复用。';
+  delete detail.nextRetryAt;
+  logger.error('strm', '《' + title.title + '》' + detail.lastError, e);
+  logEvent(detail, detail.lastError);
+  setStatus(sub, 'failed', detail);
+  notify('failed', '处理失败：《' + title.title + '》' + detail.lastError);
+}
+/** 转存前预检 STRM 目录可写，避免转存完才发现本地写不了 */
+function preflightStrm(title, sub, detail) {
+  try { strm.assertWritable(); return true; }
+  catch (e) { if (isLocalFsError(e)) { failLocalFs(title, sub, detail, e); return false; } throw e; }
+}
+
 /** 全部候选临时失败：置 waiting 并安排定时自动再试（同一订阅只保留一个定时器） */
 function scheduleRetry(titleId, origin, detail) {
   const delay = retryLaterMs();
@@ -386,6 +409,7 @@ async function processGroupResources({ title, sub, detail, candidates, targetIds
     setStatus(sub, 'done', detail);
     return true;
   }
+  if (!preflightStrm(title, sub, detail)) return true;
   const dirs = await ensureDirs();
   if (dirs.createdCategoryDirs && dirs.createdCategoryDirs.length) {
     logEvent(detail, '已按二级分类规则自动创建目录：' + dirs.createdCategoryDirs.map(p => '媒体库/' + p).join('、'));
@@ -634,6 +658,7 @@ async function processSubscription(titleId, origin, opts = {}) {
       }
       detail._washReason = decision.reason;
     }
+    if (!preflightStrm(title, sub, detail)) return;
     const dirs = await ensureDirs();
     if (dirs.createdCategoryDirs && dirs.createdCategoryDirs.length) {
       logEvent(detail, '已按二级分类规则自动创建目录：' + dirs.createdCategoryDirs.map(p => '媒体库/' + p).join('、'));
@@ -698,6 +723,7 @@ async function processSubscription(titleId, origin, opts = {}) {
         return;
       } catch (e) {
         lastErr = e;
+        if (isLocalFsError(e)) { failLocalFs(title, sub, detail, e); return; }
         const verdict = await verifyDead(cand, e);
         if (verdict.dead) {
           db.markResourceDead(cand.id, verdict.reason);
@@ -939,5 +965,5 @@ async function organizePending(origin) {
 
 module.exports = {
   subscribe, processSubscription, resumeOnStartup, ensureDirs, ensureCategoryPath, ensureAllCategoryDirs, existingCategoryPaths, transferCandidate, applyPlan,
-  washDecision, effectiveScore, qualityInfo, approveReview, skipReview, previewPending, organizePending, processGroupResources, verifyDead, finishOrganize, setStatus
+  washDecision, effectiveScore, qualityInfo, approveReview, skipReview, previewPending, organizePending, processGroupResources, verifyDead, finishOrganize, setStatus, isLocalFsError
 };
