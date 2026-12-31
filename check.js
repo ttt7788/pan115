@@ -641,6 +641,16 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(config.validatePatch({ strm: { outputDir: '  ' } }));
     fs.rmSync(path.dirname(path.dirname(abs)), { recursive: true, force: true });
   });
+  ok('飞牛授权文件夹：默认 STRM 目录取授权路径，其次共享目录', () => {
+    const paths = require('./paths');
+    assert.deepStrictEqual(paths.authorizedPaths({ TRIM_DATA_ACCESSIBLE_PATHS: '/vol1/1000/strm:/vol2/media' }),
+      ['/vol1/1000/strm', '/vol2/media']);
+    assert.strictEqual(paths.defaultStrmDir({ TRIM_DATA_ACCESSIBLE_PATHS: '/vol1/1000/strm' }), '/vol1/1000/strm');
+    assert.strictEqual(paths.defaultStrmDir({ TRIM_DATA_SHARE_PATHS: '/vol1/@appshare/pan115/strm' }),
+      '/vol1/@appshare/pan115/strm');
+    assert.strictEqual(paths.defaultStrmDir({ PAN115_STRM_DIR: '/x', TRIM_DATA_ACCESSIBLE_PATHS: '/y' }), '/x');
+    assert.strictEqual(paths.defaultStrmDir({}), '');
+  });
 
   console.log('字幕（命名/季集匹配/解压/降级）');
   ok('字幕命名与语言识别', () => {
