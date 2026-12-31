@@ -4,7 +4,7 @@ const path = require('path');
 const crypto = require('crypto');
 const quality = require('./quality');
 
-const CONFIG_PATH = path.join(__dirname, 'config.json');
+const CONFIG_PATH = require('./paths').configPath;
 
 /** 二级分类默认 YAML：顺序匹配，第一条命中的生效；match 支持 type=movie|tv、lang=原语言、genre=TMDB 类型编号（可多个，逗号分隔，任一命中） */
 const DEFAULT_CATEGORY_YAML = [
@@ -226,7 +226,20 @@ function mergeDefaults(raw) {
 function load() {
   let text;
   try { text = fs.readFileSync(CONFIG_PATH, 'utf8'); }
-  catch { return mergeDefaults({}); } // 首次运行无配置
+  catch {
+    const cfg = mergeDefaults({});
+    if (process.env.PAN115_DATA_DIR) {
+      cfg.adminPassword = crypto.randomBytes(9).toString('base64url');
+      try {
+        fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true });
+        fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), { mode: 0o600 });
+        fs.writeFileSync(path.join(path.dirname(CONFIG_PATH), 'initial-password.txt'),
+          '115影库初始管理员密码：' + cfg.adminPassword + '\n登录后请在设置中修改。\n', { mode: 0o600 });
+        console.log('首次启动：已生成随机管理员密码，见数据目录 initial-password.txt');
+      } catch (e) { console.error('首次启动写配置失败：' + e.message); }
+    }
+    return cfg;
+  }
   try { return mergeDefaults(JSON.parse(text)); }
   catch (e) {
     // 配置损坏时备份原文件再用默认值，避免下一次 save 把凭据覆盖没
