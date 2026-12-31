@@ -7,10 +7,7 @@ const db = require('./db');
 const logger = require('./logger');
 
 function strmRoot() {
-  const rel = (config.get().strm && config.get().strm.outputDir) || 'strm';
-  const abs = path.isAbsolute(rel) ? rel : path.join(require('./paths').DATA_ROOT, rel);
-  fs.mkdirSync(abs, { recursive: true });
-  return abs;
+  return require('./paths').ensureStrmDir(config.get().strm && config.get().strm.outputDir);
 }
 const STRM_ROOT = require('./paths').strmDir;
 fs.mkdirSync(STRM_ROOT, { recursive: true });
