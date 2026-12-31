@@ -26,7 +26,7 @@ const strmLib = require('./strm');
 const { proxyFetch, parseProxy, resolveProxy, testProxy } = require('./proxy-fetch');
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
-const IMG_CACHE = path.join(__dirname, 'data', 'imgcache');
+const IMG_CACHE = require('./paths').imgCacheDir;
 fs.mkdirSync(IMG_CACHE, { recursive: true });
 
 /* ---------------- 登录会话（HMAC 签名 Cookie） ---------------- */
@@ -785,7 +785,7 @@ if (require.main === module) {
       }
     };
     server.once('error', onError);
-    server.listen(port, '127.0.0.1', () => {
+    server.listen(port, process.env.HOST || '127.0.0.1', () => {
       server.removeListener('error', onError);
     console.log('115影库 listening on http://127.0.0.1:' + port);
     logger.info('system', '115影库已启动，监听 http://127.0.0.1:' + port
