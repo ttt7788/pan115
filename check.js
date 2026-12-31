@@ -521,8 +521,43 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.strictEqual(logger.query({ keyword: '自检电影' }).list.length, 1);
     assert.ok(logger.query({ level: 'error' }).list[0].detail.stack.includes('模拟错误'), '错误详情应含堆栈');
     assert.ok(logger.exportText({}).includes('[转存]'));
-    const fs = require('fs');
-    assert.ok(fs.readdirSync(logger.getLogDir()).some(n => n.endsWith('.log')), '日志应按日落盘');
+    assert.strictEqual(logger.query({}).source, 'db', '日志应存入数据库');
+    assert.strictEqual(logger.query({}).total, 3);
+  });
+  ok('日志数据库：分页/增量/过期清理/清空', () => {
+    logger.clear();
+    for (let i = 1; i <= 5; i++) logger.info('system', '分页日志' + i);
+    const page1 = logger.query({ limit: 2 });
+    assert.strictEqual(page1.list.length, 2);
+    assert.strictEqual(page1.hasMore, true);
+    assert.strictEqual(page1.total, 5);
+    const page2 = logger.query({ limit: 2, beforeId: page1.list[1].id });
+    assert.strictEqual(page2.list.length, 2);
+    assert.ok(page2.list[0].id < page1.list[1].id, 'beforeId 应向更旧翻页');
+    const newer = logger.query({ sinceId: page1.list[0].id });
+    assert.strictEqual(newer.list.length, 0, 'sinceId 增量应只取更新的');
+    // 过期清理：插入一条 30 天前的日志（保留默认 14 天）
+    db.insertLogs([{ at: Date.now() - 30 * 24 * 3600 * 1000, level: 'info', module: 'system', msg: '过期日志' }]);
+    assert.strictEqual(logger.query({ keyword: '过期日志' }).total, 1);
+    assert.ok(logger.cleanupExpired() >= 1, '应清理过期日志');
+    assert.strictEqual(logger.query({ keyword: '过期日志' }).total, 0);
+    assert.strictEqual(logger.query({}).total, 5, '未过期日志保留');
+    logger.clear();
+    assert.strictEqual(logger.query({}).total, 0, '清空应删数据库记录');
+  });
+  ok('日志数据库故障降级内存不崩', () => {
+    logger.clear();
+    logger._setStoreForTest(null);
+    try {
+      logger.info('system', '降级日志');
+      const r = logger.query({ keyword: '降级日志' });
+      assert.strictEqual(r.source, 'memory');
+      assert.strictEqual(r.list.length, 1);
+      assert.ok(logger.exportText({}).includes('降级日志'));
+    } finally {
+      logger._setStoreForTest(db);
+      logger.clear();
+    }
   });
   ok('日志脱敏：Cookie/Token/提取码/播放密钥不入日志', () => {
     logger.info('system', '测试 UID=abc123; CID=def456; SEID=ghi789 提取码：xy12 password=secret99', {
