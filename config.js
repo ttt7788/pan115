@@ -125,6 +125,7 @@ const DEFAULTS = {
   // 网络通知
   network: {
     proxy: '',
+    proxyEnabled: true,
     tgNotifyEnabled: false,
     tgBotToken: '',
     tgChatId: '',
@@ -544,7 +545,7 @@ function masked() {
     },
     log: c.log,
     network: {
-      proxy: maskProxy(c.network.proxy), proxySet: !!c.network.proxy,
+      proxy: maskProxy(c.network.proxy), proxySet: !!c.network.proxy, proxyEnabled: c.network.proxyEnabled !== false,
       tgNotifyEnabled: c.network.tgNotifyEnabled,
       tgBotTokenSet: !!c.network.tgBotToken, tgBotTokenMasked: maskTail(c.network.tgBotToken),
       tgChatId: c.network.tgChatId ? maskTail(c.network.tgChatId) : '',
