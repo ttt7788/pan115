@@ -171,9 +171,9 @@ function playAt(index, keepTime) {
     }
   });
   artPlayer.on('error', () => {
-    toast('播放失败：浏览器可能不支持该编码（MKV/H.265/杜比视界/Atmos），建议用 PotPlayer 打开 STRM');
+    toast('播放失败，浏览器可能不支持该格式，可用 PotPlayer 打开 STRM');
     const hint = document.getElementById('player-hint');
-    if (hint) hint.textContent = '播放失败：浏览器可能不支持该编码（MKV / H.265 / 杜比视界 / Atmos）。建议用 PotPlayer 打开 STRM 文件播放。';
+    if (hint) hint.textContent = '播放失败，浏览器可能不支持该格式，可用 PotPlayer 打开 STRM 播放。';
   });
 }
 function openPlayer(file, titleName, playlist) {
@@ -182,7 +182,7 @@ function openPlayer(file, titleName, playlist) {
   const list = sortPlaylist(playlist && playlist.length ? playlist : [file]);
   const index = Math.max(0, list.findIndex(f => f.id === file.id));
   document.getElementById('player-modal').classList.remove('hidden');
-  document.getElementById('player-hint').textContent = '网页播放走 302 直链；MKV / H.265 / 杜比视界 / Atmos 等编码浏览器可能不支持，播不了请用 PotPlayer 打开 STRM 文件。';
+  document.getElementById('player-hint').textContent = '部分格式浏览器可能无法播放，可用 PotPlayer 打开 STRM。';
   playerState = { playlist: list, index, title: titleName || '', subtitleIndex: 0 };
   playAt(index);
 }
@@ -264,7 +264,7 @@ async function renderResources() {
         <div class="hero-kicker" id="hero-kicker">${esc(siteName)} · 115 私人影库</div>
         <h1 id="hero-title">想看什么，<em>搜一下</em>就入库</h1>
         <div class="hero-meta" id="hero-meta"></div>
-        <p class="sub" id="hero-sub">TMDB 找片 · TG + 盘搜找 115 资源 · 订阅自动转存、整理分类、生成 STRM</p>
+        <p class="sub" id="hero-sub">找片、订阅，自动转存整理到你的 115 影库</p>
         <div class="hero-actions" id="hero-actions"></div>
         <form class="searchbox" id="search-form">
           <svg class="search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
@@ -413,12 +413,12 @@ async function renderDetail(mediaType, tmdbId) {
     </section>
     ${authed && detailStrm.length ? `<h2 class="section-title">已入库 · 在线播放</h2><div class="strm-list detail-strm">${detailStrm.map(f => `<div class="strm-line" title="${esc(f.relPath || '')}"><span>${esc((f.season != null && f.episode != null ? 'S' + String(f.season).padStart(2, '0') + 'E' + String(f.episode).padStart(2, '0') + ' · ' : '') + (f.fileName || f.relPath || ''))}</span><button class="ghost-btn detail-play" data-id="${f.id}" type="button">▶ 播放</button></div>`).join('')}</div>` : ''}
     <h2 class="section-title">115 资源（TG + 盘搜）</h2>
-    <div id="resources">${authed ? loading('正在 TG 频道与盘搜搜索 115 资源…') : '<div class="empty locked">🔒 资源列表、转存与订阅属于后台功能，登录后可见。</div>'}</div>`;
+    <div id="resources">${authed ? loading('正在搜索资源…') : '<div class="empty locked">🔒 资源列表、转存与订阅属于后台功能，登录后可见。</div>'}</div>`;
 
   async function doSubscribe(resourceId, btn, resourceIds) {
     btn.disabled = true;
     const old = btn.textContent;
-    btn.textContent = '已提交，流水线处理中…';
+    btn.textContent = '已提交，处理中…';
     try {
       await api('/api/subscribe', postJson({
         titleId: title.id, resourceId: resourceId || undefined,
@@ -587,7 +587,7 @@ async function renderSubs() {
       const alertReason = s.status === 'failed' || s.status === 'waiting'
         ? (d.lastError || ((d.events || []).slice(-1)[0] || {}).msg || '') : '';
       const alert = alertReason
-        ? `<div class="sub-alert one-line" title="${esc(alertReason)}">${esc(alertReason)}（详情见日志页）</div>` : '';
+        ? `<div class="sub-alert one-line" title="${esc(alertReason)}">${esc(alertReason)}</div>` : '';
       return `
       <div class="sub-item">
         <img src="${poster(s)}" alt="">
@@ -611,13 +611,13 @@ async function renderSubs() {
     }));
     box.querySelectorAll('.retry').forEach(b => b.addEventListener('click', async () => {
       await api('/api/subscriptions/' + b.dataset.id + '/retry', postJson({ origin: location.origin }));
-      toast('已重新触发流水线'); setTimeout(renderSubs, 1500);
+      toast('已重新处理'); setTimeout(renderSubs, 1500);
     }));
     box.querySelectorAll('.extras-retry').forEach(b => b.addEventListener('click', async () => {
       b.disabled = true; b.textContent = '补齐中…';
       try {
         await api('/api/subscriptions/' + b.dataset.id + '/extras/retry', { method: 'POST' });
-        toast('补齐完成，详情见日志页');
+        toast('补齐完成');
       } catch (e) { toast(e.message); }
       renderSubs();
     }));
@@ -652,7 +652,7 @@ async function renderOrganize() {
   app.innerHTML = `<h2 class="section-title">整理</h2>
     <div class="panel">
       <h3>待整理目录</h3>
-      <p class="muted">预览只生成计划、不移动文件；执行整理时高置信直接落位，低置信进待确认。只移动不删除。</p>
+      <p class="muted">预览不会移动文件；执行时只移动、不删除，低置信进待确认。</p>
       <div class="row" style="justify-content:flex-start">
         <button class="primary-btn" id="org-preview">生成整理预览</button>
         <button class="ghost-btn" id="org-run">执行整理</button>
@@ -661,7 +661,7 @@ async function renderOrganize() {
     </div>
     <div class="panel">
       <h3>手动整理（非系统转存）</h3>
-      <p class="muted">整理你自己放进 115 网盘的电影/剧集：选源目录 → 扫描预览匹配 TMDB → 勾选确认后只移动不删除落位媒体库并生成 STRM。默认源为待整理目录，系统订阅目录（sub-*）自动跳过。</p>
+      <p class="muted">整理你自己放进 115 的电影/剧集：选目录 → 扫描匹配 → 勾选执行，自动分类并生成 STRM。</p>
       <div class="row" style="justify-content:flex-start;flex-wrap:wrap">
         <button class="ghost-btn" id="manual-up">返回上级</button>
         <button class="ghost-btn" id="manual-root">网盘根目录</button>
@@ -905,7 +905,7 @@ async function renderLogs() {
     window.open('/api/logs/export?level=' + level + '&module=' + mod + '&q=' + encodeURIComponent(q), '_blank');
   });
   document.getElementById('log-clear').addEventListener('click', async () => {
-    if (!confirm('清空全部日志（内存与落盘文件）？')) return;
+    if (!confirm('清空全部日志？')) return;
     await api('/api/logs/clear', { method: 'POST' });
     toast('日志已清空');
     load();
@@ -997,7 +997,7 @@ async function renderSettings() {
           ${F.pass('set-password', '新管理员密码（至少 8 位）')}
         </div>
         <div class="form-grid" style="margin-top:8px">
-          ${F.text('set-update-source', '代码更新源地址', s.updateSource || '', '填云端访问链接，本地一键拉取最新代码；云端本身留空')}
+          ${F.text('set-update-source', '代码更新源地址', s.updateSource || '', '默认从 GitHub 更新，一般不用改')}
         </div>
         <button class="primary-btn save-tab" data-save="basic">保存基本设置</button>
         <button class="ghost-btn" id="code-update" type="button">一键更新代码</button>
@@ -1005,7 +1005,7 @@ async function renderSettings() {
       </section>
       <section class="panel stab-panel hidden" data-panel="tmdb">
         <h3>TMDB</h3>
-        <p class="muted">状态：${s.tmdbConfigured ? '已配置' : '未配置'}。API Key（v3）与 Read Access Token（v4）填一个即可，都填时优先 Token。</p>
+        <p class="muted">状态：${s.tmdbConfigured ? '已配置' : '未配置'}，API Key 与 Token 填一个即可。</p>
         <div class="form-grid">
           ${F.pass('set-tmdb-key', 'API Key（v3）' + (s.tmdbApiKeySet ? ' · 已设置' : ''))}
           ${F.pass('set-tmdb-token', 'Read Access Token（v4）' + (s.tmdbReadTokenSet ? ' · 已设置' : ''))}
@@ -1013,40 +1013,40 @@ async function renderSettings() {
           ${F.text('set-tmdb-lang', '语言', s.tmdbLanguage, '如 zh-CN / zh-TW / en-US')}
           ${F.text('set-tmdb-region', '地区', s.tmdbRegion, '两位大写，如 CN / US，留空不限')}
           ${F.num('set-tmdb-timeout', '请求超时（秒）', s.tmdbTimeoutSec)}
-          ${F.text('set-tmdb-base', '接口地址', s.tmdbApiBase, '一般不用改；可用反代地址')}
-          ${F.text('set-tmdb-img', '图片域名', s.tmdbImageBase, '海报/背景图地址前缀，可填图片反代')}
+          ${F.text('set-tmdb-base', '服务地址', s.tmdbApiBase, '一般不用改')}
+          ${F.text('set-tmdb-img', '图片地址', s.tmdbImageBase, '一般不用改')}
         </div>
         <button class="primary-btn save-tab" data-save="tmdb">保存 TMDB 设置</button>
       </section>
       <section class="panel stab-panel hidden" data-panel="search">
         <h3>资源搜索</h3>
-        <div class="field full"><label>TG 频道（公开频道，搜索 115 资源）</label>
+        <div class="field full"><label>TG 频道</label>
           <div id="chan-list">${channelRows}</div>
           <button class="ghost-btn" id="chan-add" type="button">＋ 添加频道</button>
         </div>
         <div class="form-grid">
-          ${F.check('set-pansou-on', '启用盘搜（盘搜式频道 + PanSou API）', s.pansouEnabled)}
-          ${F.text('set-pansou-api', 'PanSou API 地址', s.pansouApiUrl, '自建 PanSou 服务地址，留空只用频道搜索', 'http://127.0.0.1:8888')}
-          ${F.area('set-pansou-ch', '盘搜式搜索频道（每行一个）', (s.pansouChannels || []).join('\n'), 2)}
+          ${F.check('set-pansou-on', '启用盘搜', s.pansouEnabled)}
+          ${F.text('set-pansou-api', 'PanSou API 地址', s.pansouApiUrl, '留空只用频道搜索', 'http://127.0.0.1:8888')}
+          ${F.area('set-pansou-ch', '盘搜频道（每行一个）', (s.pansouChannels || []).join('\n'), 2)}
           ${F.num('set-search-timeout', '搜索超时（秒）', s.searchTimeoutSec)}
           ${F.select('set-search-quality', '画质偏好（优先排序）', s.searchQualityPreference,
             [['2160p', '2160p / 4K'], ['1080p', '1080p'], ['720p', '720p'], ['', '不偏好']])}
           ${F.num('set-search-minsize', '最小体积过滤（MB，0=不过滤）', s.searchMinSizeMB)}
           ${F.num('set-search-limit', '每源结果上限', s.searchPerSourceLimit)}
-          ${F.area('set-search-exclude', '排除关键词（每行一个，标题含该词的资源丢弃）', (s.searchExcludeKeywords || []).join('\n'), 2)}
+          ${F.area('set-search-exclude', '排除关键词（每行一个）', (s.searchExcludeKeywords || []).join('\n'), 2)}
         </div>
         <button class="primary-btn save-tab" data-save="search">保存搜索设置</button>
       </section>
       <section class="panel stab-panel hidden" data-panel="pan115">
         <h3>115 多端登录</h3>
-        <p class="muted">多端登录只是让账号在多个设备端同时在线，互不踢下线。转存、整理、播放会自动使用在线的端，某端失效会自动换另一个。</p>
+        <p class="muted">多个设备端可同时在线，互不踢下线。</p>
         <div id="acct-list">${accountsHtml}</div>
         <div class="qr-box">
           <div class="qr-form">
             <div class="field"><label>登录端类型</label>
               <select id="qr-app">${apps.map(a => `<option value="${a.id}" ${a.id === defaultApp ? 'selected' : ''}>${esc(a.label)}</option>`).join('')}</select></div>
             <button class="primary-btn" id="qr-start">扫码登录</button>
-            <p class="qr-hint">选择一个还没登录过的端类型，点「扫码登录」后用 115 手机 App 扫二维码。多个端可以同时在线，互不踢下线。</p>
+            <p class="qr-hint">选择端类型后扫码登录，多个端可同时在线。</p>
           </div>
           <div id="qr-area"><div class="qr-placeholder">二维码将显示在这里</div></div>
         </div>
@@ -1057,7 +1057,7 @@ async function renderSettings() {
       </section>
       <section class="panel stab-panel hidden" data-panel="dirs">
         <h3>网盘目录</h3>
-        <p class="muted">转存与整理时按这里的目录名在 115 中自动创建目录（二级分类目录也会自动建齐）；cid 留空自动创建并缓存，填了直接用。</p>
+        <p class="muted">目录不存在时会自动创建；编号留空自动填写。</p>
         <div class="form-grid">
           ${F.text('set-root-dir', '根目录名', s.rootDirName, '115 根目录下建这个文件夹')}
           ${F.text('set-dir-pending', '待整理目录名', s.dirs.pending)}
@@ -1065,39 +1065,39 @@ async function renderSettings() {
           ${F.text('set-dir-redundant', '冗余数据目录名', s.dirs.redundant, '洗版旧版移到这里')}
           ${F.text('set-dir-existing', '已存在目录名', s.dirs.existing, '重复文件去重目录')}
           ${F.num('set-transfer-concurrency', '转存并发', s.transferConcurrency)}
-          ${F.text('set-cid-root', '根目录 cid', s.dirCids.root || '', '留空自动创建并缓存；填了直接用')}
-          ${F.text('set-cid-pending', '待整理 cid', s.dirCids.pending || '')}
-          ${F.text('set-cid-library', '媒体库 cid', s.dirCids.library || '')}
-          ${F.text('set-cid-redundant', '冗余数据 cid', s.dirCids.redundant || '')}
-          ${F.text('set-cid-existing', '已存在 cid', s.dirCids.existing || '')}
+          ${F.text('set-cid-root', '根目录编号', s.dirCids.root || '', '留空自动填写')}
+          ${F.text('set-cid-pending', '待整理编号', s.dirCids.pending || '')}
+          ${F.text('set-cid-library', '媒体库编号', s.dirCids.library || '')}
+          ${F.text('set-cid-redundant', '冗余数据编号', s.dirCids.redundant || '')}
+          ${F.text('set-cid-existing', '已存在编号', s.dirCids.existing || '')}
         </div>
         <button class="primary-btn save-tab" data-save="dirs">保存网盘目录设置</button>
       </section>
       <section class="panel stab-panel hidden" data-panel="organize">
         <h3>整理分类</h3>
         <div class="form-grid">
-          ${F.check('set-org-enabled', '自动整理（转存后自动分类落位）', s.organize.enabled, '关闭后文件留在待整理，进待确认手动整理')}
+          ${F.check('set-org-enabled', '自动整理（转存后自动分类落位）', s.organize.enabled, '关闭后留在待整理手动处理')}
           ${F.select('set-org-low', '低置信策略', s.organize.lowConfidence,
             [['review', '进待确认（人工确认后整理）'], ['skip', '跳过整理（留在待整理）']])}
           ${F.text('set-org-naming', '电影命名模板', s.organize.namingTemplate, '变量：{title} {year} {quality} {tmdb}')}
           ${F.text('set-org-ep-naming', '剧集命名模板', s.organize.episodeNamingTemplate, '变量：{title} {season:02} {episode:02} {quality} {year} {tmdb}')}
           ${F.text('set-org-season', 'Season 目录命名', s.organize.seasonDirTemplate, '变量：{season:02}')}
           ${F.area('set-org-yaml', '二级分类规则（YAML，顺序匹配）', s.organize.categoryYaml, 14,
-            'match 条件：type=movie|tv、lang=原语言、genre=TMDB 类型编号；category 为媒体库下相对目录')}
+            'type=movie|tv、lang=原语言、genre=类型编号')}
         </div>
         <button class="primary-btn save-tab" data-save="organize">保存整理设置</button>
       </section>
       <section class="panel stab-panel hidden" data-panel="wash">
         <h3>洗版</h3>
-        <p class="muted">多维画质判定：按下面维度的顺序逐项比较（靠前优先），再比体积档与版本标记；严格更优才替换，旧版移入冗余数据，只移动不删除。</p>
+        <p class="muted">按维度顺序比较画质，严格更优才替换，旧版移入冗余数据。</p>
         <div class="form-grid">
           ${F.check('set-wash-enabled', '自动洗版', s.wash.enabled, '出现严格更优版本时自动替换')}
           ${F.check('set-wash-tie', '同级保留先到', s.wash.keepEarlierOnTie, '关闭后同档同分的新资源也会替换')}
-          ${F.check('set-wash-cam', '排除枪版', s.wash.excludeCam, 'CAM/TS/TC 枪版自动订阅与洗版不选（手动转存仍可）')}
+          ${F.check('set-wash-cam', '排除枪版', s.wash.excludeCam, '自动订阅与洗版不选枪版')}
           ${F.select('set-wash-size', '体积策略', s.wash.sizeStrategy,
-            [['larger', '越大越好（码率优先）'], ['smaller', '越小越好（省空间）'], ['any', '不限体积']], '整包按单集平均体积；编码效率参与判定')}
+            [['larger', '越大越好（码率优先）'], ['smaller', '越小越好（省空间）'], ['any', '不限体积']], )}
         </div>
-        <div class="field full"><label>画质维度优先级（用 ↑↓ 调整顺序，靠前优先；可逐维关闭）</label>
+        <div class="field full"><label>画质维度优先级（↑↓ 调序，靠前优先）</label>
           <div id="dim-list">${dimRows}</div>
         </div>
         <button class="primary-btn save-tab" data-save="wash">保存洗版设置</button>
@@ -1105,12 +1105,12 @@ async function renderSettings() {
       <section class="panel stab-panel hidden" data-panel="strm">
         <h3>STRM 播放</h3>
         <div class="form-grid">
-          ${F.text('set-base', '对外访问地址（strm_base_url）', s.publicBaseUrl, 'STRM 里播放地址的前缀；留空用当前访问地址。固定域名填这里', 'https://your-domain.example')}
-          ${F.text('set-strm-ext', '视频扩展名', s.strm.videoExtensions, '逗号分隔，整理时识别视频文件用')}
-          ${F.text('set-strm-out', 'STRM 输出目录', s.strm.outputDir, '项目内相对路径')}
-          ${F.check('set-strm-sub', '自动下载字幕（生成 STRM 后搜中文字幕到同目录）', s.strm.syncSubtitles, '字幕源与偏好在「字幕」Tab 配置')}
-          ${F.check('set-strm-nfo', '生成 NFO 元数据（movie.nfo / tvshow.nfo / 每集 .nfo）', s.strm.syncNfo)}
-          ${F.check('set-strm-poster', '同步海报（poster.jpg / fanart.jpg / season 海报）', s.strm.syncPoster)}
+          ${F.text('set-base', '对外访问地址', s.publicBaseUrl, '留空用当前访问地址；有固定域名填这里', 'https://your-domain.example')}
+          ${F.text('set-strm-ext', '视频扩展名', s.strm.videoExtensions, '逗号分隔')}
+          ${F.text('set-strm-out', 'STRM 输出目录', s.strm.outputDir)}
+          ${F.check('set-strm-sub', '自动下载字幕', s.strm.syncSubtitles, '在「字幕」中配置来源与偏好')}
+          ${F.check('set-strm-nfo', '生成 NFO 元数据', s.strm.syncNfo)}
+          ${F.check('set-strm-poster', '同步海报', s.strm.syncPoster)}
           ${F.check('set-strm-force', '强制刷新已有海报/NFO/字幕', s.strm.forceRefreshMetadata, '关闭时已存在的文件不覆盖')}
         </div>
         <div class="field"><label>播放密钥 ${s.playKeySet ? '（已设置 ' + esc(s.playKeyMasked) + '）' : '（未设置，生成 STRM 时自动创建）'}</label>
@@ -1119,13 +1119,13 @@ async function renderSettings() {
             <button class="ghost-btn" id="playkey-rotate">轮换密钥</button>
             <span class="muted" id="playkey-value" style="word-break:break-all"></span>
           </div>
-          <div class="hint">轮换后新生成的 STRM 用新密钥；旧 STRM 的单文件密钥仍有效。</div>
+          <div class="hint">轮换后新 STRM 用新密钥，旧 STRM 仍可播放。</div>
         </div>
         <button class="primary-btn save-tab" data-save="strm">保存 STRM 设置</button>
       </section>
       <section class="panel stab-panel hidden" data-panel="subtitle">
         <h3>字幕</h3>
-        <p class="muted">生成 STRM 后自动搜索中文字幕，下载到 STRM 同目录，命名与 STRM 同名加语言后缀（如 .chs.srt）。共 7 个渠道合并搜索、按匹配度选最佳；Subf2m 与 SubtitleCat 免登录，SubHD 搜索可匿名。凭据留空不修改，日志会记录每渠道候选数与失败原因。</p>
+        <p class="muted">生成 STRM 后自动下载中文字幕到同目录，多渠道合并搜索选最佳。</p>
         <div class="form-grid">
           ${F.check('set-sub-enabled', '启用字幕自动下载', s.subtitle.enabled)}
           ${F.select('set-sub-lang', '语言偏好', s.subtitle.language,
@@ -1134,16 +1134,16 @@ async function renderSettings() {
             [['any', '不限（ASS 优先）'], ['srt', 'SRT 优先'], ['ass', 'ASS 优先']])}
           ${F.select('set-sub-strict', '匹配严格度', s.subtitle.strictness,
             [['strict', '严格（片名+季集精确匹配）'], ['normal', '正常'], ['loose', '宽松（尽量补上）']])}
-          ${F.num('set-sub-rate', '字幕源配额（次/分钟）', s.subtitle.rateLimitPerMinute ?? 5, 'ASSRT 配额为 5 次/分钟；超限自动排队等待，不会直接失败')}
+          ${F.num('set-sub-rate', '字幕请求上限（次/分钟）', s.subtitle.rateLimitPerMinute ?? 5, '超限自动排队等待')}
         </div>
         <h3 style="margin-top:26px">ASSRT（射手网）</h3>
-        <p class="muted">状态：${s.subtitle.assrt.tokenSet ? '已配置 Token ' + esc(s.subtitle.assrt.tokenMasked) : '未配置'}。在 assrt.net 注册登录后，用户中心获取 32 位 Token。</p>
+        <p class="muted">状态：${s.subtitle.assrt.tokenSet ? '已配置 Token ' + esc(s.subtitle.assrt.tokenMasked) : '未配置'}，在 assrt.net 用户中心获取 Token。</p>
         <div class="form-grid">
           ${F.check('set-sub-assrt-on', '启用 ASSRT', s.subtitle.assrt.enabled)}
           ${F.pass('set-sub-assrt-token', 'ASSRT Token' + (s.subtitle.assrt.tokenSet ? ' · 已设置' : ''))}
         </div>
         <h3 style="margin-top:26px">OpenSubtitles</h3>
-        <p class="muted">状态：${s.subtitle.opensubtitles.apiKeySet ? '已配置 API Key ' + esc(s.subtitle.opensubtitles.apiKeyMasked) : '未配置'}。在 opensubtitles.com 个人资料的 API consumers 里创建 API Key；填上账号密码可提高每日下载额度。</p>
+        <p class="muted">状态：${s.subtitle.opensubtitles.apiKeySet ? '已配置 API Key ' + esc(s.subtitle.opensubtitles.apiKeyMasked) : '未配置'}，在 opensubtitles.com 创建 API Key。</p>
         <div class="form-grid">
           ${F.check('set-sub-os-on', '启用 OpenSubtitles', s.subtitle.opensubtitles.enabled)}
           ${F.pass('set-sub-os-key', 'API Key' + (s.subtitle.opensubtitles.apiKeySet ? ' · 已设置' : ''))}
@@ -1151,7 +1151,7 @@ async function renderSettings() {
           ${F.pass('set-sub-os-pass', '密码（可选）' + (s.subtitle.opensubtitles.passwordSet ? ' · 已设置' : ''))}
         </div>
         <h3 style="margin-top:26px">SubHD</h3>
-        <p class="muted">状态：${s.subtitle.subhd.cookieSet ? '已配置 Cookie' : s.subtitle.subhd.email ? '已配置账号 ' + esc(s.subtitle.subhd.email) : '未配置（搜索可匿名，下载可能需要登录或微信验证）'}。可用邮箱登录，也可粘贴浏览器 Cookie（两者都填优先 Cookie，并填同一浏览器 User-Agent）。</p>
+        <p class="muted">状态：${s.subtitle.subhd.cookieSet ? '已配置 Cookie' : s.subtitle.subhd.email ? '已配置账号 ' + esc(s.subtitle.subhd.email) : '未配置'}，可用邮箱登录或粘贴浏览器 Cookie。</p>
         <div class="form-grid">
           ${F.check('set-sub-subhd-on', '启用 SubHD', s.subtitle.subhd.enabled)}
           ${F.text('set-sub-subhd-email', '邮箱', s.subtitle.subhd.email)}
@@ -1161,20 +1161,20 @@ async function renderSettings() {
           ${F.text('set-sub-subhd-base', '站点地址', s.subtitle.subhd.baseUrl)}
         </div>
         <h3 style="margin-top:26px">字幕库（Zimuku）</h3>
-        <p class="muted">状态：${s.subtitle.zimuku.cookieSet ? '已配置 Cookie' : '未配置 Cookie'}。实验性渠道，默认关闭；站点常有访问验证，建议粘贴浏览器 Cookie，域名失效可换备用地址（如 https://zmk.pw）。</p>
+        <p class="muted">状态：${s.subtitle.zimuku.cookieSet ? '已配置 Cookie' : '未配置 Cookie'}。建议粘贴浏览器 Cookie。</p>
         <div class="form-grid">
           ${F.check('set-sub-zimuku-on', '启用字幕库', s.subtitle.zimuku.enabled)}
           ${F.pass('set-sub-zimuku-cookie', 'Cookie（推荐）' + (s.subtitle.zimuku.cookieSet ? ' · 已设置' : ''))}
           ${F.text('set-sub-zimuku-base', '站点地址', s.subtitle.zimuku.baseUrl)}
         </div>
         <h3 style="margin-top:26px">SubDL</h3>
-        <p class="muted">状态：${s.subtitle.subdl.apiKeySet ? '已配置 API Key ' + esc(s.subtitle.subdl.apiKeyMasked) : '未配置'}。在 subdl.com 登录后，API 面板复制密钥。</p>
+        <p class="muted">状态：${s.subtitle.subdl.apiKeySet ? '已配置 API Key ' + esc(s.subtitle.subdl.apiKeyMasked) : '未配置'}，在 subdl.com 复制密钥。</p>
         <div class="form-grid">
           ${F.check('set-sub-subdl-on', '启用 SubDL', s.subtitle.subdl.enabled)}
           ${F.pass('set-sub-subdl-key', 'API Key' + (s.subtitle.subdl.apiKeySet ? ' · 已设置' : ''))}
         </div>
-        <h3 style="margin-top:26px">Subf2m / SubtitleCat（免登录）</h3>
-        <p class="muted">无需凭据，网页抓取；触发站点防护时日志会明确提示，可稍后重试。</p>
+        <h3 style="margin-top:26px">Subf2m / SubtitleCat</h3>
+        <p class="muted">免登录渠道，无需配置。</p>
         <div class="form-grid">
           ${F.check('set-sub-subf2m-on', '启用 Subf2m', s.subtitle.subf2m.enabled)}
           ${F.check('set-sub-subtitlecat-on', '启用 SubtitleCat', s.subtitle.subtitlecat.enabled)}
@@ -1184,16 +1184,16 @@ async function renderSettings() {
       <section class="panel stab-panel hidden" data-panel="network">
         <h3>网络通知</h3>
         <div class="form-grid">
-          ${F.text('set-proxy', 'HTTP 代理', s.network.proxy, '如 http://127.0.0.1:7890；保存后需重启服务生效', 'http://127.0.0.1:7890')}
+          ${F.text('set-proxy', 'HTTP 代理', s.network.proxy, '保存后需重启生效', 'http://127.0.0.1:7890')}
           ${F.check('set-notify-on', '启用 TG 通知', s.network.tgNotifyEnabled)}
           ${F.pass('set-bot-token', 'TG Bot Token' + (s.network.tgBotTokenSet ? ' · 已设置 ' + s.network.tgBotTokenMasked : ''))}
-          ${F.text('set-chat-id', 'TG Chat ID', s.network.tgChatId, '留空或保持脱敏值表示不修改')}
+          ${F.text('set-chat-id', 'TG Chat ID', s.network.tgChatId, '留空不修改')}
           ${F.check('set-ev-transfer', '通知：转存完成', s.network.notifyEvents.transferDone)}
           ${F.check('set-ev-organize', '通知：整理完成', s.network.notifyEvents.organizeDone)}
           ${F.check('set-ev-failed', '通知：处理失败', s.network.notifyEvents.failed)}
         </div>
         <h3 style="margin-top:26px">日志</h3>
-        <p class="muted">运行日志在后台「日志」页查看（搜索/转存/整理/洗版/STRM/字幕/115/TMDB 全链路），按日落盘到 logs/ 目录。</p>
+        <p class="muted">在「日志」页查看运行记录。</p>
         <div class="form-grid">
           ${F.select('set-log-level', '日志级别', s.log.level,
             [['debug', '调试（最详细）'], ['info', '信息'], ['warn', '警告'], ['error', '仅错误']])}
@@ -1337,7 +1337,7 @@ async function renderSettings() {
       btn.disabled = false;
     });
     document.getElementById('set-reset').addEventListener('click', async () => {
-      if (!confirm('恢复默认设置？凭据、115 账号、管理员密码和目录 cid 会保留，其余设置重置。')) return;
+      if (!confirm('恢复默认设置？凭据、115 账号、管理员密码和目录编号会保留，其余设置重置。')) return;
       await api('/api/settings/reset', { method: 'POST' });
       toast('已恢复默认'); renderSettings();
     });
