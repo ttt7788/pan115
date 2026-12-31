@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>115影库</title>
-<link rel="stylesheet" href="/style.css?v=20261231-2245">
+<link rel="stylesheet" href="/style.css?v=20261231-2300">
 </head>
 <body>
 <div id="bg"></div>
@@ -72,8 +72,20 @@
     <p class="player-foot"><span id="player-hint">部分格式浏览器可能无法播放，可用 PotPlayer 打开 STRM。</span><span class="player-keys">空格 播放/暂停 · ←/→ 快退/快进 · ↑/↓ 音量 · F 全屏 · M 静音</span></p>
   </div>
 </div>
+<div id="cancel-sub-modal" class="modal hidden">
+  <div class="modal-card glass">
+    <h2>取消订阅</h2>
+    <p class="muted" id="cancel-sub-text"></p>
+    <div class="cancel-options">
+      <button id="cancel-sub-only" class="ghost-btn" type="button">仅取消订阅（保留文件）</button>
+      <button id="cancel-sub-delete" class="danger-btn" type="button">取消并删除文件</button>
+      <button id="cancel-sub-close" class="ghost-btn" type="button">再想想</button>
+    </div>
+    <p id="cancel-sub-error" class="error"></p>
+  </div>
+</div>
 <div id="toast" class="hidden"></div>
-<script src="/vendor/artplayer.js?v=20261231-2245"></script>
-<script src="/app.js?v=20261231-2245"></script>
+<script src="/vendor/artplayer.js?v=20261231-2300"></script>
+<script src="/app.js?v=20261231-2300"></script>
 </body>
 </html>
