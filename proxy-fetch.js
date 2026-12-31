@@ -1,9 +1,11 @@
 'use strict';
 /**
- * 零依赖代理 fetch：设置里配置 network.proxy（http://host:port，可含账号密码）时，
- * https 目标走 HTTP CONNECT 隧道 + TLS，http 目标走代理绝对地址请求；
- * 未配置代理时用全局 fetch（云端靠环境变量代理，行为不变）。
- * 每次请求现读配置，设置里改代理保存后即时生效、无需重启。
+ * 零依赖代理 fetch（参考 movie-site tg.js 的 rawGet/resolveProxy）：
+ * - 代理地址支持 http://、https://（CONNECT 隧道，http.request 方式）与
+ *   socks5://、socks5h://（手写握手，域名交给代理解析），均可含账号密码。
+ * - 代理解析：留空或填 "env" → 回退环境变量 HTTP(S)_PROXY；填具体地址直用。
+ * - TG 域名请求默认带浏览器 UA 与 Accept-Encoding: identity。
+ * - 每次请求现读配置，设置里改代理保存后即时生效、无需重启。
  * 返回最小 Response 接口：ok/status/statusText/url/headers.get()/getSetCookie()/
  * body.getReader()/text()/json()/arrayBuffer()。
  */
@@ -16,7 +18,8 @@ const { Readable, Transform } = require('stream');
 const config = require('./config');
 
 const DEFAULT_MAX_BYTES = 64 * 1024 * 1024;
-const CONNECT_TIMEOUT_MS = 10000;
+const CONNECT_TIMEOUT_MS = 15000;
+const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
 /** 解析代理地址 → {protocol,host,port,username,password,auth,display}；无效返回 null。display 已脱敏 */
 function parseProxy(str) {
@@ -24,30 +27,69 @@ function parseProxy(str) {
   if (!s) return null;
   let u;
   try { u = new URL(s); } catch { return null; }
-  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+  if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(u.protocol)) return null;
   const host = u.hostname;
   if (!host) return null;
-  const port = Number(u.port) || (u.protocol === 'https:' ? 443 : 80);
+  const isSocks = u.protocol.startsWith('socks');
+  const port = Number(u.port) || (isSocks ? 1080 : u.protocol === 'https:' ? 443 : 80);
   let username = '', password = '';
   try { username = decodeURIComponent(u.username || ''); } catch { username = u.username || ''; }
   try { password = decodeURIComponent(u.password || ''); } catch { password = u.password || ''; }
   const auth = username ? Buffer.from(username + ':' + password).toString('base64') : '';
   const display = u.protocol + '//' + (username ? username + ':••••@' : '') + host + ':' + port;
-  return { protocol: u.protocol, host, port, username, password, auth, display };
+  return { protocol: u.protocol, host, port, username, password, auth, display, isSocks };
+}
+
+function envProxy() {
+  return String(
+    process.env.HTTPS_PROXY || process.env.https_proxy ||
+    process.env.HTTP_PROXY || process.env.http_proxy || ''
+  ).trim();
+}
+
+/**
+ * 代理解析规则（与 movie-site 一致）：
+ *   留空 / "env" → 环境变量 HTTP(S)_PROXY
+ *   具体地址     → 直用
+ */
+function resolveProxy(raw) {
+  const p = String(raw == null ? '' : raw).trim();
+  if (!p || p.toLowerCase() === 'env') {
+    // NODE_USE_ENV_PROXY 已开时全局 fetch 自带环境代理（云端），不再手动 CONNECT，避免双重代理
+    if (process.env.NODE_USE_ENV_PROXY === '1') return null;
+    return parseProxy(envProxy());
+  }
+  return parseProxy(p);
 }
 
 function currentProxy() {
   const n = config.get().network || {};
   if (n.proxyEnabled === false) return null;
-  return parseProxy(n.proxy);
+  return resolveProxy(n.proxy);
 }
 
-/** CONNECT 请求报文（导出供自检） */
+/** CONNECT 请求报文（保留导出供自检；实际隧道走 http.request） */
 function buildConnectRequest(targetHost, targetPort, proxy) {
   const authority = targetHost + ':' + targetPort;
   let req = 'CONNECT ' + authority + ' HTTP/1.1\r\nHost: ' + authority + '\r\nProxy-Connection: keep-alive\r\n';
   if (proxy && proxy.auth) req += 'Proxy-Authorization: Basic ' + proxy.auth + '\r\n';
   return req + '\r\n';
+}
+
+/** SOCKS5 问候报文：有账号时同时提供无认证与账号密码两种方法 */
+function buildSocks5Greeting(proxy) {
+  return proxy && proxy.username
+    ? Buffer.from([0x05, 0x02, 0x00, 0x02])
+    : Buffer.from([0x05, 0x01, 0x00]);
+}
+
+/** SOCKS5 CONNECT 请求（域名类型，交给代理解析 DNS，对 TG 域名更可靠） */
+function buildSocks5ConnectRequest(targetHost, targetPort) {
+  const hostBuf = Buffer.from(String(targetHost), 'utf8');
+  const head = Buffer.from([0x05, 0x01, 0x00, 0x03, hostBuf.length]);
+  const portBuf = Buffer.alloc(2);
+  portBuf.writeUInt16BE(Number(targetPort), 0);
+  return Buffer.concat([head, hostBuf, portBuf]);
 }
 
 function abortError() {
@@ -74,18 +116,19 @@ const CODE_TEXT = {
 function describeError(e, proxy) {
   if (!e) return '未知网络错误';
   if (e.name === 'AbortError') return '连接超时';
-  if (e.code === 'PROXY_CONNECT' || e.code === 'PROXY_AUTH' || e.code === 'PROXY_BAD_RESPONSE') return e.message;
+  if (e.code && String(e.code).startsWith('PROXY_')) return e.message;
   const cause = e.cause || e;
   const code = cause.code || e.code || '';
   const text = CODE_TEXT[code];
   if (proxy) {
     return '经代理 ' + proxy.display + ' 连接失败' + (text ? '（' + text + '）' : '')
-      + '，请检查设置→网络通知的代理地址与代理软件（如 Clash）是否运行';
+      + '，请检查设置→网络通知的代理地址与代理软件是否运行'
+      + (proxy.isSocks ? '' : '；若代理软件是 v2rayN 等，也可试把地址改成 socks5://' + proxy.host + ':' + proxy.port);
   }
-  if (text) return '连接失败（' + text + '），本地网络可能连不上该站点，可在设置→网络通知填写代理地址（如 http://127.0.0.1:7890）';
+  if (text) return '连接失败（' + text + '），本地网络可能连不上该站点，可在设置→网络通知填写代理地址（如 http://127.0.0.1:7890 或 socks5://127.0.0.1:10808）';
   const msg = String(e.message || e);
   if (/fetch failed/i.test(msg)) {
-    return '连接失败，本地网络可能连不上该站点，可在设置→网络通知填写代理地址（如 http://127.0.0.1:7890）';
+    return '连接失败，本地网络可能连不上该站点，可在设置→网络通知填写代理地址（如 http://127.0.0.1:7890 或 socks5://127.0.0.1:10808）';
   }
   return msg;
 }
@@ -111,73 +154,170 @@ function bodyToBuffer(body) {
   return Buffer.from(String(body));
 }
 
-/** 连到代理并完成 CONNECT，返回已打通的 socket */
-function connectTunnel(proxy, targetHost, targetPort, signal) {
+function proxyFail(message, code, cause) {
+  const e = new Error(message);
+  e.code = code;
+  if (cause) e.cause = cause;
+  return e;
+}
+
+/** HTTP(S) 代理 CONNECT 隧道（与 movie-site rawGet 相同的 http.request 方式） */
+function connectHttpTunnel(proxy, targetHost, targetPort, signal) {
   return new Promise((resolve, reject) => {
     if (signal && signal.aborted) return reject(abortError());
     let settled = false;
-    const fail = e => { if (!settled) { settled = true; cleanup(); try { socket.destroy(); } catch {} reject(e); } };
-    const done = sock => { if (!settled) { settled = true; cleanup(); resolve(sock); } };
-    const onAbort = () => fail(abortError());
-    const cleanup = () => { clearTimeout(timer); if (signal) signal.removeEventListener('abort', onAbort); };
-    const timer = setTimeout(() => {
-      const e = new Error('代理连接失败：连接代理 ' + proxy.display + ' 超时，请检查设置→网络通知的代理地址与代理软件（如 Clash）是否运行');
-      e.code = 'PROXY_CONNECT'; fail(e);
-    }, CONNECT_TIMEOUT_MS);
-    if (signal) signal.addEventListener('abort', onAbort, { once: true });
-
-    let socket = net.connect(proxy.port, proxy.host);
-    socket.once('error', err => {
-      const e = new Error('代理连接失败：无法连接代理 ' + proxy.display
-        + '（' + (CODE_TEXT[err.code] || err.message) + '），请检查设置→网络通知的代理地址与代理软件（如 Clash）是否运行');
-      e.code = 'PROXY_CONNECT'; e.cause = err; fail(e);
+    const connHeaders = { Host: targetHost + ':' + targetPort };
+    if (proxy.auth) connHeaders['Proxy-Authorization'] = 'Basic ' + proxy.auth;
+    const mod = proxy.protocol === 'https:' ? https : http;
+    const conn = mod.request({
+      hostname: proxy.host, port: proxy.port, method: 'CONNECT',
+      path: targetHost + ':' + targetPort, headers: connHeaders, agent: false
     });
-    socket.once('connect', () => {
-      const startConnect = sock => {
-        let buf = Buffer.alloc(0);
-        const onData = chunk => {
-          buf = Buffer.concat([buf, chunk]);
-          const idx = buf.indexOf('\r\n\r\n');
-          if (idx === -1) {
-            if (buf.length > 65536) {
-              const e = new Error('代理连接失败：代理响应异常，请检查代理地址');
-              e.code = 'PROXY_BAD_RESPONSE'; fail(e);
-            }
-            return;
-          }
-          sock.removeListener('data', onData);
-          const head = buf.slice(0, idx).toString('latin1');
-          const status = Number((head.match(/^HTTP\/\d\.\d\s+(\d+)/) || [])[1] || 0);
-          const rest = buf.slice(idx + 4);
-          if (status === 200) {
-            if (rest.length) sock.unshift(rest);
-            done(sock);
-          } else if (status === 407) {
-            const e = new Error('代理连接失败：代理需要账号密码或账号密码错误（HTTP 407），请检查设置→网络通知的代理地址');
-            e.code = 'PROXY_AUTH'; fail(e);
-          } else {
-            const e = new Error('代理连接失败：代理拒绝连接目标站点（HTTP ' + (status || '?')
-              + '），请检查代理软件规则与设置→网络通知的代理地址');
-            e.code = 'PROXY_CONNECT'; fail(e);
-          }
-        };
-        sock.on('data', onData);
-        sock.write(buildConnectRequest(targetHost, targetPort, proxy));
+    const timer = setTimeout(() => {
+      fail(proxyFail('代理连接失败：连接代理 ' + proxy.display + ' 超时，请检查设置→网络通知的代理地址与代理软件是否运行'
+        + '；若代理软件是 v2rayN 等，也可试把地址改成 socks5://' + proxy.host + ':' + proxy.port, 'PROXY_CONNECT'));
+    }, CONNECT_TIMEOUT_MS);
+    const cleanup = () => { clearTimeout(timer); if (signal) signal.removeEventListener('abort', onAbort); };
+    const fail = e => {
+      if (settled) return;
+      settled = true; cleanup();
+      try { conn.destroy(); } catch {}
+      if (conn.socket) try { conn.socket.destroy(); } catch {}
+      reject(e);
+    };
+    const onAbort = () => fail(abortError());
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    conn.once('connect', (res, socket, head) => {
+      if (settled) { try { socket.destroy(); } catch {} return; }
+      if (res.statusCode === 407) {
+        try { socket.destroy(); } catch {}
+        return fail(proxyFail('代理连接失败：代理需要账号密码或账号密码错误（HTTP 407），请检查设置→网络通知的代理地址', 'PROXY_AUTH'));
+      }
+      if (res.statusCode !== 200) {
+        try { socket.destroy(); } catch {}
+        return fail(proxyFail('代理连接失败：代理拒绝连接目标站点（HTTP ' + res.statusCode
+          + '），请检查代理软件规则与设置→网络通知的代理地址'
+          + '；也可试把地址改成 socks5://' + proxy.host + ':' + proxy.port, 'PROXY_CONNECT'));
+      }
+      settled = true; cleanup();
+      if (head && head.length) socket.unshift(head);
+      resolve(socket);
+    });
+    conn.once('response', res => {
+      // 非 2xx 的 CONNECT 响应走 response 事件（如 407）
+      res.resume();
+      if (res.statusCode === 407) {
+        return fail(proxyFail('代理连接失败：代理需要账号密码或账号密码错误（HTTP 407），请检查设置→网络通知的代理地址', 'PROXY_AUTH'));
+      }
+      fail(proxyFail('代理连接失败：代理拒绝连接目标站点（HTTP ' + res.statusCode
+        + '），请检查代理软件规则与设置→网络通知的代理地址'
+        + '；也可试把地址改成 socks5://' + proxy.host + ':' + proxy.port, 'PROXY_CONNECT'));
+    });
+    conn.once('error', err => {
+      if (err.name === 'AbortError') return fail(err);
+      fail(proxyFail('代理连接失败：无法连接代理 ' + proxy.display
+        + '（' + (CODE_TEXT[err.code] || err.message) + '），请检查设置→网络通知的代理地址与代理软件是否运行',
+        'PROXY_CONNECT', err));
+    });
+    conn.end();
+  });
+}
+
+const SOCKS_REPLY_TEXT = {
+  1: '代理内部错误', 2: '代理规则不允许连接', 3: '网络不可达', 4: '目标主机不可达',
+  5: '目标拒绝连接', 6: '连接超时', 7: '代理不支持该命令', 8: '代理不支持该地址类型'
+};
+
+/** SOCKS5 隧道：问候 → 可选账号密码认证 → CONNECT（域名交给代理解析） */
+function connectSocks5Tunnel(proxy, targetHost, targetPort, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal && signal.aborted) return reject(abortError());
+    let settled = false;
+    const socket = net.connect(proxy.port, proxy.host);
+    let buf = Buffer.alloc(0);
+    let waiter = null;
+    const cleanup = () => { clearTimeout(timer); if (signal) signal.removeEventListener('abort', onAbort); };
+    const fail = e => {
+      if (settled) return;
+      settled = true; cleanup();
+      try { socket.destroy(); } catch {}
+      reject(e);
+    };
+    const done = () => {
+      if (settled) return;
+      settled = true; cleanup();
+      socket.removeListener('data', onData);
+      if (buf.length) socket.unshift(buf);
+      resolve(socket);
+    };
+    const timer = setTimeout(() => {
+      fail(proxyFail('代理连接失败：连接 SOCKS5 代理 ' + proxy.display + ' 超时，请检查设置→网络通知的代理地址与代理软件是否运行', 'PROXY_CONNECT'));
+    }, CONNECT_TIMEOUT_MS);
+    const onAbort = () => fail(abortError());
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    const onData = chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      if (waiter) waiter();
+    };
+    socket.on('data', onData);
+    socket.once('error', err => {
+      if (settled) return;
+      fail(proxyFail('代理连接失败：无法连接 SOCKS5 代理 ' + proxy.display
+        + '（' + (CODE_TEXT[err.code] || err.message) + '），请检查设置→网络通知的代理地址与代理软件是否运行',
+        'PROXY_CONNECT', err));
+    });
+    const read = n => new Promise(res => {
+      const check = () => {
+        if (buf.length >= n) {
+          const out = buf.slice(0, n);
+          buf = buf.slice(n);
+          waiter = null;
+          res(out);
+        } else waiter = check;
       };
-      if (proxy.protocol === 'https:') {
-        const tlsSock = tls.connect({ socket, servername: proxy.host });
-        socket = tlsSock;
-        tlsSock.once('error', err => {
-          const e = new Error('代理连接失败：与代理 ' + proxy.display + ' 的 TLS 握手失败（'
-            + (CODE_TEXT[err.code] || err.message) + '）');
-          e.code = 'PROXY_CONNECT'; e.cause = err; fail(e);
-        });
-        tlsSock.once('secureConnect', () => startConnect(tlsSock));
-      } else {
-        startConnect(socket);
+      check();
+    });
+    socket.once('connect', async () => {
+      try {
+        socket.write(buildSocks5Greeting(proxy));
+        const greet = await read(2);
+        if (greet[0] !== 0x05) throw proxyFail('代理连接失败：' + proxy.display + ' 不是 SOCKS5 代理，请确认地址写法（http:// 或 socks5://）', 'PROXY_BAD_RESPONSE');
+        if (greet[1] === 0xff) throw proxyFail('代理连接失败：SOCKS5 代理不接受当前认证方式，请检查账号密码', 'PROXY_AUTH');
+        if (greet[1] === 0x02) {
+          const user = Buffer.from(proxy.username, 'utf8');
+          const pass = Buffer.from(proxy.password, 'utf8');
+          socket.write(Buffer.concat([
+            Buffer.from([0x01, user.length]), user, Buffer.from([pass.length]), pass
+          ]));
+          const authRes = await read(2);
+          if (authRes[1] !== 0x00) throw proxyFail('代理连接失败：SOCKS5 代理账号密码错误，请检查设置→网络通知的代理地址', 'PROXY_AUTH');
+        }
+        socket.write(buildSocks5ConnectRequest(targetHost, targetPort));
+        const head = await read(4);
+        if (head[0] !== 0x05) throw proxyFail('代理连接失败：SOCKS5 代理响应异常，请检查代理地址', 'PROXY_BAD_RESPONSE');
+        if (head[1] !== 0x00) {
+          throw proxyFail('代理连接失败：SOCKS5 代理拒绝连接目标站点（' + (SOCKS_REPLY_TEXT[head[1]] || '代码 ' + head[1])
+            + '），请检查代理软件规则', 'PROXY_CONNECT');
+        }
+        const atyp = head[3];
+        if (atyp === 0x01) await read(4 + 2);
+        else if (atyp === 0x03) { const len = await read(1); await read(len[0] + 2); }
+        else if (atyp === 0x04) await read(16 + 2);
+        else throw proxyFail('代理连接失败：SOCKS5 代理响应异常，请检查代理地址', 'PROXY_BAD_RESPONSE');
+        done();
+      } catch (e) {
+        fail(e.code && String(e.code).startsWith('PROXY_') ? e
+          : proxyFail('代理连接失败：SOCKS5 握手失败（' + e.message + '）', 'PROXY_CONNECT', e));
       }
     });
   });
+}
+
+/** 按代理类型打通到目标的隧道 socket */
+function connectTunnel(proxy, targetHost, targetPort, signal) {
+  return proxy.isSocks
+    ? connectSocks5Tunnel(proxy, targetHost, targetPort, signal)
+    : connectHttpTunnel(proxy, targetHost, targetPort, signal);
 }
 
 class ProxyResponse {
@@ -239,13 +379,29 @@ class ProxyResponse {
   async json() { return JSON.parse(await this.text()); }
 }
 
+function isTgHost(hostname) {
+  const h = String(hostname || '').toLowerCase();
+  return h === 't.me' || h.endsWith('.t.me') || h === 'telegram.org' || h.endsWith('.telegram.org')
+    || h === 'telegram.me' || h.endsWith('.telegram.me');
+}
+
+/** TG 请求默认浏览器 UA + identity 编码（与 movie-site 一致），已有头不覆盖 */
+function applyDefaultHeaders(url, headers) {
+  const has = name => Object.keys(headers).some(k => k.toLowerCase() === name);
+  if (isTgHost(url.hostname)) {
+    if (!has('user-agent')) headers['User-Agent'] = BROWSER_UA;
+    if (!has('accept-encoding')) headers['Accept-Encoding'] = 'identity';
+  }
+  return headers;
+}
+
 function requestOnce(url, opts, proxy) {
   return new Promise((resolve, reject) => {
     const signal = opts.signal;
     if (signal && signal.aborted) return reject(abortError());
     const isHttps = url.protocol === 'https:';
     const targetPort = Number(url.port) || (isHttps ? 443 : 80);
-    const headers = normalizeHeaders(opts.headers);
+    const headers = applyDefaultHeaders(url, normalizeHeaders(opts.headers));
     const hasHeader = name => Object.keys(headers).some(k => k.toLowerCase() === name);
     if (!hasHeader('accept-encoding')) headers['Accept-Encoding'] = 'identity';
     const body = bodyToBuffer(opts.body);
@@ -256,52 +412,65 @@ function requestOnce(url, opts, proxy) {
       let req;
       const onAbort = () => { if (req) req.destroy(abortError()); };
       if (signal) signal.addEventListener('abort', onAbort, { once: true });
-      const common = {
-        method: opts.method || 'GET',
-        headers,
-        agent: false
+      const common = { method: opts.method || 'GET', headers, agent: false };
+      const send = sock => {
+        req = http.request({
+          ...common, hostname: url.hostname, port: targetPort,
+          path: url.pathname + url.search, createConnection: () => sock
+        });
+        req.setTimeout(opts.timeoutMs || 30000, () => {
+          const e = new Error('连接超时');
+          e.code = 'ETIMEDOUT';
+          req.destroy(e);
+        });
+        req.once('error', e => {
+          if (signal) signal.removeEventListener('abort', onAbort);
+          reject(e);
+        });
+        req.once('response', res => {
+          let stream = res;
+          const enc = String(res.headers['content-encoding'] || '').toLowerCase();
+          if (enc === 'gzip' || enc === 'x-gzip') stream = res.pipe(zlib.createGunzip());
+          else if (enc === 'deflate') stream = res.pipe(zlib.createInflate());
+          else if (enc === 'br') stream = res.pipe(zlib.createBrotliDecompress());
+          resolve({ status: res.statusCode, statusText: res.statusMessage, headers: res.rawHeaders, stream, res });
+        });
+        if (body) req.write(body);
+        req.end();
       };
       if (isHttps) {
-        req = https.request({
-          ...common, hostname: url.hostname, port: targetPort,
-          path: url.pathname + url.search, servername: url.hostname,
-          createConnection: () => tunnelSocket
+        // 隧道之上 TLS，再以 http.request 发送（movie-site rawGet 方式）
+        const tlsSock = tls.connect({ socket: tunnelSocket, servername: url.hostname }, () => send(tlsSock));
+        tlsSock.once('error', e => {
+          if (signal) signal.removeEventListener('abort', onAbort);
+          reject(e);
         });
+      } else if (tunnelSocket) {
+        send(tunnelSocket);
       } else {
-        // http 目标：绝对地址请求发给代理
+        // http 目标 + http 代理：绝对地址请求发给代理
         if (proxy.auth && !hasHeader('proxy-authorization')) {
           headers['Proxy-Authorization'] = 'Basic ' + proxy.auth;
         }
-        req = http.request({
-          ...common, host: proxy.host, port: proxy.port,
-          path: url.href, setHost: false
+        req = http.request({ ...common, host: proxy.host, port: proxy.port, path: url.href, setHost: false });
+        req.setTimeout(opts.timeoutMs || 30000, () => {
+          const e = new Error('连接超时');
+          e.code = 'ETIMEDOUT';
+          req.destroy(e);
         });
-        if (proxy.protocol === 'https:') {
-          req.destroy(new Error('https 代理暂不支持 http 目标，请改用 http 代理地址'));
-        }
+        req.once('error', e => {
+          if (signal) signal.removeEventListener('abort', onAbort);
+          reject(e);
+        });
+        req.once('response', res => {
+          resolve({ status: res.statusCode, statusText: res.statusMessage, headers: res.rawHeaders, stream: res, res });
+        });
+        if (body) req.write(body);
+        req.end();
       }
-      req.setTimeout(opts.timeoutMs || 30000, () => {
-        const e = new Error('连接超时');
-        e.code = 'ETIMEDOUT';
-        req.destroy(e);
-      });
-      req.once('error', e => {
-        if (signal) signal.removeEventListener('abort', onAbort);
-        reject(e);
-      });
-      req.once('response', res => {
-        let stream = res;
-        const enc = String(res.headers['content-encoding'] || '').toLowerCase();
-        if (enc === 'gzip' || enc === 'x-gzip') stream = res.pipe(zlib.createGunzip());
-        else if (enc === 'deflate') stream = res.pipe(zlib.createInflate());
-        else if (enc === 'br') stream = res.pipe(zlib.createBrotliDecompress());
-        resolve({ status: res.statusCode, statusText: res.statusMessage, headers: res.rawHeaders, stream, res });
-      });
-      if (body) req.write(body);
-      req.end();
     };
 
-    if (isHttps) {
+    if (isHttps || proxy.isSocks || proxy.protocol === 'https:') {
       connectTunnel(proxy, url.hostname, targetPort, signal).then(start, reject);
     } else {
       start(null);
@@ -314,14 +483,18 @@ function isLocalHost(hostname) {
 }
 
 /**
- * 与 fetch 兼容的入口。opts 额外支持 maxBytes（响应大小上限）。
- * 配置了代理且目标非本机时走代理，否则全局 fetch。
+ * 与 fetch 兼容的入口。opts 额外支持 maxBytes（响应大小上限）与 proxy：
+ *   proxy 未传 → 读设置（留空回退环境变量）；proxy 为字符串 → 按 resolveProxy 解析；
+ *   proxy 为 false → 强制直连。
  */
 async function proxyFetch(input, opts = {}) {
   const url = new URL(String(input && input.href ? input.href : input));
-  const proxy = opts.proxy !== undefined ? parseProxy(opts.proxy) : currentProxy();
-  if (!proxy || isLocalHost(url.hostname)) {
+  const proxy = opts.proxy === false ? null
+    : opts.proxy !== undefined ? resolveProxy(opts.proxy)
+    : currentProxy();
+  if (!proxy || isLocalHost(url.hostname) || (url.protocol !== 'http:' && url.protocol !== 'https:')) {
     const { proxy: _p, maxBytes: _m, ...fetchOpts } = opts;
+    fetchOpts.headers = applyDefaultHeaders(url, normalizeHeaders(fetchOpts.headers));
     try {
       return await fetch(url, fetchOpts);
     } catch (e) {
@@ -377,4 +550,7 @@ async function proxyFetch(input, opts = {}) {
   }
 }
 
-module.exports = { proxyFetch, parseProxy, buildConnectRequest, describeError, currentProxy };
+module.exports = {
+  proxyFetch, parseProxy, resolveProxy, envProxy, buildConnectRequest,
+  buildSocks5Greeting, buildSocks5ConnectRequest, describeError, currentProxy, BROWSER_UA
+};
