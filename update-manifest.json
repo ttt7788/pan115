@@ -12,8 +12,8 @@
   },
   {
    "name": "db.js",
-   "size": 14169,
-   "sha256": "c7efc4e914478ff753acea9f7e65a84f0ca798b73b118ced4da92aa9967a34a4"
+   "size": 14308,
+   "sha256": "6fbea3f648c03f2c655d41557de4cdfe5acb4fb8f5e538b9c199ec064eaf9541"
   },
   {
    "name": "logger.js",
@@ -62,8 +62,8 @@
   },
   {
    "name": "strm.js",
-   "size": 9952,
-   "sha256": "df5e289cab6573a2d1a627c93a880ddf6d15d3417c5dd7ff4f7cb31ffbcdb9bd"
+   "size": 13479,
+   "sha256": "14935613785ad8b84e33aa908fb3364b84a8d49fd970c21c5663e0dee8c1216b"
   },
   {
    "name": "play-proxy.js",
