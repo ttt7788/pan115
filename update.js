@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const logger = require('./logger');
+const { spawn } = require('child_process');
 
 const ROOT = __dirname;
 const FILES = [
@@ -95,7 +96,65 @@ async function pullUpdate(source, key) {
     logger.info('update', '代码已更新：' + f.name);
   }
   logger.info('update', '一键更新完成，共 ' + updated.length + ' 个文件，旧版备份在 update-backup/' + stamp);
-  return { updated, message: '已更新 ' + updated.length + ' 个文件，重启服务后生效' };
+  return { updated, message: '已更新 ' + updated.length + ' 个文件，正在自动重启…' };
 }
 
-module.exports = { manifest, readFile, pullUpdate, FILES };
+
+/**
+ * 更新后自动重启决策（纯函数，供自检）：
+ * - 无文件变化 / 已禁用 → 不重启
+ * - systemd 托管（INVOCATION_ID 存在）→ 直接退出，靠 systemd Restart 拉起，避免双进程
+ * - 本地（如 start.bat）→ spawn 分离子进程后父进程退出
+ */
+function decideRestart(updated, env) {
+  const e = env || process.env;
+  if (!updated || !updated.length) return { restart: false, mode: null, reason: 'no-changes' };
+  if (e.PAN115_NO_AUTO_RESTART === '1') return { restart: false, mode: null, reason: 'disabled' };
+  if (e.INVOCATION_ID) return { restart: true, mode: 'systemd', reason: 'systemd' };
+  return { restart: true, mode: 'spawn', reason: 'local' };
+}
+
+let restartScheduled = false;
+/**
+ * 延迟自动重启。opts 可注入 spawnFn/exitFn/env/delayMs 供自检 mock。
+ * 返回决策对象；真正重启在 delayMs（默认 1 秒，给更新接口响应留出时间）后执行。
+ */
+function scheduleRestart(updated, opts) {
+  const o = opts || {};
+  const decision = decideRestart(updated, o.env);
+  if (!decision.restart) return decision;
+  if (restartScheduled && !o.force) return { ...decision, restart: false, reason: 'already-scheduled' };
+  restartScheduled = true;
+  const delayMs = o.delayMs == null ? 1000 : o.delayMs;
+  const exitFn = o.exitFn || (code => process.exit(code));
+  const log = o.logger || logger;
+  log.info('update', '更新完成，' + Math.round(delayMs / 100) / 10 + ' 秒后自动重启（'
+    + (decision.mode === 'systemd' ? 'systemd 拉起' : '本地拉起新进程') + '）');
+  setTimeout(() => {
+    if (decision.mode === 'systemd') {
+      log.info('update', '自动重启：退出进程，等待 systemd 拉起');
+      exitFn(0);
+      return;
+    }
+    try {
+      const spawnFn = o.spawnFn || spawn;
+      const child = spawnFn(process.execPath, [path.join(ROOT, 'server.js')], {
+        cwd: ROOT,
+        env: o.env || process.env,
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true
+      });
+      if (child && typeof child.unref === 'function') child.unref();
+      log.info('update', '自动重启：已拉起新进程，旧进程退出');
+    } catch (e) {
+      restartScheduled = false;
+      log.error('update', '自动重启失败（拉起新进程出错），请手动重启：' + e.message);
+      return;
+    }
+    setTimeout(() => exitFn(0), o.exitDelayMs == null ? 200 : o.exitDelayMs);
+  }, delayMs);
+  return decision;
+}
+
+module.exports = { manifest, readFile, pullUpdate, FILES, decideRestart, scheduleRestart };
