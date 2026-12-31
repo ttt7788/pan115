@@ -630,6 +630,17 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
       fs.rmSync(path.join(__dirname, 'strm-check-tmp'), { recursive: true, force: true });
     }
   });
+  ok('STRM 输出目录：绝对路径允许且不存在自动创建，相对路径相对数据目录', () => {
+    const fs = require('fs'); const path = require('path'); const os = require('os');
+    const paths = require('./paths');
+    const abs = path.join(os.tmpdir(), 'pan115-strm-abs-' + Date.now(), 'nested', 'strm');
+    assert.strictEqual(config.validatePatch({ strm: { outputDir: abs } }), null);
+    assert.ok(fs.existsSync(abs));
+    assert.strictEqual(paths.resolveStrmDir(abs), abs);
+    assert.strictEqual(paths.resolveStrmDir('strm'), path.join(paths.DATA_ROOT, 'strm'));
+    assert.ok(config.validatePatch({ strm: { outputDir: '  ' } }));
+    fs.rmSync(path.dirname(path.dirname(abs)), { recursive: true, force: true });
+  });
 
   console.log('字幕（命名/季集匹配/解压/降级）');
   ok('字幕命名与语言识别', () => {
