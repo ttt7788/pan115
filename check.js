@@ -338,6 +338,8 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(config.validatePatch({ dirCids: { root: 'abc' } }));
     assert.ok(config.validatePatch({ organize: { namingTemplate: '{foo}' } }));
     assert.ok(config.validatePatch({ network: { proxy: 'not-a-url' } }));
+    assert.strictEqual(config.validatePatch({ network: { proxy: 'socks5://127.0.0.1:10808' } }), null);
+    assert.strictEqual(config.validatePatch({ network: { proxy: 'env' } }), null);
     assert.strictEqual(config.validatePatch({ siteName: '测试站', wash: { sizeStrategy: 'smaller' } }), null);
   });
   ok('TG 频道启用开关与旧格式兼容', () => {
@@ -1181,7 +1183,10 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(p.display.includes('••••'));
     assert.strictEqual(proxyFetchMod.parseProxy(''), null);
     assert.strictEqual(proxyFetchMod.parseProxy('不是地址'), null);
-    assert.strictEqual(proxyFetchMod.parseProxy('socks5://127.0.0.1:1080'), null);
+    const sp = proxyFetchMod.parseProxy('socks5://user:s3cret@127.0.0.1:10808');
+    assert.strictEqual(sp.isSocks, true);
+    assert.strictEqual(sp.port, 10808);
+    assert.ok(!sp.display.includes('s3cret'));
     const msg = proxyFetchMod.describeError(Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }), p);
     assert.ok(msg.includes('连接被拒绝') && !msg.includes('s3cret'));
     assert.ok(proxyFetchMod.describeError(new Error('fetch failed'), null).includes('代理'));
@@ -1239,6 +1244,95 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     }
   });
 
+
+  ok('代理回退环境变量 + SOCKS5 报文构造 + CONNECT 走 http.request', () => {
+    const saved = process.env.HTTPS_PROXY;
+    const savedUseEnv = process.env.NODE_USE_ENV_PROXY;
+    delete process.env.NODE_USE_ENV_PROXY;
+    process.env.HTTPS_PROXY = 'http://127.0.0.1:3128';
+    try {
+      assert.strictEqual(proxyFetchMod.resolveProxy('').port, 3128);
+      assert.strictEqual(proxyFetchMod.resolveProxy('env').port, 3128);
+      assert.strictEqual(proxyFetchMod.resolveProxy('socks5://127.0.0.1:10808').isSocks, true);
+    } finally {
+      if (saved === undefined) delete process.env.HTTPS_PROXY; else process.env.HTTPS_PROXY = saved;
+      if (savedUseEnv === undefined) delete process.env.NODE_USE_ENV_PROXY; else process.env.NODE_USE_ENV_PROXY = savedUseEnv;
+    }
+    assert.deepStrictEqual([...proxyFetchMod.buildSocks5Greeting(proxyFetchMod.parseProxy('socks5://127.0.0.1:1080'))], [5, 1, 0]);
+    assert.deepStrictEqual([...proxyFetchMod.buildSocks5Greeting(proxyFetchMod.parseProxy('socks5://u:p@127.0.0.1:1080'))], [5, 2, 0, 2]);
+    const conn = proxyFetchMod.buildSocks5ConnectRequest('t.me', 443);
+    assert.deepStrictEqual([...conn.slice(0, 5)], [5, 1, 0, 3, 4]);
+    assert.strictEqual(conn.slice(5, 9).toString(), 't.me');
+    assert.strictEqual(conn.readUInt16BE(9), 443);
+    const src = require('fs').readFileSync(require('path').join(__dirname, 'proxy-fetch.js'), 'utf8');
+    assert.ok(src.includes("method: 'CONNECT'") && src.includes("conn.once('connect'"), 'CONNECT 隧道应走 http.request');
+    assert.ok(src.includes("headers['Accept-Encoding'] = 'identity'") && src.includes('BROWSER_UA'));
+  });
+  await okAsync('SOCKS5 代理转发 http 请求（mock 握手+账号认证）', async () => {
+    const http = require('http');
+    const net = require('net');
+    const target = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ url: req.url, ua: req.headers['user-agent'] || '' }));
+    });
+    await new Promise(r => target.listen(0, '127.0.0.2', r));
+    const socksSrv = net.createServer(sock => {
+      let buf = Buffer.alloc(0);
+      let stage = 0;
+      sock.on('data', chunk => {
+        if (stage === 3) return; // 已转发
+        buf = Buffer.concat([buf, chunk]);
+        if (stage === 0 && buf.length >= 2 && buf.length >= 2 + buf[1]) {
+          buf = buf.slice(2 + buf[1]);
+          sock.write(Buffer.from([5, 2])); // 要求账号密码
+          stage = 1;
+        }
+        if (stage === 1 && buf.length >= 2) {
+          const ulen = buf[1];
+          if (buf.length >= 2 + ulen + 1) {
+            const plen = buf[2 + ulen];
+            if (buf.length >= 2 + ulen + 1 + plen) {
+              const user = buf.slice(2, 2 + ulen).toString();
+              const pass = buf.slice(3 + ulen, 3 + ulen + plen).toString();
+              buf = buf.slice(3 + ulen + plen);
+              assert.strictEqual(user, 'user');
+              assert.strictEqual(pass, 's3cret');
+              sock.write(Buffer.from([1, 0]));
+              stage = 2;
+            }
+          }
+        }
+        if (stage === 2 && buf.length >= 5) {
+          const atyp = buf[3];
+          assert.strictEqual(atyp, 3);
+          const hlen = buf[4];
+          if (buf.length >= 5 + hlen + 2) {
+            const host = buf.slice(5, 5 + hlen).toString();
+            const port = buf.readUInt16BE(5 + hlen);
+            const rest = buf.slice(5 + hlen + 2);
+            stage = 3;
+            const up = net.connect(port, host, () => {
+              sock.write(Buffer.from([5, 0, 0, 1, 127, 0, 0, 1, 0, 0]));
+              if (rest.length) up.write(rest);
+              sock.pipe(up); up.pipe(sock);
+            });
+            up.on('error', () => sock.destroy());
+          }
+        }
+      });
+    });
+    await new Promise(r => socksSrv.listen(0, '127.0.0.1', r));
+    try {
+      const r = await proxyFetchMod.proxyFetch(
+        'http://127.0.0.2:' + target.address().port + '/s/testchan?q=1',
+        { proxy: 'socks5://user:s3cret@127.0.0.1:' + socksSrv.address().port });
+      assert.strictEqual(r.ok, true);
+      const j = await r.json();
+      assert.ok(j.url.startsWith('/s/testchan'));
+    } finally {
+      target.close(); socksSrv.close();
+    }
+  });
   await okAsync('TG 频道搜索失败重试 1 次 + 单频道超时 25 秒（mock）', async () => {
     const searchMod = require('./search');
     assert.strictEqual(searchMod.TG_CHANNEL_TIMEOUT_MS, 25000);
