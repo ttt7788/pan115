@@ -2,13 +2,13 @@
  "files": [
   {
    "name": "server.js",
-   "size": 43760,
-   "sha256": "879bb60b91f503967dbd034e3119d8185bedfbbdd98129b3544cce26d61e23e7"
+   "size": 45096,
+   "sha256": "781ee65c038ec8c0b498baac46607343ffd4b325b1428d46896f7a74715ea5bc"
   },
   {
    "name": "config.js",
-   "size": 29510,
-   "sha256": "20712efda155f1a10b6f93ca56a14b9ebfcbc3dc7d788e878f6ae04bb01b3341"
+   "size": 29870,
+   "sha256": "9922b42c578bb269f3921918d3a36048ae93a32e1a35aecb4a07caa61a8f11cb"
   },
   {
    "name": "db.js",
@@ -37,8 +37,8 @@
   },
   {
    "name": "pan115.js",
-   "size": 22642,
-   "sha256": "bbaad8eae483d2bb1807a85797e834dd2c9d08b04430509755a15051cbaa99c7"
+   "size": 22648,
+   "sha256": "42f07ef0ed8ed6390969c0e0238b0c754b8f410f0d02c146d5bbbdd759c7a5df"
   },
   {
    "name": "pipeline.js",
@@ -64,6 +64,11 @@
    "name": "strm.js",
    "size": 6853,
    "sha256": "b16df63570470e577e3f9f3d989621aa46e8833bb0cb7ef6f29be6e3ed679652"
+  },
+  {
+   "name": "play-proxy.js",
+   "size": 3200,
+   "sha256": "755124794b3bed4434e34079d3201a1e6625e1b414830d0b4c70bba8c8f94783"
   },
   {
    "name": "proxy-fetch.js",
@@ -97,13 +102,13 @@
   },
   {
    "name": "update.js",
-   "size": 12290,
-   "sha256": "67e48c87dae00698ee291fe7884b1feba885da849510dd1cb9a46952c8f29dff"
+   "size": 12307,
+   "sha256": "19660b634e55b731b71a3c41dcf5de4d5aef792090be148874e98d880324aa6f"
   },
   {
    "name": "public/app.js",
-   "size": 100246,
-   "sha256": "2467642571582347c08a83135d4034a885a39409fd0a5c7c542e9eef8e1dada9"
+   "size": 100618,
+   "sha256": "2094de87794396a0c42b0997790844185cb69b448b6f5dd333d957e5e7705dd8"
   },
   {
    "name": "public/style.css",
@@ -113,7 +118,7 @@
   {
    "name": "public/index.html",
    "size": 5466,
-   "sha256": "2e784e34e38436c9109b4584f666c3031963be5dd4cd76d1ccc45c14dfbc480f"
+   "sha256": "9808aae84504a1f26acdf3f2051e3c7067d96abcd3855c0aee8f0691479c9a4b"
   },
   {
    "name": "public/vendor/artplayer.js",
