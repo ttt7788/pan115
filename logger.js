@@ -16,7 +16,7 @@ const MODULES = {
 };
 const RING_MAX = 3000;
 
-let logDir = process.env.PAN115_LOG_DIR || path.join(__dirname, 'logs');
+let logDir = require('./paths').logDir;
 const ring = [];
 let seq = 0;
 
