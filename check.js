@@ -1098,6 +1098,54 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     }
   });
 
+  await okAsync('本地 STRM 目录写失败 → 直接 failed 不换候选不转存，修好后重试成功', async () => {
+    assert.ok(pipeline.isLocalFsError(Object.assign(new Error('EACCES'), { code: 'EACCES', syscall: 'mkdir' })));
+    assert.ok(pipeline.isLocalFsError(Object.assign(new Error('ENOSPC'), { code: 'ENOSPC', syscall: 'write' })));
+    assert.ok(!pipeline.isLocalFsError(Object.assign(new Error('115 网络失败'), { code: 'NETWORK' })));
+    const t = { id: 'movie:999022', tmdbId: 999022, mediaType: 'movie', title: '权限片', year: 2024, poster: null, backdrop: null, overview: '简介', rating: 8, genres: [], extra: { genreIds: [18], originalLanguage: 'zh', cast: [], imdbId: '' } };
+    const stale = db.getSubscription(t.id);
+    if (stale) db.deleteSubscription(stale.id);
+    db.db.prepare('DELETE FROM resources WHERE title_id=?').run(t.id);
+    db.upsertTitle(t);
+    db.upsertResources(t.id, [
+      { panType: '115', url: 'https://115.com/s/perm1', shareCode: 'perm1', receiveCode: '', name: '权限片 2160p', quality: '2160p', score: 500, source: 'TG·test' },
+      { panType: '115', url: 'https://115.com/s/perm2', shareCode: 'perm2', receiveCode: '', name: '权限片 1080p', quality: '1080p', score: 300, source: 'TG·test' }
+    ]);
+    const keep = { shareInfo: pan.shareInfo, shareList: pan.shareList, shareReceive: pan.shareReceive, listRecursive: pan.listRecursive };
+    const savedStrmCfg = config.get().strm;
+    const blocker = require('path').join(__dirname, 'strm-blocker-file');
+    require('fs').writeFileSync(blocker, 'x');
+    let receiveCalls = 0;
+    const workFiles = new Map();
+    pan.shareInfo = async () => ({ title: '权限片', fileCount: 1, list: [{}] });
+    pan.shareList = async () => ({ count: 1, list: [{ id: 'sf3', name: '权限片.2024.2160p.mkv', isDir: false }] });
+    pan.shareReceive = async (code, rc, ids, workDirId) => { receiveCalls++; workFiles.set(workDirId, [{ id: 'file-perm', name: '权限片.2024.2160p.mkv', size: 5000, pickcode: 'pk3', isDir: false }]); return { ok: true }; };
+    pan.listRecursive = async dirId => workFiles.get(dirId) || [];
+    try {
+      config.save({ strm: { ...savedStrmCfg, outputDir: blocker + '/strm' } });
+      const sub = db.createSubscription(t.id);
+      await pipeline.processSubscription(t.id, 'http://127.0.0.1:3200');
+      let after = db.getSubscription(t.id);
+      assert.strictEqual(after.status, 'failed', JSON.stringify(after.detail));
+      assert.ok(/本地 STRM 目录写入失败/.test(after.detail.lastError), after.detail.lastError);
+      assert.strictEqual(receiveCalls, 0, '本地写失败不应转存任何候选');
+      assert.ok(db.listResources(t.id).every(r => !r.dead), '不应标坏链');
+      // 修好目录后重试成功
+      config.save({ strm: savedStrmCfg });
+      await pipeline.processSubscription(t.id, 'http://127.0.0.1:3200');
+      after = db.getSubscription(t.id);
+      assert.strictEqual(after.status, 'done', JSON.stringify(after.detail.events));
+      assert.strictEqual(receiveCalls, 1);
+      db.deleteSubscription(sub.id);
+    } finally {
+      Object.assign(pan, keep);
+      config.save({ strm: savedStrmCfg });
+      try { require('fs').unlinkSync(blocker); } catch {}
+      strm.removeStrmFiles(t.id);
+      db.db.prepare('DELETE FROM resources WHERE title_id=?').run(t.id);
+      db.db.prepare('DELETE FROM titles WHERE id=?').run(t.id);
+    }
+  });
 
   console.log('手动整理（非系统转存）');
   ok('手动整理名称解析：片名/年份/[tmdb=]/季集', () => {
