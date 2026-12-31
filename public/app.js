@@ -862,21 +862,29 @@ async function renderLogs() {
       </div>
       <p class="muted" id="log-meta">加载中…</p>
       <div id="log-list">${loading()}</div>
+      <div class="row" style="justify-content:center;margin-top:12px">
+        <button class="ghost-btn hidden" id="log-more">加载更多</button>
+      </div>
     </div>`;
   const levelText = { debug: '调试', info: '信息', warn: '警告', error: '错误' };
   const moduleText = Object.fromEntries(LOG_MODULES);
-  async function load() {
-    if (location.hash !== '#/logs') { clearInterval(logTimer); return; }
-    const level = document.getElementById('log-level').value;
-    const mod = document.getElementById('log-module').value;
-    const q = document.getElementById('log-q').value.trim();
-    try {
-      const data = await api('/api/logs?level=' + level + '&module=' + mod + '&q=' + encodeURIComponent(q) + '&limit=300');
-      const box = document.getElementById('log-list');
-      if (!box) return;
-      document.getElementById('log-meta').textContent =
-        '共 ' + data.total + ' 条（内存缓冲），当前筛选显示 ' + data.list.length + ' 条，最新在上。点击一行展开详情。';
-      box.innerHTML = data.list.length ? data.list.map(e => `
+  let entries = [], total = 0, hasMore = false, lastId = 0;
+  const filters = () => ({
+    level: document.getElementById('log-level').value,
+    mod: document.getElementById('log-module').value,
+    q: document.getElementById('log-q').value.trim()
+  });
+  const logUrl = extra => {
+    const f = filters();
+    return '/api/logs?level=' + f.level + '&module=' + f.mod + '&q=' + encodeURIComponent(f.q) + extra;
+  };
+  function render() {
+    const box = document.getElementById('log-list');
+    if (!box) return;
+    document.getElementById('log-meta').textContent =
+      '共 ' + total + ' 条，已显示 ' + entries.length + ' 条，最新在上。点击一行展开详情。';
+    document.getElementById('log-more').classList.toggle('hidden', !hasMore);
+    box.innerHTML = entries.length ? entries.map(e => `
         <div class="log-row ${esc(e.level)}" data-id="${e.id}">
           <span class="log-time">${new Date(e.at).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })}</span>
           <span class="log-level ${esc(e.level)}">${levelText[e.level] || esc(e.level)}</span>
@@ -884,16 +892,49 @@ async function renderLogs() {
           <span class="log-msg">${esc(e.msg)}</span>
           ${e.detail ? '<pre class="log-detail hidden">' + esc(JSON.stringify(e.detail, null, 2)) + '</pre>' : ''}
         </div>`).join('')
-        : '<div class="empty">没有符合条件的日志。</div>';
-      box.querySelectorAll('.log-row').forEach(row => row.addEventListener('click', () => {
-        const d = row.querySelector('.log-detail');
-        if (d) d.classList.toggle('hidden');
-      }));
+      : '<div class="empty">没有符合条件的日志。</div>';
+    box.querySelectorAll('.log-row').forEach(row => row.addEventListener('click', () => {
+      const d = row.querySelector('.log-detail');
+      if (d) d.classList.toggle('hidden');
+    }));
+  }
+  async function load() { // 全量刷新：只拉最新一页
+    if (location.hash !== '#/logs') { clearInterval(logTimer); return; }
+    try {
+      const data = await api(logUrl('&limit=200'));
+      entries = data.list; total = data.total; hasMore = data.hasMore; lastId = data.lastId;
+      render();
     } catch (e) {
       const box = document.getElementById('log-list');
       if (box) box.innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
     }
   }
+  async function loadNewer() { // 自动刷新：只拉比当前更新的，拼到顶部
+    if (location.hash !== '#/logs') { clearInterval(logTimer); return; }
+    if (!lastId) return load();
+    try {
+      const data = await api(logUrl('&limit=200&sinceId=' + lastId));
+      if (data.list.length) {
+        const seen = new Set(entries.map(e => e.id));
+        entries = data.list.filter(e => !seen.has(e.id)).concat(entries);
+      }
+      total = data.total; lastId = data.lastId;
+      render();
+    } catch { /* 自动刷新失败静默，下轮重试 */ }
+  }
+  async function loadMore() {
+    if (!entries.length) return;
+    const btn = document.getElementById('log-more');
+    btn.disabled = true; btn.textContent = '加载中…';
+    try {
+      const data = await api(logUrl('&limit=200&beforeId=' + entries[entries.length - 1].id));
+      entries = entries.concat(data.list);
+      total = data.total; hasMore = data.hasMore;
+      render();
+    } catch (e) { toast(e.message); }
+    btn.disabled = false; btn.textContent = '加载更多';
+  }
+  document.getElementById('log-more').addEventListener('click', loadMore);
   const reload = () => load();
   document.getElementById('log-level').addEventListener('change', reload);
   document.getElementById('log-module').addEventListener('change', reload);
@@ -902,7 +943,7 @@ async function renderLogs() {
   document.getElementById('log-refresh').addEventListener('click', load);
   document.getElementById('log-auto').addEventListener('change', e => {
     clearInterval(logTimer);
-    if (e.target.checked) logTimer = setInterval(load, 3000);
+    if (e.target.checked) logTimer = setInterval(loadNewer, 3000);
   });
   document.getElementById('log-export').addEventListener('click', () => {
     const level = document.getElementById('log-level').value;
@@ -917,7 +958,7 @@ async function renderLogs() {
     load();
   });
   load();
-  logTimer = setInterval(load, 3000);
+  logTimer = setInterval(loadNewer, 3000);
 }
 
 /* ---------------- 设置（后台）：分组 Tab 配置 ---------------- */
@@ -1208,7 +1249,7 @@ async function renderSettings() {
           ${F.check('set-ev-failed', '通知：处理失败', s.network.notifyEvents.failed)}
         </div>
         <h3 style="margin-top:26px">日志</h3>
-        <p class="muted">在「日志」页查看运行记录。</p>
+        <p class="muted">日志保存在数据库中，在「日志」页查看；超过保留天数自动清理。</p>
         <div class="form-grid">
           ${F.select('set-log-level', '日志级别', s.log.level,
             [['debug', '调试（最详细）'], ['info', '信息'], ['warn', '警告'], ['error', '仅错误']])}
