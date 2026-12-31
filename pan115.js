@@ -222,6 +222,23 @@ async function move(targetCid, fileIds) {
   return { moved: ids.length };
 }
 
+/** 删除文件请求表单（fid[0]=...），导出供自检 */
+function buildDeleteForm(fileIds) {
+  const form = {};
+  (fileIds || []).map(String).filter(Boolean).forEach((id, k) => { form['fid[' + k + ']'] = id; });
+  return form;
+}
+
+/** 删除 115 网盘文件（进回收站）；分批 100 个 */
+async function deleteFiles(fileIds) {
+  const ids = [...new Set((Array.isArray(fileIds) ? fileIds : [fileIds]).map(String).filter(Boolean))];
+  if (!ids.length) return { deleted: 0 };
+  for (let i = 0; i < ids.length; i += 100) {
+    await call('/files/delete', { method: 'POST', form: buildDeleteForm(ids.slice(i, i + 100)) });
+  }
+  return { deleted: ids.length };
+}
+
 async function renameMany(pairs) {
   const list = (pairs || []).filter(p => p && p.id && p.name);
   for (let i = 0; i < list.length; i += 100) {
@@ -497,7 +514,7 @@ function offlineTaskFailed(t) { return !!t && (t.status === -1 || t.status === 3
 
 module.exports = {
   UA,
-  listDir, listRecursive, mkdir, ensureDir, ensurePath, move, renameMany,
+  listDir, listRecursive, mkdir, ensureDir, ensurePath, move, renameMany, deleteFiles, buildDeleteForm,
   getFileInfo, downloadUrl, shareInfo, shareList, shareReceive, me, checkAccount, normEntry, DEAD_ERRNOS, AUTH_ERRNOS,
   offlineAddTask, offlineTaskList, offlineSpace, parseOfflineSpace, buildOfflineAddForm, parseOfflineTaskList, offlineTaskDone, offlineTaskFailed, offlineErrorText,
   QR_APPS, DEFAULT_QR_APP, qrApps, appLabel, qrcodeImageUrl, qrcodeToken, qrcodeStatus, qrcodeLogin, credentialOf
