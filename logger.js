@@ -1,6 +1,7 @@
 'use strict';
 /**
- * 结构化日志：内存环形缓冲（页面实时拉取）+ 按日落盘 logs/YYYY-MM-DD.log（JSON 行）。
+ * 结构化日志：存入 SQLite logs 表（批量异步写入）+ 内存环形缓冲兜底。
+ * 旧版按日文件 logs/*.log 不迁移、不再写入。
  * 全链路埋点用：log.info('transfer', '转存完成', { titleId })。
  * 脱敏：Cookie/Token/密码/提取码/播放密钥等绝不入日志（键名与文本模式双重打码）。
  */
@@ -18,7 +19,6 @@ const RING_MAX = 3000;
 let logDir = process.env.PAN115_LOG_DIR || path.join(__dirname, 'logs');
 const ring = [];
 let seq = 0;
-let lastCleanupDay = '';
 
 function setLogDir(dir) { logDir = dir; }
 function getLogDir() { return logDir; }
@@ -66,15 +66,62 @@ function sanitize(value, depth = 0) {
   return String(value).slice(0, 500);
 }
 
-/* ---------------- 落盘与轮转 ---------------- */
+/* ---------------- 数据库写入（批量异步，失败降级内存） ---------------- */
+let store = null, storeTried = false, storeBroken = false;
+function getStore() {
+  if (storeTried) return storeBroken ? null : store;
+  storeTried = true;
+  try { store = require('./db'); } catch { storeBroken = true; }
+  return storeBroken ? null : store;
+}
+/** 测试注入：传入 {insertLogs,queryLogs,exportLogs,clearLogs,cleanupLogs} 或 null 模拟故障 */
+function _setStoreForTest(fake) { store = fake; storeTried = true; storeBroken = !fake; }
+
+const pending = [];
+let flushTimer = null, lastCleanupDay = '';
+function flush() {
+  if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+  if (!pending.length) return true;
+  const batch = pending.splice(0, pending.length);
+  const st = getStore();
+  if (!st) return false; // 降级：只留内存环
+  try { st.insertLogs(batch); return true; }
+  catch { return false; } // 写失败不崩，内存环仍可查
+}
+function queueInsert(entry) {
+  pending.push(entry);
+  if (pending.length >= 50) { flush(); return; }
+  if (!flushTimer) {
+    flushTimer = setTimeout(flush, 200);
+    if (flushTimer.unref) flushTimer.unref();
+  }
+}
+/** 按保留天数清理过期日志（启动后首次写入与每日各跑一次） */
+function cleanupExpired(nowMs = Date.now()) {
+  flush();
+  const st = getStore();
+  let removed = 0;
+  if (st) {
+    try { removed = st.cleanupLogs(nowMs - logConfig().retentionDays * 24 * 3600 * 1000); } catch { /* 忽略 */ }
+  }
+  cleanupOldFiles(); // 旧版日志文件顺带按保留天数清掉
+  return removed;
+}
+function maybeDailyCleanup() {
+  const today = dayName();
+  if (lastCleanupDay === today) return;
+  lastCleanupDay = today;
+  cleanupExpired();
+}
+const dailyTimer = setInterval(maybeDailyCleanup, 6 * 3600 * 1000);
+if (dailyTimer.unref) dailyTimer.unref();
+
+/* ---------------- 旧版日志文件清理（不再写入） ---------------- */
 function dayName(d = new Date()) {
   const p = n => String(n).padStart(2, '0');
   return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
 }
 function cleanupOldFiles() {
-  const today = dayName();
-  if (lastCleanupDay === today) return;
-  lastCleanupDay = today;
   try {
     const keepMs = logConfig().retentionDays * 24 * 3600 * 1000;
     for (const name of fs.readdirSync(logDir)) {
@@ -85,13 +132,6 @@ function cleanupOldFiles() {
       }
     }
   } catch { /* 目录不存在等 */ }
-}
-function appendToFile(entry) {
-  try {
-    fs.mkdirSync(logDir, { recursive: true });
-    cleanupOldFiles();
-    fs.appendFileSync(path.join(logDir, dayName(new Date(entry.at)) + '.log'), JSON.stringify(entry) + '\n');
-  } catch { /* 日志落盘失败不能拖垮主流程 */ }
 }
 
 /* ---------------- 写入 ---------------- */
@@ -108,7 +148,8 @@ function log(level, moduleName, msg, detail) {
   if (detail !== undefined && detail !== null && detail !== '') entry.detail = sanitize(detail);
   ring.push(entry);
   if (ring.length > RING_MAX) ring.splice(0, ring.length - RING_MAX);
-  appendToFile(entry);
+  queueInsert(entry);
+  maybeDailyCleanup();
   return entry;
 }
 const debug = (m, msg, d) => log('debug', m, msg, d);
@@ -126,16 +167,24 @@ function match(entry, { level, module: mod, keyword } = {}) {
   }
   return true;
 }
-/** 返回最新在前；sinceId 用于增量拉取（只取比它新的，仍最新在前） */
-function query({ level, module: mod, keyword, limit = 300, sinceId = 0 } = {}) {
+/** 查数据库（SQL 层筛选/分页）；数据库不可用时降级内存环。返回最新在前。 */
+function query({ level, module: mod, keyword, limit = 200, beforeId = 0, sinceId = 0 } = {}) {
+  flush();
+  const st = getStore();
+  if (st) {
+    try { return { ...st.queryLogs({ level, module: mod, keyword, limit, beforeId, sinceId }), source: 'db' }; }
+    catch { /* 降级内存 */ }
+  }
   const out = [];
-  const cap = Math.min(1000, Math.max(1, Number(limit) || 300));
+  const cap = Math.min(1000, Math.max(1, Number(limit) || 200));
   for (let i = ring.length - 1; i >= 0 && out.length < cap; i--) {
     const e = ring[i];
     if (sinceId && e.id <= sinceId) break;
+    if (beforeId && e.id >= beforeId) continue;
     if (match(e, { level, module: mod, keyword })) out.push(e);
   }
-  return { list: out, lastId: seq, total: ring.length };
+  return { list: out, lastId: seq, total: ring.filter(e => match(e, { level, module: mod, keyword })).length,
+    hasMore: false, source: 'memory' };
 }
 function formatLine(e) {
   const t = new Date(e.at).toLocaleString('zh-CN', { hour12: false });
@@ -144,10 +193,19 @@ function formatLine(e) {
   return line;
 }
 function exportText(filter = {}) {
+  flush();
+  const st = getStore();
+  if (st) {
+    try { return st.exportLogs(filter).map(formatLine).join('\n') + '\n'; } catch { /* 降级 */ }
+  }
   return ring.filter(e => match(e, filter)).map(formatLine).join('\n') + '\n';
 }
 function clear() {
+  pending.length = 0;
+  if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
   ring.length = 0;
+  const st = getStore();
+  if (st) { try { st.clearLogs(); } catch { /* 忽略 */ } }
   try {
     for (const name of fs.readdirSync(logDir)) {
       if (/^\d{4}-\d{2}-\d{2}\.log$/.test(name)) fs.unlinkSync(path.join(logDir, name));
@@ -157,5 +215,6 @@ function clear() {
 
 module.exports = {
   log, debug, info, warn, error, query, clear, exportText, formatLine,
-  sanitize, sanitizeText, setLogDir, getLogDir, LEVELS, LEVEL_LABELS, MODULES
+  sanitize, sanitizeText, setLogDir, getLogDir, flush, cleanupExpired, _setStoreForTest,
+  LEVELS, LEVEL_LABELS, MODULES
 };
