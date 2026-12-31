@@ -182,7 +182,9 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/img') return serveImage(req, res, u.searchParams.get('u') || '');
 
     if (pathname.startsWith('/play/')) {
-      const id = Number(pathname.split('/')[2]);
+      const seg = pathname.split('/')[2] || '';
+      const idMatch = seg.match(/^(\d+)(?:\.[A-Za-z0-9]+)?$/);
+      const id = idMatch ? Number(idMatch[1]) : NaN;
       const file = Number.isInteger(id) && id > 0 ? db.getStrmFile(id) : null;
       const given = u.searchParams.get('k') || '';
       const keyOk = file && [file.playKey, config.get().playKey].some(k => k && safeEqual(given, k));
@@ -557,6 +559,11 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/settings/playkey/rotate' && req.method === 'POST') {
       config.save({ playKey: crypto.randomBytes(12).toString('base64url') });
       return sendJson(res, 200, { ok: true, playKey: config.get().playKey, settings: config.masked() });
+    }
+    if (pathname === '/api/settings/strm/rewrite' && req.method === 'POST') {
+      const body = await readBody(req);
+      const result = strmLib.rewriteAllStrm(originOf(req, body));
+      return sendJson(res, 200, { ok: true, ...result });
     }
     if (pathname === '/api/settings/proxy-test' && req.method === 'POST') {
       const body = await readBody(req);
