@@ -393,7 +393,11 @@ function validatePatch(p) {
   }
   if (p.strm) {
     if (p.strm.videoExtensions !== undefined && !/^[a-z0-9]+(,[a-z0-9]+)*$/i.test(String(p.strm.videoExtensions).replace(/\s/g, ''))) return '视频扩展名格式如 mkv,mp4,avi';
-    if (p.strm.outputDir !== undefined && (!String(p.strm.outputDir).trim() || String(p.strm.outputDir).includes('..') || path.isAbsolute(String(p.strm.outputDir)))) return 'STRM 输出目录须为项目内相对路径';
+    if (p.strm.outputDir !== undefined) {
+      const dir = String(p.strm.outputDir).trim();
+      if (!dir || dir.includes('\0')) return 'STRM 输出目录不能为空';
+      try { require('./paths').ensureStrmDir(dir); } catch (e) { return e.message; }
+    }
   }
   if (p.network) {
     if (p.network.proxy && String(p.network.proxy).trim().toLowerCase() !== 'env'
