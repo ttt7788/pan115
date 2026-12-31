@@ -16,6 +16,7 @@ const { execFile } = require('child_process');
 const config = require('./config');
 const logger = require('./logger');
 const organize = require('./organize');
+const { proxyFetch } = require('./proxy-fetch');
 
 const SUB_EXTS = ['srt', 'ass', 'ssa', 'vtt'];
 const MAX_SUB_BYTES = 8 * 1024 * 1024;
@@ -64,7 +65,7 @@ async function fetchWithTimeout(url, opts = {}, timeoutMs = 20000) {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
   try {
-    const r = await fetch(url, { ...opts, signal: ctl.signal, redirect: 'follow' });
+    const r = await proxyFetch(url, { ...opts, signal: ctl.signal, redirect: 'follow' });
     // 正文也受超时约束：读完才清定时器（调用方用 arrayBuffer/text 前先经 readBodyCapped 时除外）
     r._clearTimer = () => clearTimeout(timer);
     return r;
