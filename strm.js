@@ -12,6 +12,15 @@ function strmRoot() {
 const STRM_ROOT = require('./paths').strmDir;
 fs.mkdirSync(STRM_ROOT, { recursive: true });
 
+/** 预检 STRM 输出目录可写（建目录+写探针文件），本地文件系统错误原样抛（带 code） */
+function assertWritable() {
+  const root = strmRoot();
+  const probe = path.join(root, '.pan115-write-test-' + process.pid);
+  try { fs.writeFileSync(probe, 'ok'); fs.unlinkSync(probe); }
+  catch (e) { e.localFs = true; throw e; }
+  return root;
+}
+
 function playKey() { return crypto.randomBytes(12).toString('base64url'); }
 
 /**
@@ -95,4 +104,4 @@ function publicStrmFile(f) {
   };
 }
 
-module.exports = { generateStrm, removeStrmFiles, removeStrmRecords, STRM_ROOT, strmRoot, playKey, findSubtitleFile, findSubtitleFiles, publicStrmFile };
+module.exports = { assertWritable, generateStrm, removeStrmFiles, removeStrmRecords, STRM_ROOT, strmRoot, playKey, findSubtitleFile, findSubtitleFiles, publicStrmFile };
