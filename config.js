@@ -102,6 +102,7 @@ const DEFAULTS = {
     syncNfo: true,       // 自动生成 movie.nfo / tvshow.nfo / 每集 .nfo
     syncPoster: true,    // 自动下载 poster.jpg / fanart.jpg / season 海报
     forceRefreshMetadata: false, // 已存在的海报/NFO 是否强制覆盖刷新
+    playMode: 'redirect', // redirect=302 直链（默认）| proxy=服务器反代（可选）
     outputDir: 'strm'
   },
   // 字幕源（生成 STRM 后自动搜索下载中文字幕到 STRM 同目录）
@@ -195,6 +196,7 @@ function mergeDefaults(raw) {
     pan115ManualStatus: { ...d.pan115ManualStatus, ...(raw.pan115ManualStatus || {}) },
     strm: (() => {
       const strm = { ...d.strm, ...(raw.strm || {}) };
+      if (!['proxy', 'redirect'].includes(strm.playMode)) strm.playMode = 'redirect';
       // 飞牛授权文件夹/共享目录作为默认 STRM 输出（用户未自定义时）
       const envDir = require('./paths').defaultStrmDir();
       if (envDir && (!raw.strm || !raw.strm.outputDir || raw.strm.outputDir === 'strm')) strm.outputDir = envDir;
@@ -398,6 +400,7 @@ function validatePatch(p) {
     }
   }
   if (p.strm) {
+    if (p.strm.playMode !== undefined && !['proxy', 'redirect'].includes(p.strm.playMode)) return '播放模式只能是 proxy（服务器反代）或 redirect（302 直链）';
     if (p.strm.videoExtensions !== undefined && !/^[a-z0-9]+(,[a-z0-9]+)*$/i.test(String(p.strm.videoExtensions).replace(/\s/g, ''))) return '视频扩展名格式如 mkv,mp4,avi';
     if (p.strm.outputDir !== undefined) {
       const dir = String(p.strm.outputDir).trim();
