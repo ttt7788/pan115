@@ -550,7 +550,115 @@ async function proxyFetch(input, opts = {}) {
   }
 }
 
+
+/**
+ * 单独测代理本身：①TCP 连代理 host:port ②协议握手（http CONNECT / socks5）
+ * 到目标（默认 api.themoviedb.org:443）。分步中文报告，区分
+ * 端口不通 / 协议不对 / 隧道被拒 / 通畅。proxyInput 可为地址字符串或 parseProxy 结果。
+ */
+function classifyHandshakeError(e, proxy) {
+  const msg = String((e && e.message) || e || '');
+  if (e && e.code === 'PROXY_AUTH') {
+    return { category: 'auth', verdict: '隧道被拒（需要账号密码）',
+      hint: '代理需要账号密码或账号密码错误，请在代理地址里带上账号密码，如 '
+        + (proxy.isSocks ? 'socks5' : 'http') + '://账号:密码@' + proxy.host + ':' + proxy.port };
+  }
+  if (e && e.code === 'PROXY_BAD_RESPONSE') {
+    return { category: 'protocol', verdict: '协议不对',
+      hint: '端口通但对方不是 ' + (proxy.isSocks ? 'SOCKS5' : 'HTTP') + ' 代理，试把地址改成 '
+        + (proxy.isSocks ? 'http' : 'socks5') + '://' + proxy.host + ':' + proxy.port + ' 再测' };
+  }
+  if (e && e.name === 'AbortError') {
+    return { category: 'protocol', verdict: '协议不对或上游不通（握手超时）',
+      hint: '端口通但握手无响应：可能协议写错，试把地址改成 '
+        + (proxy.isSocks ? 'http' : 'socks5') + '://' + proxy.host + ':' + proxy.port
+        + '；若协议没错，则是代理上游节点不通，请在代理软件换节点' };
+  }
+  if (/拒绝连接目标|HTTP \d{3}|SOCKS5 代理拒绝/.test(msg)) {
+    return { category: 'tunnel-rejected', verdict: '隧道被拒',
+      hint: '代理本身通，但拒绝连目标：多半是代理规则拦截或上游节点不可达，请在代理软件检查规则/换节点' };
+  }
+  return { category: 'protocol', verdict: '协议不对或握手失败',
+    hint: '试把地址改成 ' + (proxy.isSocks ? 'http' : 'socks5') + '://' + proxy.host + ':' + proxy.port
+      + ' 再测；仍失败请检查代理软件是否运行' };
+}
+
+function tcpProbe(proxy, timeoutMs) {
+  return new Promise(resolve => {
+    const t0 = Date.now();
+    const socket = net.connect(proxy.port, proxy.host);
+    let settled = false;
+    const done = result => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { socket.destroy(); } catch {}
+      resolve({ ms: Date.now() - t0, ...result });
+    };
+    const timer = setTimeout(() => done({ ok: false, code: 'ETIMEDOUT' }), timeoutMs);
+    socket.once('connect', () => done({ ok: true }));
+    socket.once('error', err => done({ ok: false, code: err.code || '', message: err.message }));
+  });
+}
+
+async function testProxy(proxyInput, opts) {
+  const o = opts || {};
+  const targetHost = o.targetHost || 'api.themoviedb.org';
+  const targetPort = o.targetPort || 443;
+  const proxy = typeof proxyInput === 'string' ? parseProxy(proxyInput) : proxyInput;
+  const steps = [];
+  if (!proxy) {
+    return { ok: false, category: 'protocol', verdict: '协议不对（地址格式）',
+      steps: [{ name: '解析代理地址', ok: false, ms: 0,
+        message: '代理地址格式不对，应如 http://127.0.0.1:7890 或 socks5://127.0.0.1:10808' }],
+      message: '代理地址格式不对', hint: '请按 http://主机:端口 或 socks5://主机:端口 填写' };
+  }
+  const protoName = proxy.isSocks ? 'SOCKS5' : 'HTTP';
+  // ① TCP 连代理端口
+  const tcp = await tcpProbe(proxy, o.tcpTimeoutMs || 5000);
+  if (!tcp.ok) {
+    const reason = tcp.code === 'ECONNREFUSED' ? '连接被拒绝（该端口没有代理在监听）'
+      : tcp.code === 'ETIMEDOUT' ? '连接超时（地址不对、防火墙拦截，或代理软件未开启允许局域网连接）'
+      : tcp.code === 'ENOTFOUND' || tcp.code === 'EAI_AGAIN' ? '代理主机名解析失败'
+      : (CODE_TEXT[tcp.code] || tcp.message || '连接失败');
+    steps.push({ name: 'TCP 连接代理端口', ok: false, ms: tcp.ms,
+      message: '连 ' + proxy.host + ':' + proxy.port + ' 失败：' + reason + '（' + tcp.ms + 'ms）' });
+    return { ok: false, category: 'port', verdict: '端口不通', proxy: proxy.display,
+      protocol: protoName, host: proxy.host, port: proxy.port,
+      target: targetHost + ':' + targetPort, steps,
+      message: '端口不通：' + reason,
+      hint: '确认代理软件已运行、端口填对；代理在另一台设备时，需在代理软件开启「允许局域网连接」' };
+  }
+  steps.push({ name: 'TCP 连接代理端口', ok: true, ms: tcp.ms,
+    message: proxy.host + ':' + proxy.port + ' 端口通（' + tcp.ms + 'ms）' });
+  // ② 协议握手到目标
+  const t0 = Date.now();
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), o.handshakeTimeoutMs || 10000);
+  try {
+    const socket = await connectTunnel(proxy, targetHost, targetPort, ctl.signal);
+    const ms = Date.now() - t0;
+    try { socket.destroy(); } catch {}
+    steps.push({ name: protoName + ' 握手', ok: true, ms,
+      message: protoName + ' 握手成功，已打通到 ' + targetHost + ':' + targetPort + '（' + ms + 'ms）' });
+    return { ok: true, category: 'ok', verdict: '通畅', proxy: proxy.display,
+      protocol: protoName, host: proxy.host, port: proxy.port,
+      target: targetHost + ':' + targetPort, steps,
+      message: '代理通畅（TCP ' + tcp.ms + 'ms，握手 ' + ms + 'ms）', hint: '' };
+  } catch (e) {
+    const ms = Date.now() - t0;
+    const c = classifyHandshakeError(e, proxy);
+    steps.push({ name: protoName + ' 握手', ok: false, ms,
+      message: protoName + ' 握手失败：' + (e.name === 'AbortError' ? '握手超时' : e.message) + '（' + ms + 'ms）' });
+    return { ok: false, category: c.category, verdict: c.verdict, proxy: proxy.display,
+      protocol: protoName, host: proxy.host, port: proxy.port,
+      target: targetHost + ':' + targetPort, steps,
+      message: c.verdict, hint: c.hint };
+  } finally { clearTimeout(timer); }
+}
+
 module.exports = {
   proxyFetch, parseProxy, resolveProxy, envProxy, buildConnectRequest,
-  buildSocks5Greeting, buildSocks5ConnectRequest, describeError, currentProxy, BROWSER_UA
+  buildSocks5Greeting, buildSocks5ConnectRequest, describeError, currentProxy, BROWSER_UA,
+  testProxy, classifyHandshakeError
 };
