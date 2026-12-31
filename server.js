@@ -23,7 +23,7 @@ const metadata = require('./metadata');
 const offline = require('./offline');
 const manualOrganize = require('./manual-organize');
 const strmLib = require('./strm');
-const { proxyFetch, parseProxy, resolveProxy } = require('./proxy-fetch');
+const { proxyFetch, parseProxy, resolveProxy, testProxy } = require('./proxy-fetch');
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const IMG_CACHE = path.join(__dirname, 'data', 'imgcache');
@@ -247,7 +247,12 @@ const server = http.createServer(async (req, res) => {
       try {
         const c = config.get();
         const r = await codeUpdate.pullUpdate(c.updateSource, updateKey());
-        return sendJson(res, 200, r);
+        // 有文件变化才自动重启；先把结果发回前端，再延迟重启
+        const decision = codeUpdate.decideRestart(r.updated);
+        r.restarting = !!decision.restart;
+        sendJson(res, 200, r);
+        if (decision.restart) codeUpdate.scheduleRestart(r.updated);
+        return;
       } catch (e) {
         logger.warn('update', '一键更新失败：' + e.message);
         return sendJson(res, 502, { error: e.message });
@@ -601,6 +606,22 @@ const server = http.createServer(async (req, res) => {
       logger.info('system', '代理测试（' + via + '）：' + tmdbR.message + '；' + tgR.message);
       return sendJson(res, 200, { ok: tmdbR.ok && tgR.ok, via, tmdb: tmdbR, tg: tgR, hint });
     }
+    if (pathname === '/api/settings/proxy-self-test' && req.method === 'POST') {
+      // 单独测代理本身：TCP 端口 + 协议握手，分步诊断（不测 TMDB/TG 业务）
+      const body = await readBody(req);
+      const cur = config.get();
+      let proxy = typeof body.proxy === 'string' ? body.proxy.trim() : '';
+      if (proxy.includes('••••')) proxy = (cur.network || {}).proxy || '';
+      if (!proxy) proxy = 'env';
+      const parsed = resolveProxy(proxy);
+      if (!parsed) {
+        return sendJson(res, 400, { error: '请先填写代理地址，如 http://127.0.0.1:7890 或 socks5://127.0.0.1:10808' });
+      }
+      const r = await testProxy(parsed);
+      logger.info('system', '单独测代理 ' + r.proxy + '：' + r.verdict
+        + '（' + r.steps.map(st => st.message).join('；') + '）');
+      return sendJson(res, 200, r);
+    }
     if (pathname === '/api/settings' && req.method === 'POST') {
       const body = await readBody(req);
       const err = config.validatePatch(body);
@@ -747,7 +768,23 @@ process.on('unhandledRejection', e => {
   logger.error('system', '未处理 Promise 拒绝：' + (e && e.message || e), e instanceof Error ? e : undefined);
 });
 if (require.main === module) {
-  server.listen(port, '127.0.0.1', () => {
+  // 自动重启时旧进程可能还没释放端口：EADDRINUSE 时重试等待（最多约 10 秒）
+  let listenAttempts = 0;
+  const startListening = () => {
+    const onError = e => {
+      if (e && e.code === 'EADDRINUSE' && listenAttempts < 20) {
+        listenAttempts++;
+        logger.warn('system', '端口 ' + port + ' 仍被占用（旧进程退出中），0.5 秒后重试（' + listenAttempts + '/20）');
+        setTimeout(startListening, 500);
+      } else {
+        logger.error('system', '监听端口 ' + port + ' 失败：' + (e && e.message), e);
+        console.error(e);
+        process.exit(1);
+      }
+    };
+    server.once('error', onError);
+    server.listen(port, '127.0.0.1', () => {
+      server.removeListener('error', onError);
     console.log('115影库 listening on http://127.0.0.1:' + port);
     logger.info('system', '115影库已启动，监听 http://127.0.0.1:' + port
       + '（日志级别 ' + config.get().log.level + '，保留 ' + config.get().log.retentionDays + ' 天）');
@@ -755,6 +792,8 @@ if (require.main === module) {
       const resumed = pipeline.resumeOnStartup(config.get().publicBaseUrl || ('http://127.0.0.1:' + port));
       if (resumed) logger.info('system', '重启恢复：' + resumed + ' 个订阅自动续跑');
     } catch (e) { logger.error('system', '重启恢复失败：' + e.message, e); }
-  });
+    });
+  };
+  startListening();
 }
 module.exports = server;
