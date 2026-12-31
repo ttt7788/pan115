@@ -1230,10 +1230,10 @@ async function renderSettings() {
       </section>
       <section class="panel stab-panel hidden" data-panel="network">
         <h3>代理</h3>
-        <p class="muted">TMDB、TG 频道与盘搜统一走这里的代理。本地连不上 TG 时，填代理软件的地址（如 Clash 的 http://127.0.0.1:7890），保存后即时生效。</p>
+        <p class="muted">TMDB、TG 频道与盘搜统一走这里的代理，支持 http 与 socks5（如 Clash 的 http://127.0.0.1:7890、v2rayN 的 socks5://127.0.0.1:10808），留空自动用环境变量，保存后即时生效。</p>
         <div class="form-grid">
           ${F.check('set-proxy-on', '启用代理', s.network.proxyEnabled)}
-          ${F.text('set-proxy', '代理地址', s.network.proxy, '完整地址，含端口；可带账号密码', 'http://127.0.0.1:7890')}
+          ${F.text('set-proxy', '代理地址', s.network.proxy, '完整地址，含端口；可带账号密码', 'http://127.0.0.1:7890 或 socks5://127.0.0.1:10808')}
         </div>
         <div class="row" style="justify-content:flex-start;margin:10px 0 4px">
           <button class="ghost-btn" id="proxy-test" type="button">测试连接</button>
