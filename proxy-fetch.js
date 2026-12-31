@@ -545,7 +545,13 @@ function requestOnce(url, opts, proxy) {
       }
     };
 
-    if (isHttps || proxy.isSocks || proxy.protocol === 'https:') {
+    if (!proxy) {
+      // 直连（本地/局域网目标，如 PanSou）：直接 TCP 连接，不经任何代理
+      const sock = net.connect(targetPort, url.hostname);
+      sock.once('error', reject);
+      sock.once('connect', () => { sock.removeListener('error', reject); start(sock); });
+      if (signal) signal.addEventListener('abort', () => sock.destroy(abortError()), { once: true });
+    } else if (isHttps || proxy.isSocks || proxy.protocol === 'https:') {
       connectTunnel(proxy, url.hostname, targetPort, signal).then(start, reject);
     } else {
       start(null);
@@ -554,7 +560,24 @@ function requestOnce(url, opts, proxy) {
 }
 
 function isLocalHost(hostname) {
-  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname.endsWith('.local');
+  return isPrivateHost(hostname);
+}
+
+/** 本地/局域网私有地址判定：这类目标（如本地 PanSou 盘搜）不走代理、直接连接 */
+function isPrivateHost(hostname) {
+  let h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return false;
+  if (h === 'localhost' || h.endsWith('.local') || h.endsWith('.lan') || h.endsWith('.home')) return true;
+  if (h === '::1' || h === '::' || h.startsWith('fe80:') || h.startsWith('fc') && h.includes(':') || h.startsWith('fd') && h.includes(':')) return true;
+  const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return false;
+  const [a, b] = [Number(m[1]), Number(m[2])];
+  if ([a, b, Number(m[3]), Number(m[4])].some(n => n > 255)) return false;
+  return a === 127 || a === 10 || a === 0
+    || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168)
+    || (a === 169 && b === 254)
+    || (a === 100 && b >= 64 && b <= 127);
 }
 
 /**
@@ -564,10 +587,13 @@ function isLocalHost(hostname) {
  */
 async function proxyFetch(input, opts = {}) {
   const url = new URL(String(input && input.href ? input.href : input));
-  const proxy = opts.proxy === false ? null
+  const configured = opts.proxy === false ? null
     : opts.proxy !== undefined ? resolveProxy(opts.proxy)
     : currentProxy();
-  if (!proxy || isLocalHost(url.hostname) || (url.protocol !== 'http:' && url.protocol !== 'https:')) {
+  // 本地/局域网私有地址（如本地 PanSou）强制直连，不走代理
+  const proxy = isPrivateHost(url.hostname) ? null : configured;
+  const forceDirect = isPrivateHost(url.hostname) || opts.proxy === false;
+  if ((!proxy && !forceDirect) || (url.protocol !== 'http:' && url.protocol !== 'https:')) {
     const { proxy: _p, maxBytes: _m, ...fetchOpts } = opts;
     fetchOpts.headers = applyDefaultHeaders(url, normalizeHeaders(fetchOpts.headers));
     try {
@@ -619,8 +645,8 @@ async function proxyFetch(input, opts = {}) {
         .filter(([k]) => !['authorization', 'cookie'].includes(k.toLowerCase())));
     }
     current = next;
-    if (isLocalHost(current.hostname)) {
-      return fetch(current, { ...opts, method, body, headers });
+    if (isPrivateHost(current.hostname) && proxy) {
+      return proxyFetch(current.href, { ...opts, method, body, headers, proxy: false });
     }
   }
 }
@@ -810,5 +836,5 @@ async function testProxy(proxyInput, opts) {
 module.exports = {
   proxyFetch, parseProxy, resolveProxy, envProxy, buildConnectRequest,
   buildSocks5Greeting, buildSocks5ConnectRequest, describeError, currentProxy, BROWSER_UA,
-  testProxy, classifyHandshakeError, connectSocks5Tunnel, SOCKS_STAGE_TEXT, CONNECT_TIMEOUT_MS
+  testProxy, classifyHandshakeError, connectSocks5Tunnel, SOCKS_STAGE_TEXT, CONNECT_TIMEOUT_MS, isPrivateHost, isLocalHost
 };
