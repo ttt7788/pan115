@@ -1356,6 +1356,110 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(serverSrc.includes('t.me、telegram.org 设为走代理'));
   });
 
+  await okAsync('一键更新后自动重启决策（mock）', async () => {
+    const upd = require('./update');
+    // 无文件变化不重启
+    assert.deepStrictEqual(upd.decideRestart([], {}), { restart: false, mode: null, reason: 'no-changes' });
+    assert.strictEqual(upd.decideRestart(null, {}).restart, false);
+    // systemd 托管：直接退出靠 Restart 拉起，避免双进程
+    assert.deepStrictEqual(upd.decideRestart(['server.js'], { INVOCATION_ID: 'abc' }),
+      { restart: true, mode: 'systemd', reason: 'systemd' });
+    // 本地：spawn 新进程
+    assert.deepStrictEqual(upd.decideRestart(['server.js'], {}),
+      { restart: true, mode: 'spawn', reason: 'local' });
+    // 可禁用
+    assert.strictEqual(upd.decideRestart(['server.js'], { PAN115_NO_AUTO_RESTART: '1' }).restart, false);
+
+    const fakeLogger = { info() {}, warn() {}, error() {} };
+    const wait = ms => new Promise(r => setTimeout(r, ms));
+
+    // 本地模式：spawn 分离子进程（同 node/server.js、detached、stdio ignore、unref）后父进程退出
+    let spawnArgs = null, unrefed = false, exitCode = null;
+    const d1 = upd.scheduleRestart(['server.js'], {
+      env: {}, delayMs: 5, exitDelayMs: 5, force: true, logger: fakeLogger,
+      spawnFn: (cmd, args, opts) => { spawnArgs = { cmd, args, opts }; return { unref() { unrefed = true; } }; },
+      exitFn: c => { exitCode = c; }
+    });
+    assert.strictEqual(d1.mode, 'spawn');
+    await wait(60);
+    assert.strictEqual(spawnArgs.cmd, process.execPath);
+    assert.ok(spawnArgs.args[0].endsWith('server.js'));
+    assert.strictEqual(spawnArgs.opts.detached, true);
+    assert.strictEqual(spawnArgs.opts.stdio, 'ignore');
+    assert.strictEqual(unrefed, true);
+    assert.strictEqual(exitCode, 0);
+
+    // systemd 模式：不 spawn，直接退出
+    let spawned2 = false, exitCode2 = null;
+    const d2 = upd.scheduleRestart(['server.js'], {
+      env: { INVOCATION_ID: 'abc' }, delayMs: 5, force: true, logger: fakeLogger,
+      spawnFn: () => { spawned2 = true; return { unref() {} }; },
+      exitFn: c => { exitCode2 = c; }
+    });
+    assert.strictEqual(d2.mode, 'systemd');
+    await wait(60);
+    assert.strictEqual(spawned2, false);
+    assert.strictEqual(exitCode2, 0);
+
+    // 无变化：不 spawn 不退出
+    let touched = false;
+    const d3 = upd.scheduleRestart([], {
+      env: {}, delayMs: 5, force: true, logger: fakeLogger,
+      spawnFn: () => { touched = true; }, exitFn: () => { touched = true; }
+    });
+    assert.strictEqual(d3.restart, false);
+    await wait(30);
+    assert.strictEqual(touched, false);
+
+    // 服务端端口占用重试 + 前端自动重启提示/轮询
+    const serverSrc2 = require('fs').readFileSync(require('path').join(__dirname, 'server.js'), 'utf8');
+    assert.ok(serverSrc2.includes('EADDRINUSE') && serverSrc2.includes('scheduleRestart'));
+    const appSrc = require('fs').readFileSync(require('path').join(__dirname, 'public', 'app.js'), 'utf8');
+    assert.ok(appSrc.includes('更新完成，正在自动重启') && appSrc.includes('/api/site?t='));
+  });
+
+  await okAsync('单独测代理：端口不通/协议不对/隧道被拒/通畅（mock）', async () => {
+    const pf = require('./proxy-fetch');
+    const httpMod = require('http');
+    // 端口不通
+    const closed = await pf.testProxy('http://127.0.0.1:1', { tcpTimeoutMs: 2000 });
+    assert.strictEqual(closed.category, 'port');
+    assert.strictEqual(closed.verdict, '端口不通');
+    assert.strictEqual(closed.steps.length, 1);
+    // 地址格式不对
+    assert.strictEqual((await pf.testProxy('not-a-url')).category, 'protocol');
+    // HTTP CONNECT 通畅 + 用 socks5 测同一端口 = 协议不对
+    const okSrv = httpMod.createServer();
+    okSrv.on('connect', (req, sock) => sock.write('HTTP/1.1 200 Connection Established\r\n\r\n'));
+    await new Promise(r => okSrv.listen(0, '127.0.0.1', r));
+    try {
+      const port = okSrv.address().port;
+      const okR = await pf.testProxy('http://127.0.0.1:' + port);
+      assert.strictEqual(okR.ok, true);
+      assert.strictEqual(okR.verdict, '通畅');
+      assert.strictEqual(okR.steps.length, 2);
+      assert.ok(okR.steps[1].message.includes('api.themoviedb.org:443'));
+      const wrong = await pf.testProxy('socks5://127.0.0.1:' + port, { handshakeTimeoutMs: 3000 });
+      assert.strictEqual(wrong.category, 'protocol');
+      assert.strictEqual(wrong.verdict, '协议不对');
+      assert.ok(wrong.hint.includes('http://127.0.0.1:' + port));
+    } finally { okSrv.close(); }
+    // CONNECT 403 = 隧道被拒
+    const rejSrv = httpMod.createServer();
+    rejSrv.on('connect', (req, sock) => { sock.write('HTTP/1.1 403 Forbidden\r\n\r\n'); sock.destroy(); });
+    await new Promise(r => rejSrv.listen(0, '127.0.0.1', r));
+    try {
+      const rej = await pf.testProxy('http://127.0.0.1:' + rejSrv.address().port);
+      assert.strictEqual(rej.category, 'tunnel-rejected');
+      assert.strictEqual(rej.verdict, '隧道被拒');
+    } finally { rejSrv.close(); }
+    // 前后端入口存在
+    const serverSrc3 = require('fs').readFileSync(require('path').join(__dirname, 'server.js'), 'utf8');
+    assert.ok(serverSrc3.includes('/api/settings/proxy-self-test'));
+    const appSrc2 = require('fs').readFileSync(require('path').join(__dirname, 'public', 'app.js'), 'utf8');
+    assert.ok(appSrc2.includes('单独测代理'));
+  });
+
   // 清理自检数据，恢复配置
   db.db.prepare("DELETE FROM organize_records WHERE title_id LIKE '%:99900%'").run();
   strm.removeStrmFiles(testTitle.id);
@@ -1365,4 +1469,5 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
   config.save({ dirCids: savedCids, categoryCids: savedCategoryCids, subtitle: savedSubtitleForPipeline });
 
   console.log('\n全部通过：' + passed + ' 项');
+  process.exit(0); // 残留定时器/连接句柄不阻止自检退出
 })().catch(e => { console.error('自检失败：', e); process.exit(1); });
