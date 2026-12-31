@@ -1,0 +1,123 @@
+'use strict';
+const config = require('./config');
+const logger = require('./logger');
+
+const GENRE_NAMES = {28:'动作',12:'冒险',16:'动画',35:'喜剧',80:'犯罪',99:'纪录片',18:'剧情',10751:'家庭',14:'奇幻',36:'历史',27:'恐怖',10402:'音乐',9648:'悬疑',10749:'爱情',878:'科幻',10770:'电视电影',53:'惊悚',10752:'战争',37:'西部',10759:'动作冒险',10762:'儿童',10763:'新闻',10764:'真人秀',10765:'科幻奇幻',10766:'肥皂剧',10767:'脱口秀',10768:'战争政治'};
+const imgBase = () => (config.get().tmdbImageBase || 'https://image.tmdb.org/t/p').replace(/\/$/, '');
+
+async function tmdbGet(pathname, params = {}) {
+  const cfg = config.get();
+  if (!cfg.tmdbApiKey && !cfg.tmdbReadToken) throw Object.assign(new Error('未配置 TMDB Key'), { code: 'NO_TMDB_KEY' });
+  const u = new URL((cfg.tmdbApiBase || 'https://api.tmdb.org/3').replace(/\/$/, '') + pathname);
+  u.searchParams.set('language', cfg.tmdbLanguage || 'zh-CN');
+  if (cfg.tmdbRegion) u.searchParams.set('region', cfg.tmdbRegion);
+  for (const [k, v] of Object.entries(params)) if (v != null) u.searchParams.set(k, String(v));
+  const headers = { Accept: 'application/json' };
+  if (cfg.tmdbReadToken) headers.Authorization = 'Bearer ' + cfg.tmdbReadToken;
+  else if (cfg.tmdbAuthMode === 'v4') headers.Authorization = 'Bearer ' + cfg.tmdbApiKey;
+  else u.searchParams.set('api_key', cfg.tmdbApiKey);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), Math.max(3, cfg.tmdbTimeoutSec || 15) * 1000);
+    try {
+      const r = await fetch(u, { headers, signal: ctl.signal });
+      if (!r.ok) {
+        if ((r.status === 429 || r.status >= 500) && attempt === 0) {
+          logger.warn('tmdb', 'TMDB HTTP ' + r.status + '，重试一次：' + pathname);
+          await new Promise(res => setTimeout(res, 800));
+          continue;
+        }
+        logger.warn('tmdb', 'TMDB 请求失败 HTTP ' + r.status + '：' + pathname);
+        throw Object.assign(new Error('TMDB 请求失败 HTTP ' + r.status), { code: 'TMDB_HTTP', status: r.status });
+      }
+      return await r.json();
+    } catch (e) {
+      if (e.code === 'TMDB_HTTP') throw e;
+      if (attempt === 0) { await new Promise(res => setTimeout(res, 800)); continue; }
+      throw Object.assign(new Error(e.name === 'AbortError' ? 'TMDB 请求超时' : 'TMDB 网络请求失败：' + e.message), { code: 'TMDB_NETWORK' });
+    } finally { clearTimeout(timer); }
+  }
+}
+
+function normalize(item, forceType) {
+  const mediaType = forceType || item.media_type;
+  if (mediaType !== 'movie' && mediaType !== 'tv') return null;
+  const date = item.release_date || item.first_air_date || '';
+  return {
+    id: mediaType + ':' + item.id,
+    tmdbId: item.id,
+    mediaType,
+    title: item.title || item.name || '',
+    originalTitle: item.original_title || item.original_name || '',
+    year: date ? Number(date.slice(0, 4)) || null : null,
+    poster: item.poster_path ? imgBase() + '/w500' + item.poster_path : null,
+    backdrop: item.backdrop_path ? imgBase() + '/w1280' + item.backdrop_path : null,
+    overview: item.overview || '',
+    rating: Math.round((item.vote_average || 0) * 10) / 10,
+    genres: (item.genres && item.genres.length ? item.genres : (item.genre_ids || []).map(id => ({ id, name: GENRE_NAMES[id] || '' })))
+      .filter(g => g.name).map(g => ({ id: g.id, name: g.name })),
+    extra: {
+      genreIds: item.genre_ids || (item.genres || []).map(g => g.id),
+      originalLanguage: item.original_language || '',
+      popularity: item.popularity || 0,
+      adult: !!item.adult, voteCount: item.vote_count || 0
+    }
+  };
+}
+
+const adultOk = x => !config.get().adultFilter || !(x.extra && x.extra.adult);
+async function trending() {
+  const j = await tmdbGet('/trending/all/week');
+  return (j.results || []).map(x => normalize(x)).filter(Boolean).filter(x => x.poster).filter(adultOk);
+}
+
+async function trendingByType(mediaType) {
+  const j = await tmdbGet('/trending/' + mediaType + '/week');
+  return (j.results || []).map(x => normalize(x, mediaType)).filter(Boolean).filter(x => x.poster).filter(adultOk);
+}
+
+async function search(q) {
+  const j = await tmdbGet('/search/multi', { query: q, include_adult: config.get().adultFilter ? 'false' : 'true', page: 1 });
+  return (j.results || []).map(x => normalize(x)).filter(Boolean).filter(adultOk)
+    .sort((a, b) => (b.extra.popularity || 0) - (a.extra.popularity || 0));
+}
+
+async function detail(mediaType, tmdbId) {
+  const j = await tmdbGet('/' + mediaType + '/' + tmdbId, { append_to_response: 'credits,external_ids' });
+  const t = normalize(j, mediaType);
+  if (!t) return null;
+  t.extra.runtime = j.runtime || (j.episode_run_time && j.episode_run_time[0]) || null;
+  t.extra.status = j.status || '';
+  t.extra.numberOfSeasons = j.number_of_seasons || null;
+  t.extra.numberOfEpisodes = j.number_of_episodes || null;
+  t.seasons = (j.seasons || []).filter(s => s.season_number > 0).map(s => ({
+    season: s.season_number, episodes: s.episode_count, name: s.name, airDate: s.air_date || '',
+    poster: s.poster_path ? imgBase() + '/w500' + s.poster_path : null, overview: s.overview || ''
+  }));
+  // NFO 元数据：imdb id / 演职（本地库 extra 里保存，生成 NFO 时优先用）
+  t.extra.imdbId = (j.external_ids && j.external_ids.imdb_id) || j.imdb_id || '';
+  t.extra.tagline = j.tagline || '';
+  t.extra.releaseDate = j.release_date || j.first_air_date || '';
+  const credits = j.credits || {};
+  t.extra.cast = (credits.cast || []).slice(0, 20).map(c => ({ name: c.name, role: c.character || '' }));
+  t.extra.directors = (credits.crew || []).filter(c => c.job === 'Director').map(c => c.name);
+  t.extra.creators = (j.created_by || []).map(c => c.name);
+  t.extra.countries = (j.production_countries || j.origin_country || []).map(c => c.name || c).filter(Boolean);
+  t.extra.studios = (j.production_companies || []).map(c => c.name).filter(Boolean).slice(0, 5);
+  return t;
+}
+
+/** 剧集某一季详情：season 海报 + 每集标题/简介/播出日期（NFO 用） */
+async function seasonDetail(tmdbId, season) {
+  const j = await tmdbGet('/tv/' + tmdbId + '/season/' + season);
+  return {
+    season: j.season_number, name: j.name || '', overview: j.overview || '',
+    poster: j.poster_path ? imgBase() + '/w500' + j.poster_path : null,
+    episodes: (j.episodes || []).map(e => ({
+      episode: e.episode_number, name: e.name || '', overview: e.overview || '',
+      airDate: e.air_date || '', rating: Math.round((e.vote_average || 0) * 10) / 10, runtime: e.runtime || null
+    }))
+  };
+}
+
+module.exports = { trending, trendingByType, search, detail, seasonDetail, normalize, imgBase };
