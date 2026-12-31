@@ -42,8 +42,8 @@
   },
   {
    "name": "pipeline.js",
-   "size": 52529,
-   "sha256": "89a3d166aa1e943bf4f75d25f493eeb76707cf24fe09ba5fe06b087b2a25c081"
+   "size": 54137,
+   "sha256": "d937d012e644844025fa74fe3dd7d330d70cb228cdafb38b577423f55424053d"
   },
   {
    "name": "quality.js",
@@ -62,8 +62,8 @@
   },
   {
    "name": "strm.js",
-   "size": 4658,
-   "sha256": "0b1c0b7d572b788aa203cb1b9e18b03e37efc139df9e54950c8b755bd679f0d6"
+   "size": 5042,
+   "sha256": "cb27046f2e2672744bfffaebde5a0bd3b2adff89c3f75ae0ee5a78fde17447e8"
   },
   {
    "name": "proxy-fetch.js",
@@ -82,8 +82,8 @@
   },
   {
    "name": "paths.js",
-   "size": 1387,
-   "sha256": "35100d0b90babbe3707aee6bb49fa3d1d70b39e3b65d752acc146c986bb9cf5c"
+   "size": 1503,
+   "sha256": "5a437950a1d9abf3cf03df173ff3b3aad662be12c841c4e13a25d329f7ec1ac5"
   },
   {
    "name": "subtitle.js",
