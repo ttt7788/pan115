@@ -1397,7 +1397,7 @@ async function renderSettings() {
     document.getElementById('proxy-self-test').addEventListener('click', async (ev) => {
       const btn = ev.currentTarget; btn.disabled = true;
       const out = document.getElementById('proxy-self-test-result');
-      out.textContent = '正在单独测试代理（端口 + 握手）…';
+      out.textContent = '正在单独测试代理（端口 + 分阶段握手 + TLS/HTTP，TMDB 与 t.me 分别测，最长约 1 分钟）…';
       try {
         const r = await api('/api/settings/proxy-self-test', postJson({ proxy: val('set-proxy') }));
         out.textContent = '结论：' + r.verdict + (r.proxy ? '（' + r.proxy + '）' : '')
