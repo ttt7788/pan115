@@ -6,6 +6,7 @@
 const config = require('./config');
 const quality = require('./quality');
 const logger = require('./logger');
+const { proxyFetch } = require('./proxy-fetch');
 
 async function readTextCapped(r, maxBytes) {
   if (!r.body || typeof r.body.getReader !== 'function') return (await r.text()).slice(0, maxBytes);
@@ -168,11 +169,11 @@ const url = 'https://t.me/s/' + encodeURIComponent(channel) + '?q=' + encodeURIC
 const ctl = new AbortController();
 const timer = setTimeout(() => ctl.abort(), timeoutMs);
 try {
-const r = await fetch(url, { headers: { 'User-Agent': UA, 'Accept-Language': 'zh-CN,zh;q=0.9'}, signal: ctl.signal});
+const r = await proxyFetch(url, { headers: { 'User-Agent': UA, 'Accept-Language': 'zh-CN,zh;q=0.9'}, signal: ctl.signal});
 if (!r.ok) { logger.warn('search', 'TG 频道搜索失败（' + channel + '）：HTTP ' + r.status); return []; }
 const html = await readTextCapped(r, 8 * 1024 * 1024);
 return parseChannelHtml(html);
-} catch (e) { logger.warn('search', 'TG 频道搜索失败（' + channel + '）：' + (e.name === 'AbortError' ? '超时' : e.message)); return [];} finally { clearTimeout(timer);}
+} catch (e) { logger.warn('search', 'TG 频道搜索失败（' + channel + '）：' + (e.name === 'AbortError' ? '连接超时，本地网络可能连不上 TG，可在设置→网络通知填写代理地址（如 http://127.0.0.1:7890）' : e.message)); return [];} finally { clearTimeout(timer);}
 }
 
 /** PanSou API（可选）：POST {kw} → 按其公开接口形状宽容解析 */
@@ -182,7 +183,7 @@ if (!cfg.pansouEnabled || !cfg.pansouApiUrl) return [];
 const ctl = new AbortController();
 const timer = setTimeout(() => ctl.abort(), Math.max(3, cfg.searchTimeoutSec || 15) * 1000);
 try {
-const r = await fetch(cfg.pansouApiUrl.replace(/\/$/, '') + '/api/search', {
+const r = await proxyFetch(cfg.pansouApiUrl.replace(/\/$/, '') + '/api/search', {
 method: 'POST', headers: { 'Content-Type': 'application/json'},
 body: JSON.stringify({ kw: keyword}), signal: ctl.signal
 });
@@ -210,7 +211,7 @@ summary: q.summary, cam: q.cam, source: '盘搜'
 });
 }
 return rows;
-} catch (e) { logger.warn('search', 'PanSou 搜索失败：' + (e.name === 'AbortError' ? '超时' : e.message)); return [];} finally { clearTimeout(timer);}
+} catch (e) { logger.warn('search', 'PanSou 搜索失败：' + (e.name === 'AbortError' ? '连接超时，请检查盘搜服务地址与代理设置' : e.message)); return [];} finally { clearTimeout(timer);}
 }
 
 /** 只保留 115 资源（后端过滤，其它网盘不下发、不入库） */
