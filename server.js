@@ -242,21 +242,23 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store' });
       return res.end(buf);
     }
+    if (pathname === '/api/update/status' && req.method === 'GET') {
+      if (!authed) return sendJson(res, 401, { error: '请先登录' });
+      return sendJson(res, 200, codeUpdate.getUpdateStatus());
+    }
     if (pathname === '/api/update/pull' && req.method === 'POST') {
       if (!authed) return sendJson(res, 401, { error: '请先登录' });
-      try {
-        const c = config.get();
-        const r = await codeUpdate.pullUpdate(c.updateSource, updateKey());
-        // 有文件变化才自动重启；先把结果发回前端，再延迟重启
-        const decision = codeUpdate.decideRestart(r.updated);
-        r.restarting = !!decision.restart;
-        sendJson(res, 200, r);
-        if (decision.restart) codeUpdate.scheduleRestart(r.updated);
-        return;
-      } catch (e) {
-        logger.warn('update', '一键更新失败：' + e.message);
-        return sendJson(res, 502, { error: e.message });
-      }
+      // 后台执行并立即返回状态，前端轮询 /api/update/status 显示进度；进行中重复点击返回当前状态
+      const c = config.get();
+      const status = codeUpdate.startUpdate(c.updateSource, updateKey(), {
+        onDone: r => {
+          const decision = codeUpdate.decideRestart(r.updated);
+          if (decision.restart) codeUpdate.scheduleRestart(r.updated);
+          return !!decision.restart;
+        },
+        onError: e => logger.warn('update', '一键更新失败：' + e.message)
+      });
+      return sendJson(res, 200, status);
     }
 
     if (pathname === '/api/me') return sendJson(res, 200, { authed });
