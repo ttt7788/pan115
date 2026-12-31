@@ -383,7 +383,10 @@ function validatePatch(p) {
     if (p.strm.outputDir !== undefined && (!String(p.strm.outputDir).trim() || String(p.strm.outputDir).includes('..') || path.isAbsolute(String(p.strm.outputDir)))) return 'STRM 输出目录须为项目内相对路径';
   }
   if (p.network) {
-    if (p.network.proxy && !isUrl(p.network.proxy)) return 'HTTP 代理地址必须是 http(s) URL，如 http://127.0.0.1:7890';
+    if (p.network.proxy && String(p.network.proxy).trim().toLowerCase() !== 'env'
+      && !/^(https?|socks5h?):\/\/[^\s]+$/i.test(String(p.network.proxy).trim())) {
+      return '代理地址必须是 http:// 或 socks5:// 地址，如 http://127.0.0.1:7890、socks5://127.0.0.1:10808（留空自动用环境变量）';
+    }
   }
   if (p.subtitle) {
     const sb = p.subtitle;
