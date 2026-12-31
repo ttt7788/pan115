@@ -67,8 +67,8 @@
   },
   {
    "name": "proxy-fetch.js",
-   "size": 37758,
-   "sha256": "62a564ef94f37a4291a2d3458cc7ed95ffd2acb210c54d696006fdb471db9cd4"
+   "size": 39275,
+   "sha256": "5d29f674300cb2677f29b7ac6e5ea60a4c70c6e20eabb995818186db622dc5b9"
   },
   {
    "name": "offline.js",
@@ -108,7 +108,7 @@
   {
    "name": "public/index.html",
    "size": 5466,
-   "sha256": "138d07aacbf42250fcfbb3ffb3492f7c5794a1ad25835e0a03c69b72cd5f0c1a"
+   "sha256": "bbfde0856813d72bc9eaeec87f3f12d041937fe070fa9007cff601bd992c6803"
   },
   {
    "name": "public/vendor/artplayer.js",
