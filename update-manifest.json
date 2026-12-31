@@ -2,13 +2,13 @@
  "files": [
   {
    "name": "server.js",
-   "size": 37304,
-   "sha256": "17e36bfb303b5b153492e1009a99edbde92c62904eba36842aa969eeb7a55337"
+   "size": 40128,
+   "sha256": "4a4406b99d948e1a708ec9d3353e65eb65c5053c65d7d83cc81f46a0c187538d"
   },
   {
    "name": "config.js",
-   "size": 28189,
-   "sha256": "81ddcda6b35d55bf9112e3b13fb90181ea0f49547ada80f24b9562ef16c5acdc"
+   "size": 28261,
+   "sha256": "d739a2d352fc672d04534ee05cdf48c46a907cf347478bd0440f1f01a3467aaf"
   },
   {
    "name": "db.js",
@@ -22,13 +22,13 @@
   },
   {
    "name": "metadata.js",
-   "size": 13498,
-   "sha256": "f8ca83ae51661105846c2fc304db905b1859ed8b19d34389f599b41d71845ca2"
+   "size": 13552,
+   "sha256": "8b8a244278c6b15d45d46d284031b62962b8d6660d33b837b4ac5b36e10d7b0b"
   },
   {
    "name": "notify.js",
-   "size": 947,
-   "sha256": "686f1e90f942bd7f53720696c7925f5c01700d40c5a74e8cc0e6230f2c5f6cb1"
+   "size": 1001,
+   "sha256": "8219bde1df39177b79103b9453d83b2e5a2c52a688a0c5f144ead431e6e73ec4"
   },
   {
    "name": "organize.js",
@@ -57,13 +57,18 @@
   },
   {
    "name": "search.js",
-   "size": 12858,
-   "sha256": "27944eef45bb6327942895af905e837056b11a7b49b4cb1a43f1cb90f4ba437d"
+   "size": 13086,
+   "sha256": "36dbc2abec730a225bbfffbfb3884eac887f71a9e0337f381dcf2ca0243514d4"
   },
   {
    "name": "strm.js",
    "size": 4740,
    "sha256": "1154d7b9fdedae55b1eb3eea6a8149b8d22c2d9c7b8b82be5b85b52b82950a14"
+  },
+  {
+   "name": "proxy-fetch.js",
+   "size": 15758,
+   "sha256": "45a648d82c67cd4b2fcbf0ba8279b749a4085a9f74dbf1973a763062e0686412"
   },
   {
    "name": "offline.js",
@@ -77,23 +82,23 @@
   },
   {
    "name": "subtitle.js",
-   "size": 62421,
-   "sha256": "51f2c0be5ccb96303405d4737baf7354869958224b8bd6fa3e202befb660d06f"
+   "size": 62475,
+   "sha256": "98284fc79a2dbedda7705637b29476f2a3b394ccd0407ae238f19b3230dfcb5a"
   },
   {
    "name": "tmdb.js",
-   "size": 6757,
-   "sha256": "964cc2c349433b9f6bdd84b957fb9d7f58f6de1a3612c883d81ac9c1e4846ac9"
+   "size": 6811,
+   "sha256": "41399c7ce80009955299edb8a1abb4a6a7c45fc88b9670c2b0d47d4d83c8b343"
   },
   {
    "name": "update.js",
-   "size": 5502,
-   "sha256": "9bcc18a07f6176ec07317673b83c0fc93a4a98fe3819d366ef032ef0fee46dba"
+   "size": 5520,
+   "sha256": "3b5a3c70b227e25b35847722071faa1c07599e3e0b9b1d933f4f36f3c10da01a"
   },
   {
    "name": "public/app.js",
-   "size": 91410,
-   "sha256": "d7391ad4632ff958f4662de1af8236c45a5bf18dd915ba2384136e2360d6136b"
+   "size": 92674,
+   "sha256": "ba23ab9d072793ddb2ed34d8a97807a87986dae789b869090d64abdd459e63c2"
   },
   {
    "name": "public/style.css",
@@ -103,7 +108,7 @@
   {
    "name": "public/index.html",
    "size": 5466,
-   "sha256": "15e6e7a12cddbfd0031c73d70c6d88b6fc126095d09a405165a5c735bb69b4bf"
+   "sha256": "9e04ea560abd7b8e820731409c632f0ee7a82f3cea8e1db4efd31e600242143e"
   },
   {
    "name": "public/vendor/artplayer.js",
