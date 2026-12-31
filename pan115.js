@@ -496,6 +496,7 @@ function offlineTaskDone(t) { return !!t && (t.status === 2 || t.percent >= 100)
 function offlineTaskFailed(t) { return !!t && (t.status === -1 || t.status === 3); }
 
 module.exports = {
+  UA,
   listDir, listRecursive, mkdir, ensureDir, ensurePath, move, renameMany,
   getFileInfo, downloadUrl, shareInfo, shareList, shareReceive, me, checkAccount, normEntry, DEAD_ERRNOS, AUTH_ERRNOS,
   offlineAddTask, offlineTaskList, offlineSpace, parseOfflineSpace, buildOfflineAddForm, parseOfflineTaskList, offlineTaskDone, offlineTaskFailed, offlineErrorText,
