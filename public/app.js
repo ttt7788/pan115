@@ -38,6 +38,12 @@ async function copyText(text, okMsg) {
 }
 const postJson = body => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
 const loading = text => '<div class="loading"><div class="spinner"></div>' + esc(text || '加载中…') + '</div>';
+const searchLoading = () => `<div class="search-loading">
+  <div class="radar"><span class="radar-ring"></span><span class="radar-ring r2"></span><span class="radar-ring r3"></span><span class="radar-dot"></span></div>
+  <div class="search-loading-title">正在努力查找中<span class="dots"><i>.</i><i>.</i><i>.</i></span></div>
+  <div class="search-loading-sub"><span>正在查找网盘资源</span><span>正在比对画质</span><span>正在整理结果</span></div>
+  <div class="skeleton-rows"><div class="skeleton-row"></div><div class="skeleton-row"></div><div class="skeleton-row"></div></div>
+</div>`;
 
 /* ---------------- ArtPlayer 网页播放（MIT，public/vendor） ---------------- */
 let artPlayer = null;
@@ -412,8 +418,8 @@ async function renderDetail(mediaType, tmdbId) {
       </div>
     </section>
     ${authed && detailStrm.length ? `<h2 class="section-title">已入库 · 在线播放</h2><div class="strm-list detail-strm">${detailStrm.map(f => `<div class="strm-line" title="${esc(f.relPath || '')}"><span>${esc((f.season != null && f.episode != null ? 'S' + String(f.season).padStart(2, '0') + 'E' + String(f.episode).padStart(2, '0') + ' · ' : '') + (f.fileName || f.relPath || ''))}</span><button class="ghost-btn detail-play" data-id="${f.id}" type="button">▶ 播放</button></div>`).join('')}</div>` : ''}
-    <h2 class="section-title">115 资源（TG + 盘搜）</h2>
-    <div id="resources">${authed ? loading('正在搜索资源…') : '<div class="empty locked">🔒 资源列表、转存与订阅属于后台功能，登录后可见。</div>'}</div>`;
+    <h2 class="section-title">网盘资源</h2>
+    <div id="resources">${authed ? searchLoading() : '<div class="empty locked">🔒 资源列表、转存与订阅属于后台功能，登录后可见。</div>'}</div>`;
 
   async function doSubscribe(resourceId, btn, resourceIds) {
     btn.disabled = true;
@@ -446,7 +452,7 @@ async function renderDetail(mediaType, tmdbId) {
     const box = document.getElementById('resources');
     const magnets = data.magnets || [];
     if (!data.total && !magnets.length) {
-      box.innerHTML = '<div class="empty">暂时没搜到 115 资源。可以先订阅，之后资源补充进来会自动处理。</div>';
+      box.innerHTML = '<div class="empty">暂时没搜到网盘资源。可以先订阅，之后资源补充进来会自动处理。</div>';
       return;
     }
     const epTag = e => 'E' + String(e).padStart(2, '0');
@@ -518,7 +524,7 @@ async function renderDetail(mediaType, tmdbId) {
         </div>`;
     box.innerHTML = (data.total
       ? '<div class="res-list">' + (groups ? groups.map(groupCard).join('') : data.items.map(r => itemRow(r)).join('')) + '</div>'
-      : '<div class="empty">暂时没搜到 115 资源，下面有磁力可以推送离线下载。</div>')
+      : '<div class="empty">暂时没搜到网盘资源，下面有磁力可以推送离线下载。</div>')
       + (magnets.length
         ? '<h2 class="section-title">磁力资源</h2><div class="res-list">' + magnets.map(magnetRow).join('') + '</div>'
         : '');
