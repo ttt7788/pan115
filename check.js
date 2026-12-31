@@ -192,7 +192,7 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(strms[0].relPath.includes('[tmdb=999001]'));
     const fs = require('fs'); const path = require('path');
     const content = fs.readFileSync(path.join(strm.STRM_ROOT, strms[0].relPath), 'utf8');
-    assert.ok(content.includes('/play/' + strms[0].id + '?k=' + strms[0].playKey), 'STRM 内容应为 302 反代地址');
+    assert.ok(new RegExp('/play/' + strms[0].id + '\\.[a-z0-9]+\\?k=' + strms[0].playKey).test(content), 'STRM 内容应为带扩展名的 302 反代地址：' + content);
     assert.strictEqual(strms[0].pickcode, 'pick-fresh', '落位后应刷新 pickcode');
     db.deleteSubscription(sub.id);
   });
@@ -652,6 +652,39 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.strictEqual(paths.defaultStrmDir({}), '');
   });
 
+  ok('STRM 播放地址带原扩展名 + 重写全部存量', () => {
+    const fs = require('fs'); const path = require('path');
+    assert.strictEqual(strm.extOf('片.2026.2160p.WEB-DL.H.265.mkv'), 'mkv');
+    assert.strictEqual(strm.extOf('片.MP4'), 'mp4');
+    assert.strictEqual(strm.extOf('无扩展名'), 'mkv');
+    assert.strictEqual(strm.playPath(7, 'a.mkv', 'k1'), '/play/7.mkv?k=k1');
+    // server /play 解析兼容带/不带扩展名
+    const srv = fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8');
+    assert.ok(srv.includes('idMatch'), '/play 应解析带扩展名的 id');
+    const app = fs.readFileSync(path.join(__dirname, 'public/app.js'), 'utf8');
+    assert.ok(app.includes('重写全部 STRM 地址') && app.includes('/api/settings/strm/rewrite'));
+    // 重写：临时标题一条记录，旧格式内容被新地址覆盖
+    const t = { id: 'movie:999099', tmdbId: 999099, mediaType: 'movie', title: '重写测试片', year: 2026 };
+    db.upsertTitle(t);
+    strm.removeStrmFiles(t.id);
+    const relPath = '电影/重写测试片-2026/重写测试片.2026.strm';
+    const id = db.addStrmFile({ titleId: t.id, fileId: 'fid-rw', pickcode: 'pk', fileName: '重写测试片.2026.mkv', relPath, playKey: 'rwkey', season: 0, episode: 0 });
+    const abs = path.join(strm.strmRoot(), relPath);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, 'http://127.0.0.1:3200/play/' + id + '?k=rwkey\n');
+    const savedBase = config.get().publicBaseUrl;
+    config.save({ publicBaseUrl: 'http://192.168.1.10:3200' });
+    try {
+      const r = strm.rewriteAllStrm('http://127.0.0.1:3200');
+      assert.ok(r.total >= 1 && r.ok >= 1 && r.base === 'http://192.168.1.10:3200');
+      assert.strictEqual(fs.readFileSync(abs, 'utf8').trim(),
+        'http://192.168.1.10:3200/play/' + id + '.mkv?k=rwkey');
+    } finally {
+      config.save({ publicBaseUrl: savedBase });
+      strm.removeStrmFiles(t.id);
+    }
+  });
+
   console.log('字幕（命名/季集匹配/解压/降级）');
   ok('字幕命名与语言识别', () => {
     assert.strictEqual(subtitle.subtitleFileName('a/b/片.2024.strm', 'srt', { language: 'chs' }), '片.2024.chs.srt');
@@ -983,7 +1016,7 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
       fs.writeFileSync(path.join(dir, '测试片.S01E01.cht.ass'), '[Script Info]\n');
       fs.writeFileSync(path.join(dir, '别的片.chs.srt'), 'x');
       const pub = strm.publicStrmFile({ id: 42, fileName: '测试片.S01E01.mkv', relPath: 'check-player/测试片.S01E01.strm', playKey: 'testkey', season: 1, episode: 1 });
-      assert.strictEqual(pub.playUrl, '/play/42?k=testkey');
+      assert.strictEqual(pub.playUrl, '/play/42.mkv?k=testkey');
       assert.deepStrictEqual(pub.subtitle, { url: '/api/strm-subtitle?id=42&name=' + encodeURIComponent('测试片.S01E01.chs.srt'), type: 'srt', name: '测试片.S01E01.chs.srt' });
       assert.strictEqual(pub.subtitles.length, 2, '多字幕全部列出');
       assert.deepStrictEqual(pub.subtitles.map(x => x.type), ['srt', 'ass']);
