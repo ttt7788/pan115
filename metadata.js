@@ -11,6 +11,7 @@ const config = require('./config');
 const db = require('./db');
 const tmdb = require('./tmdb');
 const logger = require('./logger');
+const { proxyFetch } = require('./proxy-fetch');
 const subtitle = require('./subtitle');
 const strm = require('./strm');
 
@@ -100,7 +101,7 @@ async function downloadImage(url, absPath, force) {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), 20000);
   try {
-    const r = await fetch(url, { signal: ctl.signal });
+    const r = await proxyFetch(url, { signal: ctl.signal });
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const buf = Buffer.from(await r.arrayBuffer());
     if (buf.length > 12 * 1024 * 1024) throw new Error('图片过大');
