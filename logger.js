@@ -12,7 +12,7 @@ const LEVELS = { debug: 10, info: 20, warn: 30, error: 40 };
 const LEVEL_LABELS = { debug: '调试', info: '信息', warn: '警告', error: '错误' };
 const MODULES = {
   system: '系统', search: '搜索', transfer: '转存', organize: '整理', wash: '洗版',
-  strm: 'STRM', subtitle: '字幕', metadata: '海报/NFO', pan115: '115', tmdb: 'TMDB', update: '更新'
+  strm: 'STRM', subscription: '订阅', subtitle: '字幕', metadata: '海报/NFO', pan115: '115', tmdb: 'TMDB', update: '更新'
 };
 const RING_MAX = 3000;
 
