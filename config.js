@@ -193,7 +193,13 @@ function mergeDefaults(raw) {
     organize: { ...d.organize, ...(raw.organize || {}) },
     wash: normalizeWash(raw.wash),
     pan115ManualStatus: { ...d.pan115ManualStatus, ...(raw.pan115ManualStatus || {}) },
-    strm: { ...d.strm, ...(raw.strm || {}) },
+    strm: (() => {
+      const strm = { ...d.strm, ...(raw.strm || {}) };
+      // 飞牛授权文件夹/共享目录作为默认 STRM 输出（用户未自定义时）
+      const envDir = require('./paths').defaultStrmDir();
+      if (envDir && (!raw.strm || !raw.strm.outputDir || raw.strm.outputDir === 'strm')) strm.outputDir = envDir;
+      return strm;
+    })(),
     subtitle: {
       ...d.subtitle, ...(raw.subtitle || {}),
       assrt: { ...d.subtitle.assrt, ...((raw.subtitle || {}).assrt || {}) },
