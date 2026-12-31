@@ -455,8 +455,10 @@ const server = http.createServer(async (req, res) => {
     }
     const delMatch = /^\/api\/subscriptions\/(\d+)$/.exec(pathname);
     if (delMatch && req.method === 'DELETE') {
-      db.deleteSubscription(Number(delMatch[1]));
-      return sendJson(res, 200, { ok: true });
+      const body = await readBody(req).catch(() => ({}));
+      const deleteFiles = body.deleteFiles === true || u.searchParams.get('deleteFiles') === '1';
+      const result = await pipeline.cancelSubscription(Number(delMatch[1]), { deleteFiles });
+      return sendJson(res, 200, result);
     }
 
     const reviewMatch = /^\/api\/subscriptions\/(\d+)\/review\/(approve|skip)$/.exec(pathname);
