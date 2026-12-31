@@ -164,16 +164,32 @@ source
 return out;
 }
 
-async function fetchChannelSearch(channel, keyword, timeoutMs = 15000) {
+const TG_CHANNEL_TIMEOUT_MS = 25000;
+async function fetchChannelSearch(channel, keyword, timeoutMs = TG_CHANNEL_TIMEOUT_MS, fetchImpl = proxyFetch) {
 const url = 'https://t.me/s/' + encodeURIComponent(channel) + '?q=' + encodeURIComponent(keyword);
+let lastReason = '';
+for (let attempt = 1; attempt <= 2; attempt++) {
 const ctl = new AbortController();
 const timer = setTimeout(() => ctl.abort(), timeoutMs);
 try {
-const r = await proxyFetch(url, { headers: { 'User-Agent': UA, 'Accept-Language': 'zh-CN,zh;q=0.9'}, signal: ctl.signal});
-if (!r.ok) { logger.warn('search', 'TG 频道搜索失败（' + channel + '）：HTTP ' + r.status); return []; }
+const r = await fetchImpl(url, { headers: { 'User-Agent': UA, 'Accept-Language': 'zh-CN,zh;q=0.9'}, signal: ctl.signal});
+if (!r.ok) {
+lastReason = 'HTTP ' + r.status;
+logger.warn('search', 'TG 频道搜索失败（' + channel + '，域名 t.me，第 ' + attempt + '/2 次）：' + lastReason);
+if (r.status < 500) return [];
+continue;
+}
 const html = await readTextCapped(r, 8 * 1024 * 1024);
 return parseChannelHtml(html);
-} catch (e) { logger.warn('search', 'TG 频道搜索失败（' + channel + '）：' + (e.name === 'AbortError' ? '连接超时，本地网络可能连不上 TG，可在设置→网络通知填写代理地址（如 http://127.0.0.1:7890）' : e.message)); return [];} finally { clearTimeout(timer);}
+} catch (e) {
+lastReason = e.name === 'AbortError'
+? '连接超时（' + Math.round(timeoutMs / 1000) + ' 秒），代理规则可能让 t.me 直连/被拦截，请在代理软件把 t.me、telegram.org 设为走代理'
+: e.message;
+logger.warn('search', 'TG 频道搜索失败（' + channel + '，域名 t.me，第 ' + attempt + '/2 次）：' + lastReason);
+} finally { clearTimeout(timer);}
+if (attempt === 1) await new Promise(r => setTimeout(r, 1000));
+}
+return [];
 }
 
 /** PanSou API（可选）：POST {kw} → 按其公开接口形状宽容解析 */
@@ -244,7 +260,7 @@ const tgNames = (cfg.tgChannels || []).filter(c => c && c.enabled !== false).map
 const channels = [...new Set([...tgNames, ...(cfg.pansouEnabled ? (cfg.pansouChannels || []) : [])])].filter(Boolean);
 const titleKey = normalizeForMatch(title);
 const jobs = channels.map(async ch => {
-const msgs = await fetchChannelSearch(ch, keyword, Math.max(3, cfg.searchTimeoutSec || 15) * 1000);
+const msgs = await fetchChannelSearch(ch, keyword, Math.max(TG_CHANNEL_TIMEOUT_MS, (cfg.searchTimeoutSec || 15) * 1000));
 const out = [];
 for (const msg of msgs) {
 const head = msg.text.split('\n').slice(0, 2).join('\n');
@@ -280,5 +296,5 @@ return { resources: result, magnets };
 
 module.exports = {
 parseChannelHtml, classifyUrl, extractReceiveCode, qualityOf, sizeOf,
-resourcesFromMessage, dedupeAndSort, only115, searchResources, sizeToMB, magnetHash, magnetName, isMagnet, PAN_LABEL, PAN_PRIORITY
+resourcesFromMessage, dedupeAndSort, only115, searchResources, sizeToMB, magnetHash, magnetName, isMagnet, PAN_LABEL, PAN_PRIORITY, fetchChannelSearch, TG_CHANNEL_TIMEOUT_MS
 };
