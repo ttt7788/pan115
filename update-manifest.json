@@ -1,6 +1,13 @@
 {
-  "version": "1.3.0",
+  "version": "1.3.1",
   "changelog": [
+    {
+      "version": "1.3.1",
+      "items": [
+        "修复设置页打开空白报错（更新页内容误放位置），设置各页恢复正常",
+        "侧边栏新增「更新」入口，设置页异常时也能一键更新"
+      ]
+    },
     {
       "version": "1.3.0",
       "items": [
@@ -96,8 +103,8 @@
     },
     {
       "name": "CHANGELOG.md",
-      "size": 454,
-      "sha256": "1dd8b9fa8e4b4da34568bab3f4f5435d8bf78bca0cd87ea56003d4061e5dd6f4"
+      "size": 635,
+      "sha256": "e6cc90ecc4dcbc6cb47d15aafb78e6946b934d81d032e6a0017657b4196c008b"
     },
     {
       "name": "play-proxy.js",
@@ -152,7 +159,7 @@
     {
       "name": "version.js",
       "size": 387,
-      "sha256": "37901e1f41bf31d31131bde5695e1b2d4249689dbe2149cc4a2512933214c870"
+      "sha256": "989c5d5a205f717e04794e4cbb016736c7766d1d3f411e202f8d88ac65c3a370"
     },
     {
       "name": "PLUGIN.md",
@@ -161,8 +168,8 @@
     },
     {
       "name": "public/app.js",
-      "size": 138916,
-      "sha256": "088c6f560567f42f8f65589e71a0ced3a0df36399afb6d9431e28544aa1951bb"
+      "size": 139205,
+      "sha256": "45e6eea3183e01e86b2936a6a8e7c0199e2126810e42597949160012f8af74c7"
     },
     {
       "name": "public/style.css",
@@ -171,8 +178,8 @@
     },
     {
       "name": "public/index.html",
-      "size": 6676,
-      "sha256": "9f68b9756c4b92f68885bb38d24ec5817b87e4311074c69653509b0bcb672b92"
+      "size": 7015,
+      "sha256": "16fd15c40f8d08a6ae262c31f81ed0321411cf724196922cfb5168ca662abb40"
     },
     {
       "name": "public/vendor/artplayer.js",
