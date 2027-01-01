@@ -1938,6 +1938,18 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(upd.FILES.includes('collector.js'), '新模块在更新清单');
   });
 
+  ok('详情页返回按钮：上一页优先、无历史回找片子', () => {
+    const appJs = require('fs').readFileSync(require('path').join(__dirname, 'public/app.js'), 'utf8');
+    const css = require('fs').readFileSync(require('path').join(__dirname, 'public/style.css'), 'utf8');
+    const html = require('fs').readFileSync(require('path').join(__dirname, 'public/index.html'), 'utf8');
+    assert.ok(appJs.includes('detail-back') && appJs.includes('← 返回'), '详情卡片上方有返回按钮');
+    assert.ok(appJs.includes('history.back()'), '优先 history.back 回上一页');
+    assert.ok(appJs.includes("location.hash = '#/find'"), '无站内历史时回找片子');
+    assert.ok(appJs.includes('pendingScrollRestore') && appJs.includes('scrollPositions'), '返回恢复滚动位置');
+    assert.ok(css.includes('.detail-back-row') && css.includes('.detail-back'), '浅色胶囊样式');
+    assert.ok(html.includes('/app.js?v=20270101-1500') && html.includes('/style.css?v=20270101-1500'), '静态版本已更新');
+  });
+
   // 清理自检数据，恢复配置
   db.db.prepare("DELETE FROM organize_records WHERE title_id LIKE '%:99900%'").run();
   strm.removeStrmFiles(testTitle.id);
