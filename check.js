@@ -938,7 +938,7 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.deepStrictEqual(strm.parsePlaySegment('7'), { id: 7, key: '' });
     assert.strictEqual(strm.parsePlaySegment('abc.mkv'), null);
     // server /play 解析兼容带/不带扩展名
-    const srv = fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8');
+    const srv = require('fs').readFileSync(require('path').join(__dirname, 'server.js'), 'utf8');
     assert.ok(srv.includes('parsePlaySegment') && srv.includes("'/d/'"), '/d/ 新格式与 /play/ 旧格式都应解析');
     const app = fs.readFileSync(path.join(__dirname, 'public/app.js'), 'utf8');
     assert.ok(app.includes('重写全部 STRM 地址') && app.includes('/api/settings/strm/rewrite'));
@@ -2630,7 +2630,7 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(appJs.includes("location.hash = '#/find'"), '无站内历史时回找片子');
     assert.ok(appJs.includes('pendingScrollRestore') && appJs.includes('scrollPositions'), '返回恢复滚动位置');
     assert.ok(css.includes('.detail-back-row') && css.includes('.detail-back'), '浅色胶囊样式');
-    assert.ok(html.includes('/app.js?v=20270101-2340') && html.includes('/style.css?v=20270101-2340'), '静态版本已更新');
+    assert.ok(html.includes('/app.js?v=20270101-2350') && html.includes('/style.css?v=20270101-2350'), '静态版本已更新');
   });
 
   ok('详情页资源按渠道分区显示（网盘+磁力，行内不显示来源）', () => {
@@ -3572,6 +3572,26 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.throws(() => pf.resolveProxy('不是代理地址'), /代理地址格式不对/);
     assert.throws(() => pf.bodyToBuffer(new FormData()), /不支持的请求体类型/);
     assert.deepStrictEqual(pan.buildDeleteForm(['1', '1', '2']), { 'fid[0]': '1', 'fid[1]': '2' });
+  });
+
+
+  await okAsync('资源搜索缓存：落库/读取/渠道与磁力、前端上次搜索与重新搜索、设置项', async () => {
+    const tid = 'movie:999001';
+    db.setResourceSearchCache(tid, { '盘搜': 2, '磁力': 1 }, [{ hash: 'abc', magnet: 'magnet:?xt=urn:btih:abc', name: 'x' }]);
+    const row = db.getResourceSearchCache(tid);
+    assert.ok(row && row.searchedAt > 0, '缓存记录搜索时间');
+    assert.strictEqual(row.channels['盘搜'], 2);
+    assert.strictEqual(row.magnets.length, 1, '磁力随缓存保存');
+    db.setResourceSearchCache(tid, { 'Gying 搜索': 3 }, []);
+    assert.strictEqual(db.getResourceSearchCache(tid).channels['Gying 搜索'], 3, '重新搜索更新缓存');
+    db.db.prepare('DELETE FROM resource_search_cache WHERE title_id=?').run(tid);
+    assert.strictEqual(db.getResourceSearchCache(tid), null);
+    const app = require('fs').readFileSync(require('path').join(__dirname, 'public/app.js'), 'utf8');
+    assert.ok(app.includes('上次搜索：') && app.includes('重新搜索') && app.includes("refresh ? '?refresh=1'"), '详情页缓存条与重新搜索');
+    assert.ok(app.includes('set-resource-cache-hours'), '设置页缓存有效期');
+    const srv = require('fs').readFileSync(require('path').join(__dirname, 'server.js'), 'utf8');
+    assert.ok(srv.includes('cacheRow && !refresh') && srv.includes('fromCache'), '接口有缓存不自动搜索');
+    assert.strictEqual(config.get().resourceCacheHours >= 1, true, '默认缓存有效期');
   });
 
   // 清理自检数据，恢复配置
