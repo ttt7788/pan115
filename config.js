@@ -240,10 +240,17 @@ function mergeDefaults(raw) {
   return merged;
 }
 
+let loadError = null; // 非 ENOENT 读取失败：禁止后续 save 覆盖原文件（凭据可能还在里面）
 function load() {
   let text;
   try { text = fs.readFileSync(CONFIG_PATH, 'utf8'); }
-  catch {
+  catch (e) {
+    if (e.code !== 'ENOENT') {
+      // 文件存在但读不了（权限/IO 错误）：不自动生成新配置覆盖，避免把凭据冲掉
+      loadError = e;
+      console.error('config.json 读取失败（' + (e.code || e.message) + '），已使用默认配置且禁止保存覆盖原文件，请修复后重启');
+      return mergeDefaults({});
+    }
     const cfg = mergeDefaults({});
     if (process.env.PAN115_DATA_DIR) {
       cfg.adminPassword = crypto.randomBytes(9).toString('base64url');
@@ -280,14 +287,23 @@ let current = load();
 function get() { return current; }
 function defaults() { return JSON.parse(JSON.stringify(DEFAULTS)); }
 
-function writeConfigAtomic() {
-  const tmp = CONFIG_PATH + '.tmp-' + process.pid;
-  fs.writeFileSync(tmp, JSON.stringify(current, null, 2), { mode: 0o600 });
-  fs.renameSync(tmp, CONFIG_PATH);
+function writeConfigAtomic(cfg) {
+  if (loadError) throw new Error('配置文件读取失败（' + (loadError.code || loadError.message) + '），为防覆盖原凭据已禁止保存，请修复文件权限后重启');
+  const tmp = CONFIG_PATH + '.tmp-' + process.pid + '-' + crypto.randomBytes(4).toString('hex');
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, CONFIG_PATH);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch { /* 忽略 */ }
+    throw e;
+  }
 }
 function save(patch) {
-  current = mergeDefaults(deepMerge(current, patch || {}));
-  writeConfigAtomic();
+  // 空 patch = 不修改（曾因 deepMerge 空对象返回 {} 把全部凭据清空）
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch) || !Object.keys(patch).length) return current;
+  const next = mergeDefaults(deepMerge(current, patch));
+  writeConfigAtomic(next); // 先落盘成功再替换内存，写失败内存保持旧配置
+  current = next;
   return current;
 }
 
@@ -308,8 +324,9 @@ function resetDefaults() {
       subdl: { ...DEFAULTS.subtitle.subdl, apiKey: current.subtitle.subdl.apiKey } },
     network: { ...DEFAULTS.network, tgBotToken: current.network.tgBotToken, tgChatId: current.network.tgChatId }
   };
-  current = mergeDefaults({ ...defaults(), ...keep });
-  writeConfigAtomic();
+  const next = mergeDefaults({ ...defaults(), ...keep });
+  writeConfigAtomic(next);
+  current = next;
   return current;
 }
 
