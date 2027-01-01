@@ -68,6 +68,7 @@ const DEFAULTS = {
   searchMinSizeMB: 0,
   searchExcludeKeywords: [],
   searchPerSourceLimit: 30,
+  resourceCacheHours: 24, // 详情页资源搜索缓存有效期（小时），过期仍先显示缓存并提示可重新搜索
   // 115 网盘
   pan115Cookie: '', // 旧版单 Cookie（兼容保留，视为「手动 Cookie」账号）
   pan115Accounts: [], // [{id, app, label, cookie, userName, createdAt, lastSeenAt, online}] 多端同时在线，自动选在线端
@@ -386,6 +387,7 @@ function validatePatch(p) {
   if (p.searchTimeoutSec !== undefined && !numIn(p.searchTimeoutSec, 3, 120)) return '搜索超时需在 3–120 秒';
   if (p.searchMinSizeMB !== undefined && !numIn(p.searchMinSizeMB, 0, 102400)) return '最小体积过滤需在 0–102400 MB';
   if (p.searchPerSourceLimit !== undefined && !numIn(p.searchPerSourceLimit, 1, 200)) return '每源结果上限需在 1–200';
+  if (p.resourceCacheHours !== undefined && !numIn(p.resourceCacheHours, 1, 720)) return '资源缓存有效期需在 1–720 小时';
   if (p.pansouApiUrl !== undefined && p.pansouApiUrl && !isUrl(p.pansouApiUrl)) return 'PanSou API 地址必须是 http(s) URL';
   if (p.publicBaseUrl !== undefined && p.publicBaseUrl && !isUrl(p.publicBaseUrl)) return '对外访问地址必须是 http(s) URL';
   if (p.updateSource !== undefined && p.updateSource && !isUrl(p.updateSource)) return '更新源地址必须是 http(s) URL';
@@ -561,7 +563,7 @@ function masked() {
     pansouEnabled: c.pansouEnabled, pansouApiUrl: c.pansouApiUrl,
     searchTimeoutSec: c.searchTimeoutSec, searchQualityPreference: c.searchQualityPreference,
     searchMinSizeMB: c.searchMinSizeMB, searchExcludeKeywords: c.searchExcludeKeywords,
-    searchPerSourceLimit: c.searchPerSourceLimit,
+    searchPerSourceLimit: c.searchPerSourceLimit, resourceCacheHours: c.resourceCacheHours,
     pan115Configured: pan115Accounts().length > 0,
     pan115Accounts: orderPan115Accounts(pan115Accounts()).map(a => ({
       id: a.id, app: a.app, label: a.label, userName: a.userName || '',
