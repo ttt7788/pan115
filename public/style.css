@@ -253,6 +253,10 @@ body.admin-mode .section-title{margin-top:6px}
 .seasons{margin-top:17px;color:var(--muted);font-size:14px;line-height:1.9}
 
 /* ---------- 资源列表 ---------- */
+.res-channel{margin-bottom:26px}
+.res-channel-title{display:flex;align-items:center;gap:10px;font-size:16px;font-weight:720;letter-spacing:-.01em;margin:0 0 12px;color:var(--text)}
+.res-channel-title::before{content:"";width:4px;height:17px;border-radius:2px;background:var(--accent)}
+.res-channel-count{font-size:12px;font-weight:600;color:var(--muted);background:var(--accent-soft);border-radius:999px;padding:2px 10px}
 .res-list{display:flex;flex-direction:column;gap:11px}
 .res-item{display:flex;justify-content:space-between;gap:18px;align-items:center;background:var(--surface);
   border:1px solid var(--line-soft);border-radius:16px;padding:16px 20px;box-shadow:var(--shadow-sm);transition:all .18s}
