@@ -2187,7 +2187,7 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(appJs.includes("location.hash = '#/find'"), '无站内历史时回找片子');
     assert.ok(appJs.includes('pendingScrollRestore') && appJs.includes('scrollPositions'), '返回恢复滚动位置');
     assert.ok(css.includes('.detail-back-row') && css.includes('.detail-back'), '浅色胶囊样式');
-    assert.ok(html.includes('/app.js?v=20270101-2010') && html.includes('/style.css?v=20270101-2010'), '静态版本已更新');
+    assert.ok(html.includes('/app.js?v=20270101-2030') && html.includes('/style.css?v=20270101-2030'), '静态版本已更新');
   });
 
   ok('详情页资源按渠道分区显示（网盘+磁力，行内不显示来源）', () => {
@@ -2305,6 +2305,69 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
         '../evil.js': 'x', 'index.js': 'module.exports={activate(){}}'
       })), /不安全路径/);
       await assert.rejects(() => plugins.installFromUrl('http://example.com/x.zip'), /https/);
+    });
+    await okAsync('插件：主程序版本不足提示先更新（安装/启用/在线/未知权限）并写警告日志', async () => {
+      const { APP_VERSION } = require('./version');
+      assert.strictEqual(plugins.APP_VERSION, APP_VERSION, '插件系统读主程序版本常量');
+      assert.ok(/^\d+\.\d+\.\d+$/.test(APP_VERSION), '主程序版本号格式');
+      // 未知权限：友好提示含当前版本与先更新主程序
+      assert.throws(
+        () => plugins.validateManifest({ ...testPluginManifest, permissions: ['action', 'future-perm'] }, null),
+        new RegExp('当前主程序 v' + APP_VERSION.replace(/\./g, '\\.') + '.*请先一键更新主程序')
+      );
+      // 上传安装：minAppVersion 高于主程序 → 拦截、不落盘、警告日志
+      const futureManifest = { ...testPluginManifest, id: 'check-future', name: '未来插件', minAppVersion: '99.0.0' };
+      await assert.rejects(() => plugins.installFromZip(makeZip({
+        'plugin.json': JSON.stringify(futureManifest), 'index.js': 'module.exports={activate(){}}'
+      })), /需要主程序 v99\.0\.0.*请先一键更新主程序，再安装\/更新插件/);
+      assert.ok(!fsMod.existsSync(pathMod.join(plugins.PLUGINS_DIR, 'check-future')), '版本不足不落盘安装');
+      const warnLogs = logger.query({ module: 'plugin', level: 'warn', keyword: '99.0.0', limit: 50 }).list;
+      assert.ok(warnLogs.some(l => l.msg.includes('请先一键更新主程序')), '版本不足写插件模块警告日志');
+      // 启用：已装插件要求版本被抬高后启用被拦截
+      await plugins.installFromZip(makeZip({
+        'plugin.json': JSON.stringify({ ...futureManifest, minAppVersion: APP_VERSION }),
+        'index.js': 'module.exports={activate(){}}'
+      }));
+      const mfPath = pathMod.join(plugins.PLUGINS_DIR, 'check-future', 'plugin.json');
+      const mf = JSON.parse(fsMod.readFileSync(mfPath, 'utf8'));
+      mf.minAppVersion = '99.0.0';
+      fsMod.writeFileSync(mfPath, JSON.stringify(mf));
+      const listedFuture = plugins.list().find(p => p.id === 'check-future');
+      assert.strictEqual(listedFuture.minAppVersion, '99.0.0');
+      assert.strictEqual(listedFuture.appCompatible, false, '列表标注主程序不兼容');
+      await assert.rejects(() => plugins.setEnabled('check-future', true), /请先一键更新主程序/);
+      assert.strictEqual(db.getPluginState('check-future').enabled, false, '版本不足启用被拦截保持禁用');
+      await plugins.uninstall('check-future');
+      // 在线安装：索引 minAppVersion 不足 → 下载前拦截（不拉 zip）
+      const index = { plugins: [
+        { id: 'check-future', name: '未来插件', version: '1.0.0', minAppVersion: '99.0.0',
+          downloadUrl: 'https://raw.githubusercontent.com/ttt7788/pan115/main/plugins-dist/check-future.zip' }
+      ] };
+      let zipFetched = false;
+      const mockFetch = async url => {
+        if (String(url).includes('plugins-index.json')) {
+          return { ok: true, status: 200, headers: { get: () => null }, json: async () => index };
+        }
+        zipFetched = true;
+        return { ok: true, status: 200, headers: { get: () => '0' }, arrayBuffer: async () => new ArrayBuffer(0) };
+      };
+      const online = await plugins.onlineList(mockFetch);
+      assert.strictEqual(online[0].minAppVersion, '99.0.0', '在线索引透传 minAppVersion');
+      assert.strictEqual(online[0].appCompatible, false, '在线列表标注不兼容');
+      assert.strictEqual(online[0].appVersion, APP_VERSION);
+      await assert.rejects(() => plugins.installOnline('check-future', mockFetch), /请先一键更新主程序/);
+      assert.strictEqual(zipFetched, false, '版本不足不下载插件包');
+      // 现有在线索引与插件源码都声明了 minAppVersion，回收站要求含工具插件支持的版本
+      const onlineIndex = JSON.parse(fsMod.readFileSync(pathMod.join(__dirname, 'plugins-index.json'), 'utf8'));
+      assert.ok(onlineIndex.plugins.every(x => /^\d+\.\d+\.\d+$/.test(x.minAppVersion || '')), '在线索引全部声明 minAppVersion');
+      assert.strictEqual(onlineIndex.plugins.find(x => x.id === 'recycle-clean').minAppVersion, '1.1.0', '回收站插件要求 1.1.0');
+      for (const pid of ['gying', 'telegram', 'tencent-docs', 'recycle-clean']) {
+        const srcMf = JSON.parse(fsMod.readFileSync(pathMod.join(__dirname, 'plugins-src', pid, 'plugin.json'), 'utf8'));
+        assert.strictEqual(srcMf.minAppVersion, onlineIndex.plugins.find(x => x.id === pid).minAppVersion, pid + ' 源码与索引 minAppVersion 一致');
+      }
+      const appJs = fsMod.readFileSync(pathMod.join(__dirname, 'public/app.js'), 'utf8');
+      assert.ok(appJs.includes('先更新主程序') && appJs.includes('主程序版本 v'), '前端卡片提示先更新、设置页显示主程序版本');
+      assert.ok(require('./update').FILES.includes('version.js'), 'version.js 随一键更新同步');
     });
     await okAsync('插件：禁用后不再参与搜索，卸载删文件与状态', async () => {
       await plugins.setEnabled('check-search', false);
