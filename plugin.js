@@ -13,6 +13,7 @@ const zlib = require('zlib');
 const logger = require('./logger');
 const db = require('./db');
 const paths = require('./paths');
+const { APP_VERSION } = require('./version');
 
 const API_VERSION = 1;
 const PLUGINS_DIR = path.join(paths.DATA_ROOT, 'plugins');
@@ -24,6 +25,26 @@ const ACTION_TIMEOUT_MS = 180000; // 工具动作（如清空回收站分批删�
 const LOAD_TIMEOUT_MS = 30000;
 const KNOWN_PERMISSIONS = ['resource', 'network', 'config', 'action', 'pan115'];
 const ID_RE = /^[a-z0-9][a-z0-9_-]{1,63}$/;
+const VERSION_RE = /^\d+(\.\d+){0,3}$/;
+
+/** 主程序版本不足时的统一友好提示（当前版本 + 要求版本 + 先更新主程序） */
+function appVersionMessage(name, minAppVersion) {
+  return '插件「' + name + '」需要主程序 v' + minAppVersion + ' 或更高版本，当前主程序 v' + APP_VERSION
+    + '。请先一键更新主程序，再安装/更新插件。';
+}
+
+/**
+ * 检查插件要求的最低主程序版本（minAppVersion）。
+ * 不足时写警告日志（插件模块）并抛错，前端 toast 直接显示该提示。
+ * action: 场景文案，如「在线安装」「上传安装」「启用」，进日志便于排查。
+ */
+function checkAppVersion(name, minAppVersion, action) {
+  if (!minAppVersion) return;
+  if (compareVersion(APP_VERSION, minAppVersion) >= 0) return;
+  const msg = appVersionMessage(name, minAppVersion);
+  logger.warn('plugin', (action ? action + '被拦截：' : '') + msg);
+  throw new Error(msg);
+}
 
 /** 已加载插件运行时：id -> { manifest, dir, resourceSources:[], actions:[], deactivate } */
 const loaded = new Map();
@@ -53,7 +74,13 @@ function validateManifest(raw, dirName) {
   if (apiVersion !== API_VERSION) throw new Error('插件接口版本不兼容：需要 apiVersion ' + API_VERSION + '，插件声明 ' + raw.apiVersion);
   const permissions = Array.isArray(raw.permissions) ? raw.permissions.map(String) : [];
   const bad = permissions.filter(p => !KNOWN_PERMISSIONS.includes(p));
-  if (bad.length) throw new Error('未知权限声明：' + bad.join('、') + '（可用：' + KNOWN_PERMISSIONS.join('/') + '）');
+  if (bad.length) {
+    // 未知权限多半是插件用了新版主程序才有的权限：提示先更新主程序，而不是甩术语
+    throw new Error('插件「' + String(raw.name || id) + '」需要主程序新版本支持（未知权限声明：' + bad.join('、')
+      + '，当前主程序 v' + APP_VERSION + '）。请先一键更新主程序，再安装/更新插件。');
+  }
+  const minAppVersion = String(raw.minAppVersion || '').trim();
+  if (minAppVersion && !VERSION_RE.test(minAppVersion)) throw new Error('插件 minAppVersion 格式不对（应为如 1.1.0）：' + minAppVersion);
   const entry = String(raw.entry || 'index.js');
   if (entry.includes('..') || path.isAbsolute(entry) || !/\.js$/i.test(entry)) throw new Error('入口文件不合法：' + entry);
   const configSchema = Array.isArray(raw.config) ? raw.config.filter(f => f && typeof f.key === 'string' && ID_RE.test(f.key) || (f && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(f.key || '')))
@@ -71,7 +98,7 @@ function validateManifest(raw, dirName) {
     author: String(raw.author || '').slice(0, 80),
     description: String(raw.description || '').slice(0, 500),
     homepage: /^https:\/\//.test(raw.homepage || '') ? String(raw.homepage) : '',
-    entry, apiVersion, permissions, config: configSchema
+    entry, apiVersion, permissions, minAppVersion, config: configSchema
   };
 }
 
@@ -120,7 +147,9 @@ function publicInfo(info) {
   return {
     id: info.id, name: m.name || info.id, version: m.version || '', author: m.author || '',
     description: m.description || '', homepage: m.homepage || '', apiVersion: m.apiVersion || API_VERSION,
-    permissions: m.permissions || [], configSchema: m.config || [], config,
+    permissions: m.permissions || [], minAppVersion: m.minAppVersion || '',
+    appCompatible: !m.minAppVersion || compareVersion(APP_VERSION, m.minAppVersion) >= 0,
+    configSchema: m.config || [], config,
     enabled: info.enabled, loaded: loaded.has(info.id), error: info.error || '',
     // 工具类插件的动作按钮（仅已加载时有，设置弹窗里展示）
     actions: loaded.has(info.id)
@@ -153,6 +182,7 @@ function makeContext(info, runtime) {
   const tag = '插件「' + m.name + '」';
   return {
     apiVersion: API_VERSION,
+    appVersion: APP_VERSION,
     plugin: { id: m.id, name: m.name, version: m.version, dir: info.dir },
     log: {
       info: (msg, detail) => logger.info('plugin', tag + ' ' + String(msg), detail),
@@ -277,7 +307,12 @@ async function init() {
   let ok = 0;
   for (const info of all.values()) {
     if (!info.enabled) continue;
-    if (info.error) { logger.error('plugin', '插件「' + info.id + '」无法加载：' + info.error); continue; }
+    if (info.error) { logger.warn('plugin', '插件「' + info.id + '」无法加载：' + info.error); continue; }
+    if (info.manifest.minAppVersion && compareVersion(APP_VERSION, info.manifest.minAppVersion) < 0) {
+      info.error = appVersionMessage(info.manifest.name, info.manifest.minAppVersion);
+      logger.warn('plugin', '插件启动加载被拦截：' + info.error);
+      continue;
+    }
     try { await loadOne(info); ok++; }
     catch (e) { info.error = e.message; logger.error('plugin', '插件「' + info.id + '」加载失败（已隔离，不影响主程序）：' + e.message, e); }
   }
@@ -289,7 +324,11 @@ async function setEnabled(id, enabled) {
   const all = scan();
   const info = all.get(id);
   if (!info) throw new Error('插件不存在：' + id);
-  if (enabled && info.error) throw new Error('插件无法启用：' + info.error);
+  if (enabled && info.error) {
+    logger.warn('plugin', '插件「' + id + '」启用被拦截：' + info.error);
+    throw new Error(info.error.includes('请先一键更新主程序') ? info.error : '插件无法启用：' + info.error);
+  }
+  if (enabled) checkAppVersion(info.manifest.name, info.manifest.minAppVersion, '插件「' + info.manifest.name + '」启用');
   const state = db.getPluginState(id) || { config: {} };
   db.setPluginState(id, { enabled: !!enabled, config: state.config || {} });
   info.enabled = !!enabled;
@@ -421,7 +460,14 @@ async function installFromZip(buf) {
   let raw;
   try { raw = JSON.parse(files.find(f => f.name === 'plugin.json').data.toString('utf8')); }
   catch (e) { throw new Error('plugin.json 解析失败：' + e.message); }
-  const manifest = validateManifest(raw, null);
+  let manifest;
+  try { manifest = validateManifest(raw, null); }
+  catch (e) {
+    // 未知权限等版本类问题写警告日志，前端 toast 同步提示先更新主程序
+    if (e.message.includes('请先一键更新主程序')) logger.warn('plugin', '插件安装被拦截：' + e.message);
+    throw e;
+  }
+  checkAppVersion(manifest.name, manifest.minAppVersion, '插件「' + manifest.name + '」安装');
   if (!files.some(f => f.name === manifest.entry)) throw new Error('zip 里缺少入口文件：' + manifest.entry);
   const dest = path.join(PLUGINS_DIR, manifest.id);
   const existed = fs.existsSync(dest);
@@ -554,7 +600,9 @@ function normalizeOnlineEntry(raw) {
     version: String(raw.version || '0.0.0').slice(0, 32),
     author: String(raw.author || '').slice(0, 80),
     description: String(raw.description || '').slice(0, 500),
-    permissions: Array.isArray(raw.permissions) ? raw.permissions.map(String).filter(x => KNOWN_PERMISSIONS.includes(x)) : [],
+    // 在线索引权限不做过滤：含未知权限说明插件需要新版主程序，卡片上要能提示先更新
+    permissions: Array.isArray(raw.permissions) ? raw.permissions.map(String) : [],
+    minAppVersion: VERSION_RE.test(String(raw.minAppVersion || '').trim()) ? String(raw.minAppVersion).trim() : '',
     downloadUrl
   };
 }
@@ -584,7 +632,10 @@ async function onlineList(fetchImpl) {
       installed: !!cur,
       installedVersion: cur ? cur.version : '',
       enabled: cur ? !!cur.enabled : false,
-      upgradable: !!cur && compareVersion(e.version, cur.version) > 0
+      upgradable: !!cur && compareVersion(e.version, cur.version) > 0,
+      appVersion: APP_VERSION,
+      appCompatible: (!e.minAppVersion || compareVersion(APP_VERSION, e.minAppVersion) >= 0)
+        && e.permissions.every(p => KNOWN_PERMISSIONS.includes(p))
     };
   });
 }
@@ -595,6 +646,15 @@ async function installOnline(id, fetchImpl) {
   const entries = await onlineList(fetchImpl);
   const entry = entries.find(e => e.id === id);
   if (!entry) throw new Error('在线索引里没有这个插件：' + id);
+  // 下载前先查主程序版本：不足直接提示先更新主程序，不浪费下载
+  checkAppVersion(entry.name, entry.minAppVersion, '插件「' + entry.name + '」在线安装');
+  const badPerms = entry.permissions.filter(p => !KNOWN_PERMISSIONS.includes(p));
+  if (badPerms.length) {
+    const msg = '插件「' + entry.name + '」需要主程序新版本支持（未知权限声明：' + badPerms.join('、')
+      + '，当前主程序 v' + APP_VERSION + '）。请先一键更新主程序，再安装/更新插件。';
+    logger.warn('plugin', '插件「' + entry.name + '」在线安装被拦截：' + msg);
+    throw new Error(msg);
+  }
   logger.info('plugin', '在线安装插件：「' + entry.name + '」v' + entry.version);
   // zip 同样防缓存，避免装到 CDN 里的旧版本包
   const doFetch = fetchImpl || require('./proxy-fetch').proxyFetch;
@@ -603,7 +663,7 @@ async function installOnline(id, fetchImpl) {
 }
 
 module.exports = {
-  API_VERSION, PLUGINS_DIR, KNOWN_PERMISSIONS,
+  API_VERSION, APP_VERSION, PLUGINS_DIR, KNOWN_PERMISSIONS, checkAppVersion, appVersionMessage,
   init, list, setEnabled, saveConfig, uninstall,
   installFromZip, installFromUrl, onlineList, installOnline, compareVersion, normalizeOnlineEntry, ONLINE_INDEX_URL,
   searchPluginResources, runAction,
