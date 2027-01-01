@@ -55,6 +55,7 @@ function isAuthed(req) {
   try { return JSON.parse(Buffer.from(payload, 'base64url').toString()).exp > Date.now(); } catch { return false; }
 }
 const loginAttempts = new Map();
+const qrLoginDone = new Map(); // 二维码 uid -> 登录结果 Promise（幂等，10 分钟过期）
 function safeEqual(a, b) {
   const ba = Buffer.from(String(a || '')), bb = Buffer.from(String(b || ''));
   return ba.length === bb.length && ba.length > 0 && crypto.timingSafeEqual(ba, bb);
@@ -79,38 +80,70 @@ function sendJson(res, status, obj) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(body);
 }
-function readBody(req) {
+function bodyError(message, status) { return Object.assign(new Error(message), { status }); }
+function readBody(req, timeoutMs = 30000) {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks = [];
     let settled = false;
+    const done = (fn, v) => { if (!settled) { settled = true; clearTimeout(timer); fn(v); } };
+    const timer = setTimeout(() => {
+      done(reject, bodyError('请求体读取超时', 408));
+      try { req.destroy(); } catch { /* 忽略 */ }
+    }, timeoutMs);
+    if (timer.unref) timer.unref();
     req.on('data', c => {
       if (settled) return;
       size += c.length;
-      if (size > 256 * 1024) { settled = true; reject(new Error('请求体过大')); req.destroy(); }
+      if (size > 256 * 1024) { done(reject, bodyError('请求体过大', 413)); req.destroy(); }
       else chunks.push(c);
     });
     req.on('end', () => {
-      if (!chunks.length) return resolve({});
-      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { reject(new Error('JSON 解析失败')); }
+      if (!chunks.length) return done(resolve, {});
+      let parsed;
+      try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+      catch { return done(reject, bodyError('JSON 解析失败', 400)); }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return done(reject, bodyError('请求体必须是 JSON 对象', 400));
+      }
+      done(resolve, parsed);
     });
-    req.on('error', reject);
+    req.on('error', e => done(reject, e));
   });
 }
-function readRawBody(req, maxBytes) {
+function readRawBody(req, maxBytes, timeoutMs = 120000) {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks = [];
     let settled = false;
+    const done = (fn, v) => { if (!settled) { settled = true; clearTimeout(timer); fn(v); } };
+    const timer = setTimeout(() => {
+      done(reject, bodyError('安装包上传超时', 408));
+      try { req.destroy(); } catch { /* 忽略 */ }
+    }, timeoutMs);
+    if (timer.unref) timer.unref();
     req.on('data', c => {
       if (settled) return;
       size += c.length;
-      if (size > maxBytes) { settled = true; reject(new Error('安装包过大（上限 ' + Math.round(maxBytes / 1024 / 1024) + 'MB）')); req.destroy(); }
+      if (size > maxBytes) { done(reject, bodyError('安装包过大（上限 ' + Math.round(maxBytes / 1024 / 1024) + 'MB）', 413)); req.destroy(); }
       else chunks.push(c);
     });
-    req.on('end', () => { if (!settled) resolve(Buffer.concat(chunks)); });
-    req.on('error', reject);
+    req.on('end', () => done(resolve, Buffer.concat(chunks)));
+    req.on('error', e => done(reject, e));
   });
+}
+/** 文件流输出：error 不崩进程，未写头回 500、已写头断开连接；客户端断开停读文件 */
+function pipeFile(res, abs, headers) {
+  const stream = fs.createReadStream(abs);
+  stream.on('error', e => {
+    logger.warn('system', '文件读取失败：' + abs + '（' + e.message + '）');
+    if (!res.headersSent) { try { res.writeHead(500); res.end(); } catch { /* 忽略 */ } }
+    else { try { res.destroy(); } catch { /* 忽略 */ } }
+  });
+  res.on('close', () => { try { stream.destroy(); } catch { /* 忽略 */ } });
+  res.writeHead(200, headers);
+  stream.pipe(res);
+  return true;
 }
 function originOf(req, body) {
   // 隧道转发时 Host 是 localhost:3200，真实对外地址以浏览器 location.origin 为准（校验格式）
@@ -153,13 +186,50 @@ const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; cha
 function serveStatic(req, res, pathname) {
   const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\//, '');
   const abs = path.join(PUBLIC_DIR, rel);
-  if (!(abs === PUBLIC_DIR || abs.startsWith(PUBLIC_DIR + path.sep)) || !fs.existsSync(abs) || fs.statSync(abs).isDirectory()) return false;
-  res.writeHead(200, { 'Content-Type': MIME[path.extname(abs)] || 'application/octet-stream', 'Cache-Control': 'no-store' });
-  fs.createReadStream(abs).pipe(res);
-  return true;
+  let stat;
+  try { stat = fs.statSync(abs); } catch { return false; }
+  if (!(abs === PUBLIC_DIR || abs.startsWith(PUBLIC_DIR + path.sep)) || stat.isDirectory()) return false;
+  return pipeFile(res, abs, { 'Content-Type': MIME[path.extname(abs)] || 'application/octet-stream', 'Cache-Control': 'no-store' });
 }
 
-/* TMDB 海报代理：只允许 image.tmdb.org，带磁盘缓存 */
+/* TMDB 海报代理：只允许 image.tmdb.org，带磁盘缓存；走统一代理，并发同图合并为一次拉取 */
+const imageInflight = new Map();
+async function fetchImageCached(url, cacheFile) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 15000); // 超时覆盖响应正文读取，不只等响应头
+  try {
+    const r = await proxyFetch(url, { signal: ctl.signal, maxBytes: 8 * 1024 * 1024 });
+    if (!r.ok) throw new Error('海报上游 HTTP ' + r.status);
+    const contentType = r.headers.get('content-type') || '';
+    if (!/^image\//i.test(contentType)) throw new Error('海报上游返回非图片');
+    if (Number(r.headers.get('content-length')) > 8 * 1024 * 1024) throw new Error('海报过大');
+    let buf;
+    if (r.body && typeof r.body.getReader === 'function') {
+      const reader = r.body.getReader();
+      const chunks = []; let total = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.length;
+        if (total > 8 * 1024 * 1024) { try { await reader.cancel(); } catch { /* 忽略 */ } throw new Error('海报过大'); }
+        chunks.push(Buffer.from(value));
+      }
+      buf = Buffer.concat(chunks);
+    } else {
+      buf = Buffer.from(await r.arrayBuffer());
+      if (buf.length > 8 * 1024 * 1024) throw new Error('海报过大');
+    }
+    const tmpFile = cacheFile + '.' + process.pid + '.' + crypto.randomBytes(6).toString('hex') + '.tmp';
+    try {
+      fs.writeFileSync(tmpFile, buf);
+      fs.renameSync(tmpFile, cacheFile);
+    } catch (e) {
+      try { fs.unlinkSync(tmpFile); } catch { /* 忽略 */ }
+      throw e;
+    }
+    return { buf, contentType: contentType || 'image/jpeg' };
+  } finally { clearTimeout(timer); }
+}
 async function serveImage(req, res, u) {
   let url;
   try { url = new URL(u); } catch { res.writeHead(400); return res.end(); }
@@ -169,25 +239,22 @@ async function serveImage(req, res, u) {
   const key = crypto.createHash('sha1').update(url.toString()).digest('hex');
   const cacheFile = path.join(IMG_CACHE, key);
   if (fs.existsSync(cacheFile)) {
-    res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'public, max-age=604800' });
-    return fs.createReadStream(cacheFile).pipe(res);
+    return pipeFile(res, cacheFile, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'public, max-age=604800' });
   }
   try {
-    const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), 15000);
-    let r;
-    try { r = await fetch(url, { signal: ctl.signal }); } finally { clearTimeout(timer); }
-    if (!r.ok) { res.writeHead(502); return res.end(); }
-    if (!/^image\//i.test(r.headers.get('content-type') || '')) { res.writeHead(502); return res.end(); }
-    if (Number(r.headers.get('content-length')) > 8 * 1024 * 1024) { res.writeHead(502); return res.end(); }
-    const buf = Buffer.from(await r.arrayBuffer());
-    if (buf.length > 8 * 1024 * 1024) { res.writeHead(502); return res.end(); }
-    const tmpFile = cacheFile + '.' + process.pid + '.' + Date.now() + '.tmp';
-    fs.writeFileSync(tmpFile, buf);
-    fs.renameSync(tmpFile, cacheFile);
-    res.writeHead(200, { 'Content-Type': r.headers.get('content-type') || 'image/jpeg', 'Cache-Control': 'public, max-age=604800' });
+    if (!imageInflight.has(key)) {
+      const job = fetchImageCached(url, cacheFile);
+      imageInflight.set(key, job);
+      job.then(() => imageInflight.delete(key), () => imageInflight.delete(key));
+    }
+    const { buf, contentType } = await imageInflight.get(key);
+    if (res.destroyed) return;
+    res.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': 'public, max-age=604800' });
     res.end(buf);
-  } catch { res.writeHead(502); res.end(); }
+  } catch (e) {
+    logger.warn('system', '海报拉取失败：' + url.hostname + url.pathname + '（' + e.message + '）');
+    if (!res.headersSent && !res.destroyed) { res.writeHead(502); res.end(); }
+  }
 }
 
 /* ---------------- 路由 ---------------- */
@@ -395,7 +462,7 @@ const server = http.createServer(async (req, res) => {
       // 等待资源的订阅：真有新资源补充进来才自动重试流水线
       const sub = db.getSubscription(id);
       if (sub && sub.status === 'waiting' && list.some(r => !r.dead && !beforeCodes.has(r.shareCode))) {
-        setImmediate(() => pipeline.processSubscription(id, originOf(req)).catch(() => {}));
+        setImmediate(() => pipeline.processSubscription(id, originOf(req)).catch(e => logger.error('subscription', '新资源自动重试流水线失败（' + id + '）：' + e.message, e)));
       }
       const items = publicResources(list, title);
       const groups = resourceGroup.groupResources(items, title, config.get().wash);
@@ -546,15 +613,14 @@ const server = http.createServer(async (req, res) => {
       const sub = wantName ? subs.find(x => x.name === wantName) : subs[0];
       if (!sub) return sendJson(res, 404, { error: '该 STRM 没有同目录字幕' });
       const types = { srt: 'application/x-subrip; charset=utf-8', ass: 'text/x-ssa; charset=utf-8', vtt: 'text/vtt; charset=utf-8' };
-      res.writeHead(200, { 'Content-Type': types[sub.ext] || 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
-      return fs.createReadStream(sub.abs).pipe(res);
+      return pipeFile(res, sub.abs, { 'Content-Type': types[sub.ext] || 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
     }
     const retryMatch = /^\/api\/subscriptions\/(\d+)\/retry$/.exec(pathname);
     if (retryMatch && req.method === 'POST') {
       const sub = db.listSubscriptions().find(s => s.id === Number(retryMatch[1]));
       if (!sub) return sendJson(res, 404, { error: '订阅不存在' });
       const body = await readBody(req).catch(() => ({}));
-      setImmediate(() => pipeline.processSubscription(sub.titleId, originOf(req, body)).catch(() => {}));
+      setImmediate(() => pipeline.processSubscription(sub.titleId, originOf(req, body)).catch(e => logger.error('subscription', '手动重试流水线失败（' + sub.titleId + '）：' + e.message, e)));
       return sendJson(res, 200, { ok: true });
     }
     const delMatch = /^\/api\/subscriptions\/(\d+)$/.exec(pathname);
@@ -647,14 +713,27 @@ const server = http.createServer(async (req, res) => {
     }
     if (pathname === '/api/pan115/qr/status' && req.method === 'POST') {
       const body = await readBody(req);
+      const uid = String(body.uid || '');
+      // uid 幂等：同一二维码重复轮询/并发请求只登录一次，后续直接回同一结果
+      if (uid && qrLoginDone.has(uid)) return sendJson(res, 200, await qrLoginDone.get(uid));
       const st = await pan.qrcodeStatus({ uid: body.uid, time: body.time, sign: body.sign });
       if (st.status !== 2) return sendJson(res, 200, st);
-      const login = await pan.qrcodeLogin(body.uid, body.app);
-      const acct = config.addPan115Account({
-        app: login.app, label: pan.appLabel(login.app), cookie: login.cookie,
-        userName: login.userName
-      });
-      return sendJson(res, 200, { ...st, account: { id: acct.id, app: acct.app, label: acct.label, userName: acct.userName }, settings: config.masked() });
+      if (uid && qrLoginDone.has(uid)) return sendJson(res, 200, await qrLoginDone.get(uid)); // 并发轮询竞态再查一次
+      const job = (async () => {
+        const login = await pan.qrcodeLogin(body.uid, body.app);
+        const acct = config.addPan115Account({
+          app: login.app, label: pan.appLabel(login.app), cookie: login.cookie,
+          userName: login.userName
+        });
+        return { ...st, account: { id: acct.id, app: acct.app, label: acct.label, userName: acct.userName }, settings: config.masked() };
+      })();
+      if (uid) {
+        if (qrLoginDone.size > 100) qrLoginDone.clear();
+        qrLoginDone.set(uid, job);
+        job.then(() => setTimeout(() => qrLoginDone.delete(uid), 10 * 60 * 1000).unref(),
+          () => qrLoginDone.delete(uid));
+      }
+      return sendJson(res, 200, await job);
     }
     if (pathname === '/api/pan115/accounts' && req.method === 'GET') {
       return sendJson(res, 200, { accounts: config.masked().pan115Accounts });
@@ -787,6 +866,12 @@ const server = http.createServer(async (req, res) => {
         'transferConcurrency']) {
         if (body[k] !== undefined && body[k] !== '') patch[k] = Number(body[k]);
       }
+      if (body.catalog && typeof body.catalog === 'object') {
+        patch.catalog = { ...cur.catalog };
+        if (typeof body.catalog.enabled === 'boolean') patch.catalog.enabled = body.catalog.enabled;
+        if (body.catalog.hour !== undefined && body.catalog.hour !== '') patch.catalog.hour = Number(body.catalog.hour);
+        if (body.catalog.pages !== undefined && body.catalog.pages !== '') patch.catalog.pages = Number(body.catalog.pages);
+      }
       if (body.homeSections && typeof body.homeSections === 'object') {
         patch.homeSections = { ...cur.homeSections };
         for (const k of ['trending', 'movie', 'tv']) {
@@ -876,7 +961,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(404); res.end('not found');
   } catch (e) {
     logger.error('system', '接口异常 ' + req.method + ' ' + pathname + '：' + e.message, e);
-    if (!res.headersSent) sendJson(res, 500, { error: e.message || '服务器错误' });
+    if (!res.headersSent) sendJson(res, e.status >= 400 && e.status < 500 ? e.status : 500, { error: e.message || '服务器错误' });
     else res.end();
   }
 });
@@ -903,6 +988,13 @@ process.on('unhandledRejection', e => {
   logger.error('system', '未处理 Promise 拒绝：' + (e && e.message || e), e instanceof Error ? e : undefined);
 });
 if (require.main === module) {
+  for (const sig of ['SIGTERM', 'SIGINT']) {
+    process.on(sig, () => {
+      try { logger.info('system', '收到 ' + sig + '，正在退出'); logger.flush(true); } catch { /* 忽略 */ }
+      try { server.close(() => process.exit(0)); } catch { process.exit(0); }
+      setTimeout(() => process.exit(0), 3000).unref();
+    });
+  }
   // 自动重启时旧进程可能还没释放端口：EADDRINUSE 时重试等待（最多约 10 秒）
   let listenAttempts = 0;
   const startListening = () => {
