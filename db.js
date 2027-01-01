@@ -92,6 +92,14 @@ CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
   value TEXT
 );
+-- 插件状态：启用/禁用 + 插件独立配置（插件文件在数据目录 plugins/，更新不覆盖）
+CREATE TABLE IF NOT EXISTS plugins (
+  id TEXT PRIMARY KEY,
+  enabled INTEGER DEFAULT 0,
+  config TEXT DEFAULT '{}',
+  installed_at INTEGER,
+  updated_at INTEGER
+);
 `);
 
 const now = () => Date.now();
@@ -395,11 +403,27 @@ function setMeta(key, value) {
     .run(key, JSON.stringify(value));
 }
 
+function getPluginState(id) {
+  const r = db.prepare('SELECT * FROM plugins WHERE id=?').get(id);
+  if (!r) return null;
+  return { id: r.id, enabled: !!r.enabled, config: safeJson(r.config || '{}', {}), installedAt: r.installed_at, updatedAt: r.updated_at };
+}
+function setPluginState(id, state) {
+  db.prepare(`INSERT INTO plugins(id,enabled,config,installed_at,updated_at) VALUES(?,?,?,?,?)
+    ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled, config=excluded.config, updated_at=excluded.updated_at`)
+    .run(id, state.enabled ? 1 : 0, JSON.stringify(state.config || {}), now(), now());
+  return getPluginState(id);
+}
+function deletePluginState(id) {
+  db.prepare('DELETE FROM plugins WHERE id=?').run(id);
+}
+
 module.exports = {
   db, upsertTitle, getTitle, upsertResources, listResources, markResourceDead, clearResourceDead,
   getSubscription, createSubscription, updateSubscription, listSubscriptions, deleteSubscription, getResource,
   addOrganizeRecord, listOrganizeRecords,
   addStrmFile, getStrmFile, listStrmFiles, listAllStrmFiles, deleteStrmFiles, deleteStrmFile, updateStrmPickcode, updateStrmRelPath,
   insertLogs, queryLogs, exportLogs, clearLogs, cleanupLogs,
-  upsertCatalogTitle, listCatalog, catalogStats, getMeta, setMeta
+  upsertCatalogTitle, listCatalog, catalogStats, getMeta, setMeta,
+  getPluginState, setPluginState, deletePluginState
 };
