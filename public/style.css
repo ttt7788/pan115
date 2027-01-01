@@ -720,3 +720,5 @@ body.admin-mode .hero{width:calc(100vw - 248px);margin:0 calc(50% - (100vw - 248
 
 .version-num{font-size:22px;font-weight:700;padding:6px 0}
 .update-changelog{margin:14px 0}.update-changelog ul{margin:6px 0 12px;padding-left:20px;line-height:1.7}
+
+.res-cache-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:0 0 16px;padding:10px 14px;background:var(--surface,#fff);border:1px solid var(--line);border-radius:12px;color:var(--muted);font-size:13px}
