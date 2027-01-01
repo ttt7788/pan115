@@ -463,6 +463,14 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { ok: true, plugin: info });
       } catch (e) { return sendJson(res, 400, { error: e.message }); }
     }
+    const pluginActionMatch = /^\/api\/plugins\/([a-z0-9][a-z0-9_-]{1,63})\/action\/(.+)$/.exec(pathname);
+    if (pluginActionMatch && req.method === 'POST') {
+      const body = await readBody(req);
+      try {
+        const result = await plugins.runAction(pluginActionMatch[1], decodeURIComponent(pluginActionMatch[2]), body.params || {});
+        return sendJson(res, 200, { ok: true, result });
+      } catch (e) { return sendJson(res, 400, { error: e.message }); }
+    }
     const pluginMatch = /^\/api\/plugins\/([a-z0-9][a-z0-9_-]{1,63})(?:\/(enable|disable|config))?$/.exec(pathname);
     if (pluginMatch && (req.method === 'POST' || req.method === 'DELETE')) {
       const [, pid, action] = pluginMatch;
