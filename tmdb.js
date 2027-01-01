@@ -96,7 +96,13 @@ function normalize(item, forceType) {
       originalLanguage: item.original_language || '',
       popularity: item.popularity || 0,
       releaseDate: date || '',
-      adult: !!item.adult, voteCount: item.vote_count || 0
+      adult: !!item.adult, voteCount: item.vote_count || 0,
+      // 国家：榜单/搜索带 origin_country 代码，详情带 production_countries
+      countryCodes: [...new Set([
+        ...(item.origin_country || []),
+        ...(item.production_countries || []).map(c => c.iso_3166_1 || c)
+      ].map(c => String(c || '').toUpperCase()).filter(c => /^[A-Z]{2}$/.test(c)))],
+      countries: (item.production_countries || []).map(c => c.name).filter(Boolean)
     }
   };
 }
@@ -138,7 +144,8 @@ async function detail(mediaType, tmdbId) {
   t.extra.cast = (credits.cast || []).slice(0, 20).map(c => ({ name: c.name, role: c.character || '' }));
   t.extra.directors = (credits.crew || []).filter(c => c.job === 'Director').map(c => c.name);
   t.extra.creators = (j.created_by || []).map(c => c.name);
-  t.extra.countries = (j.production_countries || j.origin_country || []).map(c => c.name || c).filter(Boolean);
+  t.extra.countries = (j.production_countries || []).map(c => c.name).filter(Boolean);
+  if (!t.extra.countries.length) t.extra.countries = t.extra.countryCodes || [];
   t.extra.studios = (j.production_companies || []).map(c => c.name).filter(Boolean).slice(0, 5);
   return t;
 }
