@@ -2237,6 +2237,33 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
       assert.ok(upd.FILES.includes('PLUGIN.md'), '开发文档随一键更新同步');
       assert.ok(fsMod.existsSync(pathMod.join(__dirname, 'plugins/example/plugin.json')), '示例插件存在');
     });
+    await okAsync('插件：Gying 插件加载与 mock 搜索解析（115/磁力/提取码）', async () => {
+      const gyingDir = pathMod.join(__dirname, 'plugins-src/gying');
+      const manifest = JSON.parse(fsMod.readFileSync(pathMod.join(gyingDir, 'plugin.json'), 'utf8'));
+      assert.strictEqual(manifest.id, 'gying');
+      assert.ok(manifest.config.some(c => c.key === 'password' && c.type === 'password'), '密码配置脱敏');
+      const gying = require(pathMod.join(gyingDir, 'index.js'));
+      let sourceFn = null;
+      const cfg = { siteUrl: 'https://gying.example', username: '', password: '', cookie: 'PHPSESSID=x', includeMagnet: true, maxDetails: 8 };
+      const ctx = {
+        registerResourceSource: (name, fn) => { sourceFn = fn; },
+        config: { get: k => cfg[k], set: () => {} },
+        log: { info: () => {}, warn: () => {}, error: () => {} },
+        fetch: async (url) => {
+          const isDetail = String(url).includes('/res/downurl/');
+          const body = isDetail
+            ? JSON.stringify({ code: 200, panlist: { url: ['https://115.com/s/swabc123?password=a1b2', 'https://pan.quark.cn/s/xyz'], p: ['', ''], name: ['2160p WEB-DL H.265', '夸克版'], type: [5, 2] }, downlist: { list: { m: ['0123456789abcdef0123456789abcdef01234567'], t: ['自检片 2026 1080p'], s: ['18.5GB'] } } })
+            : '<script>_obj.search = {"q":"自检片","l":{"title":["自检片","别的片"],"year":[2026,2020],"d":["mv","mv"],"i":["abc","def"]}};</script>';
+          return { status: 200, headers: { get: () => null, getSetCookie: () => [] }, text: async () => body };
+        }
+      };
+      gying.activate(ctx);
+      assert.ok(sourceFn, '注册了搜索源');
+      const out = await sourceFn({ title: '自检片', year: 2026, mediaType: 'movie' });
+      assert.strictEqual(out.length, 2, '只收 115+磁力，夸克忽略');
+      assert.ok(out[0].url.includes('115.com/s/swabc123') && out[0].receiveCode === 'a1b2', '115 链接与提取码');
+      assert.ok(out[1].url.startsWith('magnet:?xt=urn:btih:') && out[1].sizeText === '18.5GB', '磁力与体积');
+    });
   } finally {
     for (const id of ['check-search', 'check-bad', 'check-evil']) {
       try { await plugins.uninstall(id); } catch { /* 已卸载 */ }
