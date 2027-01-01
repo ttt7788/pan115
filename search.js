@@ -145,7 +145,13 @@ const seen = new Map();
 for (const r of list) {
 const key = r.panType + ':' + (r.shareCode || r.url);
 const old = seen.get(key);
-if (!old || r.score > old.score) seen.set(key, r);
+if (!old) { seen.set(key, { ...r }); continue; }
+// 同分享码合并：取高分条目，但提取码/体积等空字段用另一条补齐（带提取码的不能被无码高分条目挤掉）
+const winner = (r.score > old.score || (r.score === old.score && r.receiveCode && !old.receiveCode)) ? { ...r } : old;
+const loser = winner === old ? r : old;
+if (!winner.receiveCode && loser.receiveCode) winner.receiveCode = loser.receiveCode;
+if (!winner.sizeText && loser.sizeText) winner.sizeText = loser.sizeText;
+seen.set(key, winner);
 }
 return [...seen.values()].sort((a, b) =>
 (PAN_PRIORITY[a.panType]?? 99) - (PAN_PRIORITY[b.panType]?? 99) || b.score - a.score);
@@ -153,16 +159,35 @@ return [...seen.values()].sort((a, b) =>
 
 function sizeToMB(text) { return quality.sizeToMB(text); }
 /** 插件资源源条目规范化：只收 115 链接与磁力，补齐画质打分字段 */
+/* 非 115 丢弃日志聚合：同来源/类型/域名合并计数，避免一次搜索刷几十条 */
+const dropAgg = new Map();
+let dropTimer = null;
+function flushDropLog() {
+  if (dropTimer) { clearTimeout(dropTimer); dropTimer = null; }
+  for (const d of dropAgg.values()) {
+    logger.warn('search', '丢弃插件返回的非 115 资源 ' + d.count + ' 条：来源「' + d.source
+      + '」' + d.label + (d.host ? '（' + d.host + '）' : '')
+      + (d.sample ? '，如标题「' + d.sample + '」' : ''));
+  }
+  dropAgg.clear();
+}
+function noteDropped(x, c, url) {
+  let host = '';
+  try { host = new URL(url).hostname; } catch { /* 非 URL */ }
+  const source = String((x && x.source) || '插件');
+  const label = c ? (PAN_LABEL[c.panType] || c.panType) : '未知链接';
+  const key = source + '|' + label + '|' + host;
+  const cur = dropAgg.get(key) || { source, label, host, count: 0, sample: String((x && x.name) || '').slice(0, 60) };
+  cur.count++;
+  dropAgg.set(key, cur);
+  if (!dropTimer) { dropTimer = setTimeout(flushDropLog, 800); if (dropTimer.unref) dropTimer.unref(); }
+}
 function pluginResource(x) {
   const url = String((x && x.url) || '').trim();
   const c = classifyUrl(url);
   if (!c || (c.panType !== '115' && c.panType !== 'magnet')) {
     // 入库侧兜底校验：插件返回的非 115 非磁力链接直接丢弃（防插件误收迅雷/夸克等）
-    let host = '';
-    try { host = new URL(url).hostname; } catch { /* 非 URL */ }
-    logger.warn('search', '丢弃插件返回的非 115 资源：来源「' + String((x && x.source) || '插件')
-      + '」' + (c ? (PAN_LABEL[c.panType] || c.panType) : '未知链接') + (host ? '（' + host + '）' : '')
-      + '，标题「' + String((x && x.name) || '').slice(0, 60) + '」');
+    noteDropped(x, c, url);
     return null;
   }
   const name = String(x.name || magnetName(url) || url).slice(0, 200);
@@ -181,7 +206,7 @@ function pluginResource(x) {
 }
 
 /** 搜索某部片的资源：PanSou API + 资源搜索插件（TG 频道在插件中心安装启用）并发 */
-async function searchResources(title, year, meta) {
+async function searchResourcesOnce(title, year, meta) {
 const cfg = config.get();
 const keyword = title;
 const jobs = [fetchPansou(keyword)];
@@ -198,10 +223,12 @@ settled.forEach((r, i) => {
   if (r.status === 'rejected') logger.warn('search', '资源搜索源失败（' + (i === 0 ? 'PanSou' : '插件') + '）：' + (r.reason && r.reason.message || r.reason));
 });
 const perSource = Math.max(1, cfg.searchPerSourceLimit || 30);
-let all = settled.flatMap(s => s.status === 'fulfilled' ? s.value.slice(0, perSource) : []);
 const excludes = (cfg.searchExcludeKeywords || []).map(x => String(x).toLowerCase()).filter(Boolean);
-if (excludes.length) all = all.filter(r => !excludes.some(k => (r.name || '').toLowerCase().includes(k)));
-if (cfg.searchMinSizeMB > 0) all = all.filter(r => sizeToMB(r.sizeText) >= cfg.searchMinSizeMB);
+// 先按分类/排除词/体积过滤，再按源截断：有效 115 不被非 115 条目挤出上限
+const usable = r => (r.panType === '115' || r.panType === 'magnet')
+  && !excludes.some(k => (r.name || '').toLowerCase().includes(k))
+  && !(cfg.searchMinSizeMB > 0 && sizeToMB(r.sizeText) < cfg.searchMinSizeMB);
+let all = settled.flatMap(s => s.status === 'fulfilled' ? s.value.filter(usable).slice(0, perSource) : []);
 if (cfg.searchQualityPreference) {
   const pref = String(cfg.searchQualityPreference).toLowerCase();
   for (const r of all) if ((r.quality || '').toLowerCase().includes(pref)) r.score += 0.05;
@@ -212,11 +239,40 @@ const magnets = deduped.filter(r => r.panType === 'magnet' && r.shareCode)
   .map(r => ({ hash: r.shareCode, magnet: r.url, name: r.name, sizeText: r.sizeText,
     quality: r.quality, qualityTags: r.tags || [], qualityScore: r.displayScore,
     qualityGrade: r.grade, qualitySummary: r.summary, cam: !!r.cam, score: r.score, source: r.source }));
+flushDropLog();
 logger.info('search', '搜索完成：《' + title + '》找到 ' + result.length + ' 条 115 资源、' + magnets.length + ' 条磁力');
 return { resources: result, magnets };
 }
 
+/* 同标题并发合并 + 短缓存：详情页与订阅流水线同时搜同一部片只打一次源 */
+const SEARCH_CACHE_TTL_MS = 30000;
+const searchInflight = new Map();
+const searchCache = new Map();
+function searchCacheKey(title, year, meta) {
+  const m = meta || {};
+  return [String(title || '').trim().toLowerCase(), year || '', m.mediaType || '', m.tmdbId || '',
+    m.season || '', m.episode || ''].join('|');
+}
+async function searchResources(title, year, meta) {
+  const key = searchCacheKey(title, year, meta);
+  const hit = searchCache.get(key);
+  if (hit && Date.now() - hit.at < SEARCH_CACHE_TTL_MS) return JSON.parse(JSON.stringify(hit.value));
+  if (searchInflight.has(key)) return JSON.parse(JSON.stringify(await searchInflight.get(key)));
+  const job = searchResourcesOnce(title, year, meta);
+  searchInflight.set(key, job);
+  try {
+    const value = await job;
+    // 空结果不缓存（可能是源临时故障），下次搜索立即重试
+    if (value.resources.length || value.magnets.length) {
+      if (searchCache.size > 200) searchCache.clear();
+      searchCache.set(key, { at: Date.now(), value });
+    }
+    return JSON.parse(JSON.stringify(value));
+  } finally { searchInflight.delete(key); }
+}
+function _clearSearchCache() { searchCache.clear(); searchInflight.clear(); }
+
 module.exports = {
 classifyUrl, extractReceiveCode, qualityOf, sizeOf,
-dedupeAndSort, only115, searchResources, pluginResource, sizeToMB, magnetHash, magnetName, isMagnet, PAN_LABEL, PAN_PRIORITY
+dedupeAndSort, only115, searchResources, pluginResource, flushDropLog, _clearSearchCache, sizeToMB, magnetHash, magnetName, isMagnet, PAN_LABEL, PAN_PRIORITY
 };
