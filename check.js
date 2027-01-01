@@ -2102,7 +2102,7 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(appJs.includes("location.hash = '#/find'"), '无站内历史时回找片子');
     assert.ok(appJs.includes('pendingScrollRestore') && appJs.includes('scrollPositions'), '返回恢复滚动位置');
     assert.ok(css.includes('.detail-back-row') && css.includes('.detail-back'), '浅色胶囊样式');
-    assert.ok(html.includes('/app.js?v=20270101-1610') && html.includes('/style.css?v=20270101-1610'), '静态版本已更新');
+    assert.ok(html.includes('/app.js?v=20270101-1630') && html.includes('/style.css?v=20270101-1630'), '静态版本已更新');
   });
 
   ok('资源行不显示来源文字（网盘/分组/磁力）', () => {
@@ -2225,8 +2225,8 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
       assert.ok(html.includes('href="#/plugins"') && html.includes('插件'));
       assert.ok(appJs.includes('renderPlugins') && appJs.includes('/api/plugins/install-zip') && appJs.includes('/api/plugins/install-url'));
       const upd = require('./update');
-      assert.ok(upd.FILES.includes('plugin.js') && upd.FILES.includes('plugins/example/index.js'));
-      assert.ok(!upd.FILES.some(f => f.startsWith('plugins/') && !f.startsWith('plugins/example/')), '更新清单不含用户插件');
+      assert.ok(upd.FILES.includes('plugin.js'));
+      assert.ok(!upd.FILES.some(f => f.startsWith('plugins/')), '更新清单不含插件文件（示例已下线，用户插件永不覆盖）');
       assert.ok(fsMod.existsSync(pathMod.join(__dirname, 'PLUGIN.md')), '开发文档存在');
       const serverJs = fsMod.readFileSync(pathMod.join(__dirname, 'server.js'), 'utf8');
       const css = fsMod.readFileSync(pathMod.join(__dirname, 'public/style.css'), 'utf8');
@@ -2235,7 +2235,13 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
       assert.ok(appJs.includes('data-doc-copy') && appJs.includes('copyText'), '代码块可复制');
       assert.ok(css.includes('.doc-body') && css.includes('.doc-code'), '开发文档浅色样式');
       assert.ok(upd.FILES.includes('PLUGIN.md'), '开发文档随一键更新同步');
-      assert.ok(fsMod.existsSync(pathMod.join(__dirname, 'plugins/example/plugin.json')), '示例插件存在');
+      assert.ok(!fsMod.existsSync(pathMod.join(__dirname, 'plugins/example/plugin.json')), '示例插件已删除');
+      assert.ok(appJs.includes('在线插件') && appJs.includes('/api/plugins/online') && appJs.includes('/api/plugins/install-online'), '插件中心有在线插件区');
+      assert.ok(appJs.includes('openPluginSettings') && appJs.includes('plugin-modal'), '点卡片/安装后弹出设置界面');
+      assert.ok(serverJs.includes("'/api/plugins/online'") && serverJs.includes("'/api/plugins/install-online'"), '在线插件接口');
+      const onlineIndex = JSON.parse(fsMod.readFileSync(pathMod.join(__dirname, 'plugins-index.json'), 'utf8'));
+      assert.ok(onlineIndex.plugins.some(x => x.id === 'gying' && x.downloadUrl.endsWith('plugins-dist/gying.zip')), '在线索引含 Gying');
+      assert.ok(fsMod.existsSync(pathMod.join(__dirname, 'plugins-dist/gying.zip')), 'Gying 在线安装包存在');
     });
     await okAsync('插件：Gying 插件加载与 mock 搜索解析（115/磁力/提取码）', async () => {
       const gyingDir = pathMod.join(__dirname, 'plugins-src/gying');
@@ -2264,8 +2270,79 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
       assert.ok(out[0].url.includes('115.com/s/swabc123') && out[0].receiveCode === 'a1b2', '115 链接与提取码');
       assert.ok(out[1].url.startsWith('magnet:?xt=urn:btih:') && out[1].sizeText === '18.5GB', '磁力与体积');
     });
+    await okAsync('插件：旧版示例插件自动移除，不再展示', async () => {
+      const exDir = pathMod.join(plugins.PLUGINS_DIR, 'example');
+      fsMod.mkdirSync(exDir, { recursive: true });
+      fsMod.writeFileSync(pathMod.join(exDir, 'plugin.json'), JSON.stringify({ ...testPluginManifest, id: 'example' }));
+      fsMod.writeFileSync(pathMod.join(exDir, 'index.js'), 'module.exports={activate(){}}');
+      db.setPluginState('example', { enabled: false, config: {} });
+      assert.ok(!plugins.list().some(p => p.id === 'example'), '列表不展示示例插件');
+      assert.ok(!fsMod.existsSync(exDir), '示例插件文件已移除');
+      assert.strictEqual(db.getPluginState('example'), null, '示例插件状态已清除');
+    });
+    await okAsync('插件：在线索引标注安装/升级状态并在线安装', async () => {
+      const onlineManifest = { ...testPluginManifest, id: 'check-online', name: '在线自检插件', version: '2.0.0', permissions: ['resource'] };
+      const zip = makeZip({ 'plugin.json': JSON.stringify(onlineManifest), 'index.js': testPluginCode });
+      const index = { plugins: [
+        { id: 'check-online', name: '在线自检插件', version: '2.0.0', author: 'check', description: '在线安装自检',
+          downloadUrl: 'https://raw.githubusercontent.com/ttt7788/pan115/main/plugins-dist/check-online.zip' },
+        { id: 'check-evil2', name: '第三方包', version: '9.9.9', downloadUrl: 'https://evil.example/x.zip' }
+      ] };
+      const mockFetch = async url => String(url).endsWith('plugins-index.json')
+        ? { ok: true, status: 200, headers: { get: () => null }, json: async () => index }
+        : { ok: true, status: 200, headers: { get: () => String(zip.length) }, arrayBuffer: async () => zip.buffer.slice(zip.byteOffset, zip.byteOffset + zip.length) };
+      let list = await plugins.onlineList(mockFetch);
+      assert.strictEqual(list.length, 1, '非本仓库下载地址的索引条目被拒绝');
+      assert.strictEqual(list[0].installed, false);
+      const info = await plugins.installOnline('check-online', mockFetch);
+      assert.strictEqual(info.id, 'check-online');
+      assert.strictEqual(info.version, '2.0.0');
+      list = await plugins.onlineList(mockFetch);
+      assert.strictEqual(list[0].installed, true, '安装后标注已安装');
+      assert.strictEqual(list[0].upgradable, false);
+      assert.strictEqual(plugins.compareVersion('1.1.0', '1.0.0'), 1);
+      assert.strictEqual(plugins.compareVersion('1.0.0', '1.0.0'), 0);
+      await plugins.uninstall('check-online');
+    });
+    await okAsync('插件：Gying 全名搜不到时主标题兜底，阶段日志与链接变体提取', async () => {
+      const gying = require(pathMod.join(__dirname, 'plugins-src/gying/index.js'));
+      let sourceFn = null;
+      const logs = [];
+      const cfg = { siteUrl: 'https://gying.example', username: '', password: '', cookie: 'PHPSESSID=x', includeMagnet: true, maxDetails: 8 };
+      const ctx = {
+        registerResourceSource: (name, fn) => { sourceFn = fn; },
+        config: { get: k => cfg[k], set: () => {} },
+        log: { info: m => logs.push(m), warn: m => logs.push(m), error: () => {} },
+        fetch: async (url) => {
+          const u = decodeURIComponent(String(url));
+          let body;
+          if (u.includes('/res/downurl/')) {
+            body = JSON.stringify({ code: 200, panlist: {
+              url: ['https://www.115.com/s/abc123_-x?pwd=zz99', 'barecode123', 'https://pan.quark.cn/s/q1'],
+              p: ['', '', ''], name: ['2160p WEB-DL', '1080p', '夸克版'], type: [5, 5, 2],
+              tname: ['迅雷', '百度', '夸克', '天翼', '移动', '115', '123', 'UC', '阿里'] },
+              downlist: { list: { m: [], t: [], s: [], u: ['magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567'] } } });
+          } else if (u.includes('q=饥饿游戏：收获日出')) {
+            body = '<script>_obj.search = {"l":{"title":[],"year":[],"d":[],"i":[]}};</script>';
+          } else {
+            body = '<script>_obj.search = {"l":{"title":["饥饿游戏：收获日出","饥饿游戏"],"year":[2026,2012],"d":["mv","mv"],"i":["a1","a2"]}};</script>';
+          }
+          return { status: 200, headers: { get: () => null, getSetCookie: () => [] }, text: async () => body };
+        }
+      };
+      gying.activate(ctx);
+      const out = await sourceFn({ title: '饥饿游戏：收获日出', year: 2026, mediaType: 'movie' });
+      assert.strictEqual(out.length, 3, '115 变体链接+裸分享码+磁力，夸克忽略，同名旧片不查详情');
+      assert.ok(out[0].url === 'https://www.115.com/s/abc123_-x' && out[0].receiveCode === 'zz99', 'www 域名与 pwd 提取码');
+      assert.ok(out[1].url === 'https://115.com/s/barecode123', '裸分享码拼 115 链接');
+      assert.ok(out[2].url.startsWith('magnet:?xt=urn:btih:'), 'downlist 完整磁力兜底');
+      assert.ok(logs.some(m => m.includes('搜索「饥饿游戏：收获日出」：结果 0 条')), '全名阶段日志');
+      assert.ok(logs.some(m => m.includes('搜索「饥饿游戏」：结果 2 条，匹配')), '主标题兜底阶段日志');
+      assert.ok(logs.some(m => m.includes('详情 1 条') && m.includes('115 2 条')), '详情链接阶段日志');
+      assert.deepStrictEqual(gying._test.keywordsFor('饥饿游戏：收获日出'), ['饥饿游戏：收获日出', '饥饿游戏', '饥饿游戏收获日出']);
+    });
   } finally {
-    for (const id of ['check-search', 'check-bad', 'check-evil']) {
+    for (const id of ['check-search', 'check-bad', 'check-evil', 'check-online']) {
       try { await plugins.uninstall(id); } catch { /* 已卸载 */ }
     }
   }
