@@ -2840,6 +2840,47 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
       const appJs = fsMod.readFileSync(pathMod.join(__dirname, 'public/app.js'), 'utf8');
       assert.ok(appJs.includes("schedule: '定时任务'"), '插件中心展示定时任务权限');
     });
+    await okAsync('插件：老九网盘 mock 解析（搜索页/详情页/115+磁力/提取码/年份过滤）', async () => {
+      const ljDir = pathMod.join(__dirname, 'plugins-src/laojiu');
+      const manifest = JSON.parse(fsMod.readFileSync(pathMod.join(ljDir, 'plugin.json'), 'utf8'));
+      assert.strictEqual(manifest.id, 'laojiu');
+      assert.strictEqual(manifest.minAppVersion, '1.0.0');
+      const onlineIndex = JSON.parse(fsMod.readFileSync(pathMod.join(__dirname, 'plugins-index.json'), 'utf8'));
+      assert.ok(onlineIndex.plugins.some(x => x.id === 'laojiu' && x.downloadUrl.endsWith('plugins-dist/laojiu.zip')), '在线索引含老九网盘');
+      assert.ok(fsMod.existsSync(pathMod.join(__dirname, 'plugins-dist/laojiu.zip')), '老九插件在线安装包存在');
+      const lj = require(pathMod.join(ljDir, 'index.js'));
+      const searchHtml = '<div class="card"><h3>自检片 (2026) 2160p WEB-DL</h3><p>简介</p><a href="/r/AbC123">详情</a></div>'
+        + '<div class="card"><h3>自检片 (2019) 1080p</h3><a href="/r/XyZ789">详情</a></div>'
+        + '<div class="card"><h3>别的片 (2026)</h3><a href="/r/QwE456">详情</a></div>';
+      const items = lj._test.parseSearchHtml(searchHtml);
+      assert.strictEqual(items.length, 3, '搜索页解析出 3 条详情');
+      assert.strictEqual(items[0].code, 'AbC123');
+      assert.ok(items[0].title.includes('自检片 (2026)'), '标题取详情链接前最近标题');
+      assert.ok(lj._test.titleMatches('自检片 (2026) 2160p', { title: '自检片', year: 2026 }), '片名+年份匹配');
+      assert.ok(!lj._test.titleMatches('自检片 (2019) 1080p', { title: '自检片', year: 2026 }), '年份差太多排除');
+      let sourceFn = null;
+      const cfg = { siteUrl: 'https://pan.example', includeMagnet: true, maxResults: 20 };
+      const ctx = {
+        registerResourceSource: (name, fn) => { sourceFn = fn; },
+        config: { get: k => cfg[k], set: () => {} },
+        log: { info: () => {}, warn: () => {}, error: () => {} },
+        fetch: async (url) => {
+          const u = String(url);
+          const body = u.includes('/r/AbC123')
+            ? '<h2>网盘资源 (3)</h2><a href="https://115.com/s/swabc123?password=<redacted>">115网盘</a> 提取码：a1b2 '
+              + '<a href="https://pan.quark.cn/s/xyz">夸克网盘</a> '
+              + '<span>magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=自检片</span>'
+            : searchHtml;
+          return { ok: true, status: 200, headers: { get: () => null }, text: async () => body };
+        }
+      };
+      lj.activate(ctx);
+      assert.ok(sourceFn, '注册了搜索源');
+      const out = await sourceFn({ title: '自检片', keyword: '自检片', year: 2026, mediaType: 'movie' });
+      assert.strictEqual(out.length, 2, '只收 115+磁力，夸克忽略、旧年份条目不打开');
+      assert.ok(out[0].url.includes('115.com/s/swabc123') && out[0].receiveCode === 'a1b2', '115 链接与提取码');
+      assert.ok(out[1].url.startsWith('magnet:?xt=urn:btih:'), '磁力');
+    });
   } finally {
     for (const id of ['check-search', 'check-bad', 'check-evil', 'check-online', 'telegram', 'check-tool', 'check-tool2', 'check-schedule', 'check-schedule2']) {
       try { await plugins.uninstall(id); } catch { /* 已卸载 */ }
