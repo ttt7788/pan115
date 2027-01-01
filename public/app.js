@@ -678,7 +678,11 @@ async function renderDetail(mediaType, tmdbId) {
   };
   const cacheBar = data => {
     const c = data.cache || {};
-    if (!c.searchedAt) return '';
+    // 没搜到资源不缓存：明确提示，下次打开会自动重新搜索
+    if (!c.searchedAt) {
+      return '<div class="res-cache-bar"><span>未搜到资源，未缓存，下次打开会自动重新搜索</span>'
+        + '<button class="ghost-btn res-refresh" type="button">重新搜索</button></div>';
+    }
     return `<div class="res-cache-bar"><span>上次搜索：${fmtSearchTime(c.searchedAt)}${c.expired ? ' · 缓存已过期，可重新搜索' : ' · 已缓存，下次打开直接显示'}</span>`
       + '<button class="ghost-btn res-refresh" type="button">重新搜索</button></div>';
   };
@@ -2128,8 +2132,8 @@ async function renderSettings(initialTab) {
           ${F.text('set-update-source', '代码更新源地址', s.updateSource || '', '默认从 GitHub 更新，一般不用改')}
         </div>
         <button class="ghost-btn" id="code-check" type="button">检查更新</button>
-        <button class="primary-btn" id="code-update" type="button">一键更新</button>
-        <span class="muted" id="code-update-result"></span>
+        <button class="primary-btn" id="code-update" type="button" disabled title="先检查更新，确认有新版本后才能一键更新">一键更新</button>
+        <span class="muted" id="code-update-result">先检查更新，确认有新版本后才能一键更新</span>
         <div class="update-progress hidden" id="code-update-progress" aria-live="polite">
           <div class="update-progress-track"><div class="update-progress-bar" id="code-update-bar"></div></div>
           <div class="update-progress-text" id="code-update-text">正在检查更新…</div>
@@ -2312,8 +2316,16 @@ async function renderSettings(initialTab) {
       document.querySelectorAll('.stab-panel').forEach(p => p.classList.toggle('hidden', p.dataset.panel !== initialTab));
     }
     const checkBtn = document.getElementById('code-check');
+    // 一键更新门禁：只有检查到新版本才启用按钮，未检查/已是最新/检查失败都禁用并说明
+    const setUpdateGate = (canUpdate, hint) => {
+      const b = document.getElementById('code-update');
+      if (b) b.disabled = !canUpdate;
+      const out = document.getElementById('code-update-result');
+      if (out) out.textContent = hint || '';
+    };
     checkBtn?.addEventListener('click', async () => {
       checkBtn.disabled = true; checkBtn.textContent = '检查中…';
+      setUpdateGate(false, '正在检查更新…');
       try {
         await api('/api/settings', postJson({ updateSource: val('set-update-source') }));
         const r = await api('/api/update/check');
@@ -2324,9 +2336,16 @@ async function renderSettings(initialTab) {
             '<div class="changelog-entry"><strong>v' + esc(e.version) + '</strong><ul>' +
             (e.items || []).map(i => '<li>' + esc(i) + '</li>').join('') + '</ul></div>').join('')
             || '<p class="muted">暂无更新说明。</p>');
+        setUpdateGate(!!r.hasUpdate, r.hasUpdate
+          ? '有新版本 v' + r.latestVersion + '，可以一键更新'
+          : '已是最新版本，无需更新');
         toast(r.message);
-      } catch (e) { toast(e.message); }
+      } catch (e) { setUpdateGate(false, '检查更新失败：' + e.message); toast(e.message); }
       checkBtn.disabled = false; checkBtn.textContent = '检查更新';
+    });
+    // 改了更新源地址，之前的检查结果作废，必须重新检查
+    document.getElementById('set-update-source')?.addEventListener('input', () => {
+      setUpdateGate(false, '更新源已变更，请重新检查更新');
     });
     const updateBtn = document.getElementById('code-update');
     const updateOut = document.getElementById('code-update-result');
@@ -2361,7 +2380,7 @@ async function renderSettings(initialTab) {
         } catch { sawDown = true; }
         if (Date.now() - startedAt > 60000) {
           updateText.textContent = '自动重启等待超时，请手动刷新页面';
-          updateBtn.disabled = false;
+          setUpdateGate(false, '请刷新页面后重新检查更新');
           return;
         }
         setTimeout(poll, 1000);
@@ -2379,29 +2398,28 @@ async function renderSettings(initialTab) {
           showUpdateProgress(st);
           if (st.state === 'done') {
             if (st.restarting) { waitRestartAndReload(); return; }
-            updateOut.textContent = st.message + (st.updated && st.updated.length ? '：' + st.updated.join('、') : '');
             toast(st.message);
-            updateBtn.disabled = false;
+            setUpdateGate(false, st.message + (st.updated && st.updated.length ? '：' + st.updated.join('、') : '') + '；如需再更新请重新检查');
             return;
           }
           if (st.state === 'error') {
             updateBar.classList.remove('indeterminate');
             updateText.textContent = st.error || st.message || '更新失败';
             toast(st.error || '更新失败');
-            updateBtn.disabled = false;
+            setUpdateGate(false, '更新失败，请重新检查更新后再试');
             return;
           }
-          if (st.state !== 'running') { updateBtn.disabled = false; return; }
+          if (st.state !== 'running') { setUpdateGate(false, '先检查更新，确认有新版本后才能一键更新'); return; }
           await new Promise(r => setTimeout(r, 500));
         }
       } catch (e) {
-        if (seq === routeSeq) { updateText.textContent = e.message; updateBtn.disabled = false; }
+        if (seq === routeSeq) { updateText.textContent = e.message; setUpdateGate(false, '请重新检查更新'); }
       } finally { updatePolling = false; }
     }
     updateBtn?.addEventListener('click', async () => {
       // 点击立即反馈，不等接口返回
       updateBtn.disabled = true;
-      showUpdateProgress({ state: 'running', percent: 5, message: '正在检查更新…' });
+      showUpdateProgress({ state: 'running', percent: 5, message: '正在更新…' });
       try {
         await api('/api/settings', postJson({ updateSource: val('set-update-source') }));
         const st = await api('/api/update/pull', { method: 'POST' });
@@ -2412,7 +2430,7 @@ async function renderSettings(initialTab) {
         updateBar.classList.remove('indeterminate');
         updateText.textContent = e.message;
         toast(e.message);
-        updateBtn.disabled = false;
+        setUpdateGate(false, e.message);
       }
     });
     // 进入设置页时若更新正在进行，恢复进度显示
