@@ -671,13 +671,33 @@ async function renderDetail(mediaType, tmdbId) {
   if (loginBtn) loginBtn.addEventListener('click', openLogin);
   if (!authed) return;
 
+  const fmtSearchTime = ts => {
+    const d = new Date(ts);
+    const p = n => String(n).padStart(2, '0');
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  };
+  const cacheBar = data => {
+    const c = data.cache || {};
+    if (!c.searchedAt) return '';
+    return `<div class="res-cache-bar"><span>上次搜索：${fmtSearchTime(c.searchedAt)}${c.expired ? ' · 缓存已过期，可重新搜索' : ' · 已缓存，下次打开直接显示'}</span>`
+      + '<button class="ghost-btn res-refresh" type="button">重新搜索</button></div>';
+  };
+  async function loadResources(refresh) {
   try {
-    const data = await api(`/api/title/${encodeURIComponent(mediaType)}/${encodeURIComponent(tmdbId)}/resources`);
+    const box0 = document.getElementById('resources');
+    if (refresh && box0) box0.innerHTML = searchLoading();
+    const data = await api(`/api/title/${encodeURIComponent(mediaType)}/${encodeURIComponent(tmdbId)}/resources` + (refresh ? '?refresh=1' : ''));
     if (seq !== routeSeq) return;
     const box = document.getElementById('resources');
+    if (!box) return;
+    const bindRefresh = () => {
+      const b = box.querySelector('.res-refresh');
+      if (b) b.addEventListener('click', () => { b.disabled = true; loadResources(true); });
+    };
     const magnets = data.magnets || [];
     if (!data.total && !magnets.length) {
-      box.innerHTML = '<div class="empty">暂时没搜到网盘资源。可以先订阅，之后资源补充进来会自动处理。</div>';
+      box.innerHTML = cacheBar(data) + '<div class="empty">暂时没搜到网盘资源。可以先订阅，之后资源补充进来会自动处理。</div>';
+      bindRefresh();
       return;
     }
     const epTag = e => 'E' + String(e).padStart(2, '0');
@@ -775,7 +795,7 @@ async function renderDetail(mediaType, tmdbId) {
       ? groups.map(g => ({ source: g.source, count: (g.items || []).length || 1, score: g.displayScore, html: () => groupCard(g) }))
       : data.items.map(r => ({ source: r.source, count: 1, score: r.qualityScore, html: () => itemRow(r) }));
     const magnetEntries = magnets.map((m, i) => ({ source: m.source, count: 1, score: m.qualityScore, html: () => magnetRow(m, i) }));
-    box.innerHTML = (data.total
+    box.innerHTML = cacheBar(data) + (data.total
       ? byChannel(resEntries).map(ch => channelSection(ch, e => e.html())).join('')
       : '<div class="empty">暂时没搜到网盘资源，下面有磁力可以推送离线下载。</div>')
       + (magnets.length
@@ -809,11 +829,14 @@ async function renderDetail(mediaType, tmdbId) {
       }));
     box.querySelectorAll('.copy-code').forEach(b => b.addEventListener('click', () =>
       copyText(b.dataset.code, '提取码已复制')));
+    bindRefresh();
   } catch (e) {
     if (seq !== routeSeq) return;
     const box = document.getElementById('resources');
     if (box) box.innerHTML = '<div class="empty">资源搜索失败：' + esc(e.message) + '</div>';
   }
+  }
+  loadResources(false);
 }
 
 /* ---------------- 订阅（后台） ---------------- */
@@ -1903,6 +1926,7 @@ async function renderSettings(initialTab) {
             [['2160p', '2160p / 4K'], ['1080p', '1080p'], ['720p', '720p'], ['', '不偏好']])}
           ${F.num('set-search-minsize', '最小体积过滤（MB，0=不过滤）', s.searchMinSizeMB)}
           ${F.num('set-search-limit', '每源结果上限', s.searchPerSourceLimit)}
+          ${F.num('set-resource-cache-hours', '资源缓存有效期（小时）', s.resourceCacheHours != null ? s.resourceCacheHours : 24)}
           ${F.area('set-search-exclude', '排除关键词（每行一个）', (s.searchExcludeKeywords || []).join('\n'), 2)}
         </div>
         <button class="primary-btn save-tab" data-save="search">保存搜索设置</button>
@@ -2148,7 +2172,8 @@ async function renderSettings(initialTab) {
         pansouEnabled: chk('set-pansou-on'), pansouApiUrl: val('set-pansou-api'),
         searchTimeoutSec: num('set-search-timeout'),
         searchQualityPreference: val('set-search-quality'), searchMinSizeMB: num('set-search-minsize'),
-        searchPerSourceLimit: num('set-search-limit'), searchExcludeKeywords: lines('set-search-exclude')
+        searchPerSourceLimit: num('set-search-limit'), resourceCacheHours: num('set-resource-cache-hours'),
+        searchExcludeKeywords: lines('set-search-exclude')
       }),
       pan115: () => ({ pan115Cookie: val('set-cookie') }),
       dirs: () => ({
