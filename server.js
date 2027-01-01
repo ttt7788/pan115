@@ -691,7 +691,7 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { error: '代理地址格式不对，应如 http://127.0.0.1:7890 或 socks5://127.0.0.1:10808' });
       }
       const useProxy = enabled ? (proxy || 'env') : false; // 留空回退环境变量；关闭则直连
-      const channel = ((cur.tgChannels || []).find(c => c && c.enabled !== false) || {}).name || 'telegram';
+      const channel = 'telegram'; // TG 频道搜索已改为插件，代理测试仍探 t.me 域名通不通
       const tmdbBase = (cur.tmdbApiBase || 'https://api.tmdb.org/3').replace(/\/$/, '');
       const tmdbUrl = tmdbBase + '/configuration' + (cur.tmdbApiKey && !cur.tmdbReadToken && cur.tmdbAuthMode !== 'v4'
         ? '?api_key=' + encodeURIComponent(cur.tmdbApiKey) : '');
@@ -778,10 +778,6 @@ const server = http.createServer(async (req, res) => {
         for (const k of ['trending', 'movie', 'tv']) {
           if (typeof body.homeSections[k] === 'boolean') patch.homeSections[k] = body.homeSections[k];
         }
-      }
-      if (body.tgChannels !== undefined) patch.tgChannels = config.normalizeChannels(body.tgChannels);
-      if (Array.isArray(body.pansouChannels)) {
-        patch.pansouChannels = body.pansouChannels.map(x => String(x).trim().replace(/^@/, '')).filter(Boolean).slice(0, 30);
       }
       if (Array.isArray(body.searchExcludeKeywords)) {
         patch.searchExcludeKeywords = body.searchExcludeKeywords.map(x => String(x).trim()).filter(Boolean).slice(0, 50);
