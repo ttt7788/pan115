@@ -77,6 +77,21 @@ CREATE TABLE IF NOT EXISTS logs (
 CREATE INDEX IF NOT EXISTS idx_logs_at ON logs(at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level, id DESC);
 CREATE INDEX IF NOT EXISTS idx_logs_module ON logs(module, id DESC);
+-- 资源采集库：TMDB 最新数据采集标记，挂在 titles 复合身份上，不污染订阅/资源数据
+CREATE TABLE IF NOT EXISTS catalog (
+  title_id TEXT PRIMARY KEY,
+  sources TEXT DEFAULT '[]',          -- 采集来源 JSON 数组，如 ["热门电影","正在热映"]
+  popularity REAL DEFAULT 0,          -- TMDB 热度
+  release_date TEXT DEFAULT '',
+  first_seen_at INTEGER,
+  last_seen_at INTEGER                -- 最近一次采集时间
+);
+CREATE INDEX IF NOT EXISTS idx_catalog_pop ON catalog(popularity DESC);
+CREATE INDEX IF NOT EXISTS idx_catalog_seen ON catalog(last_seen_at DESC);
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT
+);
 `);
 
 const now = () => Date.now();
@@ -278,10 +293,113 @@ function cleanupLogs(cutoffAt) {
   return Number(db.prepare('DELETE FROM logs WHERE at<?').run(cutoffAt).changes || 0);
 }
 
+/* ---------------- 资源采集库（TMDB 采集） ---------------- */
+/**
+ * 采集入库：复用 titles 复合身份；已存在条目只刷新基础信息，
+ * extra 与详情数据（演职/季信息）合并保留，不覆盖订阅相关数据。
+ * 返回 { isNew } —— 是否首次进入采集库。
+ */
+function upsertCatalogTitle(t, source) {
+  const exist = getTitle(t.id);
+  const merged = {
+    ...t,
+    poster: t.poster || (exist && exist.poster) || null,
+    backdrop: t.backdrop || (exist && exist.backdrop) || null,
+    overview: t.overview || (exist && exist.overview) || '',
+    genres: (t.genres && t.genres.length) ? t.genres : (exist ? exist.genres : []),
+    seasons: exist ? exist.seasons : (t.seasons || null),
+    extra: { ...(exist ? exist.extra : {}), ...(t.extra || {}) }
+  };
+  // 详情才有的字段（演职等）采集数据没有，合并时保留旧值
+  if (exist) for (const k of ['cast', 'directors', 'creators', 'imdbId', 'runtime', 'numberOfSeasons', 'numberOfEpisodes']) {
+    if (merged.extra[k] == null && exist.extra[k] != null) merged.extra[k] = exist.extra[k];
+  }
+  upsertTitle(merged);
+  const row = db.prepare('SELECT sources, first_seen_at FROM catalog WHERE title_id=?').get(t.id);
+  const sources = row ? safeJson(row.sources || '[]', []) : [];
+  if (source && !sources.includes(source)) sources.push(source);
+  const ts = now();
+  db.prepare(`INSERT INTO catalog(title_id,sources,popularity,release_date,first_seen_at,last_seen_at)
+    VALUES(?,?,?,?,?,?)
+    ON CONFLICT(title_id) DO UPDATE SET sources=excluded.sources,popularity=excluded.popularity,
+      release_date=CASE WHEN excluded.release_date<>'' THEN excluded.release_date ELSE release_date END,
+      last_seen_at=excluded.last_seen_at`)
+    .run(t.id, JSON.stringify(sources), Number((t.extra && t.extra.popularity) || 0),
+      String((t.extra && t.extra.releaseDate) || ''), row ? row.first_seen_at : ts, ts);
+  return { isNew: !row };
+}
+
+function catalogWhere({ type, genre, year, q } = {}) {
+  const cond = [], args = [];
+  if (type === 'movie' || type === 'tv') { cond.push('t.media_type=?'); args.push(type); }
+  if (genre) {
+    cond.push("t.genres LIKE ? ESCAPE '\\'");
+    args.push('%"name":"' + String(genre).replace(/[\\%_"]/g, c => '\\' + c) + '"%');
+  }
+  if (year && /^\d{4}$/.test(String(year))) { cond.push('t.year=?'); args.push(Number(year)); }
+  if (q) {
+    const kw = '%' + String(q).replace(/[\\%_]/g, c => '\\' + c) + '%';
+    cond.push("(t.title LIKE ? ESCAPE '\\' OR t.original_title LIKE ? ESCAPE '\\')");
+    args.push(kw, kw);
+  }
+  return { sql: cond.length ? ' WHERE ' + cond.join(' AND ') : '', args };
+}
+const CATALOG_SORTS = {
+  popularity: 'c.popularity DESC, t.rating DESC',
+  rating: 't.rating DESC, c.popularity DESC',
+  collected: 'c.last_seen_at DESC, c.popularity DESC',
+  release: 'c.release_date DESC, c.popularity DESC'
+};
+/** 资源库列表：海报墙数据 + 订阅状态 + 筛选面（类型/年份） */
+function listCatalog({ type, genre, year, q, sort, limit = 60, offset = 0 } = {}) {
+  const cap = Math.min(200, Math.max(1, Math.floor(Number(limit)) || 60));
+  const off = Math.max(0, Math.floor(Number(offset)) || 0);
+  const w = catalogWhere({ type, genre, year, q });
+  const order = CATALOG_SORTS[sort] || CATALOG_SORTS.popularity;
+  const base = ' FROM catalog c JOIN titles t ON t.id=c.title_id LEFT JOIN subscriptions s ON s.title_id=c.title_id';
+  const total = Number(db.prepare('SELECT COUNT(*) AS c' + base + w.sql).get(...w.args).c);
+  const rows = db.prepare('SELECT t.*, c.sources, c.popularity, c.release_date, c.first_seen_at, c.last_seen_at, s.status AS sub_status'
+    + base + w.sql + ' ORDER BY ' + order + ' LIMIT ? OFFSET ?').all(...w.args, cap, off);
+  const list = rows.map(r => ({
+    ...rowToTitle(r),
+    sources: safeJson(r.sources || '[]', []),
+    popularity: r.popularity || 0,
+    releaseDate: r.release_date || '',
+    firstSeenAt: r.first_seen_at, lastSeenAt: r.last_seen_at,
+    subscribed: !!r.sub_status, subscriptionStatus: r.sub_status || null
+  }));
+  // 筛选面：库内实际存在的类型与年份
+  const genreSet = new Set();
+  for (const r of db.prepare('SELECT t.genres FROM catalog c JOIN titles t ON t.id=c.title_id').all()) {
+    for (const g of safeJson(r.genres || '[]', [])) if (g && g.name) genreSet.add(g.name);
+  }
+  const years = db.prepare('SELECT DISTINCT t.year AS y FROM catalog c JOIN titles t ON t.id=c.title_id WHERE t.year IS NOT NULL ORDER BY t.year DESC')
+    .all().map(r => r.y);
+  return { list, total, genres: [...genreSet].sort(), years };
+}
+function catalogStats() {
+  const r = db.prepare('SELECT COUNT(*) AS total, MAX(last_seen_at) AS last_at FROM catalog').get();
+  const byType = db.prepare('SELECT t.media_type AS mt, COUNT(*) AS c FROM catalog c JOIN titles t ON t.id=c.title_id GROUP BY t.media_type').all();
+  return {
+    total: Number(r.total || 0), lastCollectedAt: r.last_at || 0,
+    movies: Number((byType.find(x => x.mt === 'movie') || {}).c || 0),
+    tvs: Number((byType.find(x => x.mt === 'tv') || {}).c || 0)
+  };
+}
+function getMeta(key) {
+  const r = db.prepare('SELECT value FROM meta WHERE key=?').get(key);
+  return r ? safeJson(r.value, r.value) : null;
+}
+function setMeta(key, value) {
+  db.prepare('INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+    .run(key, JSON.stringify(value));
+}
+
 module.exports = {
   db, upsertTitle, getTitle, upsertResources, listResources, markResourceDead, clearResourceDead,
   getSubscription, createSubscription, updateSubscription, listSubscriptions, deleteSubscription, getResource,
   addOrganizeRecord, listOrganizeRecords,
   addStrmFile, getStrmFile, listStrmFiles, listAllStrmFiles, deleteStrmFiles, deleteStrmFile, updateStrmPickcode, updateStrmRelPath,
-  insertLogs, queryLogs, exportLogs, clearLogs, cleanupLogs
+  insertLogs, queryLogs, exportLogs, clearLogs, cleanupLogs,
+  upsertCatalogTitle, listCatalog, catalogStats, getMeta, setMeta
 };
