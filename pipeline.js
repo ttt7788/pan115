@@ -19,7 +19,7 @@ const resourceGroup = require('./resource-group');
 
 const running = new Set();
 const rerunQueue = new Map(); // titleId -> {origin, opts} 运行中再次触发时排队，结束后重跑一次
-const retryTimers = new Map(); // titleId -> 定时器，全部候选临时失败后自动再试（防重复）
+const retryTimers = new Map(); // titleId -> 定时器（临时失败重试 / 无资源定时再找共用，同一订阅只保留一个，取消订阅时统一清掉）
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -41,6 +41,16 @@ function settleMs() {
 function retryLaterMs() {
   const v = Number(process.env.PAN115_RETRY_LATER_MS);
   return Number.isFinite(v) && v > 0 ? v : 10 * 60 * 1000;
+}
+/** 自动查找仍无资源（未上映/资源还没出）后再次查找的间隔：默认 6 小时，避免高频搜 TG；测试可用 PAN115_SEARCH_AGAIN_MS 缩短 */
+function searchAgainMs() {
+  const v = Number(process.env.PAN115_SEARCH_AGAIN_MS);
+  return Number.isFinite(v) && v > 0 ? v : 6 * 60 * 60 * 1000;
+}
+function humanDelay(ms) {
+  if (ms >= 60 * 60 * 1000) return '约 ' + Math.round(ms / 360000) / 10 + ' 小时';
+  if (ms >= 60 * 1000) return '约 ' + Math.round(ms / 60000) + ' 分钟';
+  return '约 ' + Math.max(1, Math.round(ms / 1000)) + ' 秒';
 }
 
 /* 确凿坏链 errno：分享不存在/已取消/已删除/过期、违规。其余（含提取码错误）必须复核后才可标坏链 */
@@ -98,23 +108,35 @@ function preflightStrm(title, sub, detail) {
   catch (e) { if (isLocalFsError(e)) { failLocalFs(title, sub, detail, e); return false; } throw e; }
 }
 
-/** 全部候选临时失败：置 waiting 并安排定时自动再试（同一订阅只保留一个定时器） */
-function scheduleRetry(titleId, origin, detail) {
-  const delay = retryLaterMs();
-  detail.nextRetryAt = Date.now() + delay;
+/** 安排定时重跑流水线（同一订阅只保留一个定时器，新安排覆盖旧的） */
+function scheduleTimer(titleId, origin, delay, label) {
   const old = retryTimers.get(titleId);
   if (old) clearTimeout(old);
   const timer = setTimeout(() => {
     retryTimers.delete(titleId);
     const sub = db.getSubscription(titleId);
     if (!sub || (sub.status !== 'waiting' && sub.status !== 'failed')) return;
-    logger.info('transfer', '定时自动重试订阅（' + titleId + '）');
+    logger.info('transfer', label + '（' + titleId + '）');
     processSubscription(titleId, origin).catch(() => {});
   }, delay);
   if (timer.unref) timer.unref();
   retryTimers.set(titleId, timer);
+  return Date.now() + delay;
+}
+/** 全部候选临时失败：置 waiting 并安排定时自动再试 */
+function scheduleRetry(titleId, origin, detail) {
+  delete detail.nextSearchAt;
+  detail.nextRetryAt = scheduleTimer(titleId, origin, retryLaterMs(), '定时自动重试订阅');
   return detail.nextRetryAt;
 }
+/** 自动查找仍无可用资源：长间隔后自动再找（重跑流水线会再次搜索），不走 10 分钟临时失败重试 */
+function scheduleSearchAgain(titleId, origin, detail, delayOverride) {
+  const delay = Number.isFinite(delayOverride) && delayOverride >= 0 ? delayOverride : searchAgainMs();
+  detail.nextSearchAt = scheduleTimer(titleId, origin, delay, '定时自动再找资源');
+  detail.nextRetryAt = detail.nextSearchAt;
+  return detail.nextSearchAt;
+}
+function hasRetryTimer(titleId) { return retryTimers.has(titleId); }
 
 function logEvent(detail, msg) {
   detail.events = detail.events || [];
@@ -564,16 +586,55 @@ async function processSubscription(titleId, origin, opts = {}) {
     const detail = sub.detail || {};
     const preferredId = opts.preferredResourceId || detail.preferredResourceId || null;
     const preferredIds = (opts.preferredResourceIds || detail.preferredResourceIds || []).map(Number).filter(Boolean);
-    let candidates = db.listResources(titleId).filter(r => r.panType === '115' && !r.dead && r.shareCode);
-    const washCfg = quality.washConfig(config.get().wash);
-    if (washCfg.excludeCam) {
-      // 枪版排除：自动选择不选枪版；用户手动指定该条时仍尊重手动选择
-      candidates = candidates.filter(r => Number(r.id) === Number(preferredId) || preferredIds.includes(Number(r.id)) || !qualityInfo(r).cam);
-    }
-    candidates.sort((a, b) => effectiveScore(b) - effectiveScore(a));
-    if (preferredId) {
-      const i = candidates.findIndex(r => r.id === Number(preferredId));
-      if (i > 0) candidates.unshift(candidates.splice(i, 1)[0]);
+    const loadCandidates = () => {
+      let list = db.listResources(titleId).filter(r => r.panType === '115' && !r.dead && r.shareCode);
+      if (quality.washConfig(config.get().wash).excludeCam) {
+        // 枪版排除：自动选择不选枪版；用户手动指定该条时仍尊重手动选择
+        list = list.filter(r => Number(r.id) === Number(preferredId) || preferredIds.includes(Number(r.id)) || !qualityInfo(r).cam);
+      }
+      list.sort((a, b) => effectiveScore(b) - effectiveScore(a));
+      if (preferredId) {
+        const i = list.findIndex(r => r.id === Number(preferredId));
+        if (i > 0) list.unshift(list.splice(i, 1)[0]);
+      }
+      return list;
+    };
+    let candidates = loadCandidates();
+    if (!candidates.length && !preferredId && !preferredIds.length) {
+      // 卡片直接订阅（没打开过详情页）本地库还没有资源：先自动查找（TG+盘搜，只把 115 入库，磁力不进自动转存）再继续流水线。
+      // 已有候选时不重复搜索，避免详情页订阅双搜；手动指定资源时不搜索，尊重指定。
+      logger.info('search', '《' + title.title + '》本地库暂无可用 115 资源，正在自动查找资源');
+      logEvent(detail, '本地库暂无可用资源，正在自动查找资源…');
+      setStatus(sub, detail.usedResourceId ? 'done' : 'waiting', detail);
+      let found115 = [];
+      try {
+        const found = await search.searchResources(title.title, title.year);
+        found115 = (Array.isArray(found) ? found : (found && found.resources) || [])
+          .filter(r => r && r.panType === '115' && r.shareCode);
+      } catch (e) {
+        // 搜索失败不误标坏链：置 waiting，长间隔后自动再找
+        detail.lastError = '自动查找资源失败：' + e.message + '，已安排' + humanDelay(searchAgainMs()) + '后自动再找';
+        logger.warn('search', '《' + title.title + '》' + detail.lastError);
+        logEvent(detail, detail.lastError);
+        if (!detail.usedResourceId) scheduleSearchAgain(titleId, origin, detail);
+        setStatus(sub, detail.usedResourceId ? 'done' : 'waiting', detail);
+        return;
+      }
+      if (found115.length) db.upsertResources(titleId, found115);
+      candidates = loadCandidates();
+      if (!candidates.length) {
+        detail.lastError = '自动查找后暂无可用 115 资源（可能尚未上映或资源还没出），已安排' + humanDelay(searchAgainMs()) + '后自动再找';
+        logger.info('search', '《' + title.title + '》' + detail.lastError);
+        logEvent(detail, detail.lastError);
+        if (!detail.usedResourceId) scheduleSearchAgain(titleId, origin, detail);
+        setStatus(sub, detail.usedResourceId ? 'done' : 'waiting', detail);
+        return;
+      }
+      delete detail.lastError;
+      delete detail.nextRetryAt;
+      delete detail.nextSearchAt;
+      logger.info('search', '《' + title.title + '》自动查找找到 ' + candidates.length + ' 条可用 115 资源，继续转存');
+      logEvent(detail, '自动查找找到 ' + candidates.length + ' 条可用资源，继续转存');
     }
     if (!candidates.length) {
       logger.info('transfer', '《' + title.title + '》本地库暂无可用 115 资源，等待补充');
@@ -717,6 +778,7 @@ async function processSubscription(titleId, origin, opts = {}) {
         await finishOrganize(title, sub, detail, plan, cand, origin, detail._washReason || '首次入库');
         delete detail.lastError;
         delete detail.nextRetryAt;
+        delete detail.nextSearchAt;
         delete detail._washReason;
         delete detail.preferredResourceId;
         db.updateSubscription(sub.id, 'done', detail);
@@ -758,6 +820,11 @@ async function processSubscription(titleId, origin, opts = {}) {
     }
     logger.warn('transfer', '《' + title.title + '》全部 115 资源均为坏链，等待新资源' + (lastErr ? '（' + lastErr.message + '）' : ''));
     detail.lastError = '全部 115 资源均为坏链，等待新资源' + (lastErr ? '（' + lastErr.message + '）' : '');
+    if (!preferredId && !preferredIds.length) {
+      // 长间隔后自动再找新资源（重跑时无可用候选会触发搜索），不用手动重试
+      scheduleSearchAgain(titleId, origin, detail);
+      detail.lastError += '，已安排' + humanDelay(searchAgainMs()) + '后自动再找';
+    }
     logEvent(detail, detail.lastError);
     setStatus(sub, 'waiting', detail);
   } catch (e) {
@@ -779,16 +846,34 @@ async function processSubscription(titleId, origin, opts = {}) {
   }
 }
 
-/** 服务重启恢复：转存/整理中途被打断的订阅自动续跑；等待资源且已有可用资源的也续跑 */
+/**
+ * 服务重启恢复：转存/整理中途被打断的订阅自动续跑；等待资源且已有可用资源的也续跑；
+ * 等待资源且本地无可用资源的（卡片订阅/未上映）恢复定时再找——按 detail.nextSearchAt
+ * 的剩余时间安排，已过期或旧版没记时间则重启后约 1 分钟内再找一次，不高频搜 TG。
+ * 手动指定资源的等待订阅不自动搜索，不安排再找。
+ */
 function resumeOnStartup(origin) {
   let n = 0;
   for (const s of db.listSubscriptions()) {
     const stuck = s.status === 'transferring' || s.status === 'organizing';
     const waitingReady = s.status === 'waiting' && db.listResources(s.titleId).some(r => !r.dead && r.shareCode);
-    if (!stuck && !waitingReady) continue;
+    if (stuck || waitingReady) {
+      n++;
+      logger.info('system', '重启恢复订阅：《' + (s.title || s.titleId) + '》状态 ' + s.status + '，自动续跑');
+      setImmediate(() => processSubscription(s.titleId, origin).catch(() => {}));
+      continue;
+    }
+    if (s.status !== 'waiting') continue;
+    const detail = s.detail || {};
+    if (detail.usedResourceId || detail.preferredResourceId || (detail.preferredResourceIds || []).length) continue;
+    const remain = detail.nextSearchAt ? detail.nextSearchAt - Date.now() : null;
+    const delay = remain != null && remain > 0
+      ? Math.min(remain, searchAgainMs())
+      : Math.min(searchAgainMs(), 60 * 1000);
+    scheduleSearchAgain(s.titleId, origin, detail, delay);
+    db.updateSubscription(s.id, 'waiting', detail);
     n++;
-    logger.info('system', '重启恢复订阅：《' + (s.title || s.titleId) + '》状态 ' + s.status + '，自动续跑');
-    setImmediate(() => processSubscription(s.titleId, origin).catch(() => {}));
+    logger.info('system', '重启恢复订阅：《' + (s.title || s.titleId) + '》等待资源，已安排' + humanDelay(delay) + '后自动再找');
   }
   return n;
 }
@@ -974,6 +1059,7 @@ async function cancelSubscription(subscriptionId, { deleteFiles = false } = {}) 
   const sub = db.listSubscriptions().find(x => x.id === Number(subscriptionId));
   if (!sub) throw new Error('订阅不存在');
   if (running.has(sub.titleId)) throw new Error('该订阅正在处理中，请稍后再取消');
+  // 临时失败重试与无资源定时再找共用 retryTimers，取消时一并清掉
   const timer = retryTimers.get(sub.titleId);
   if (timer) { clearTimeout(timer); retryTimers.delete(sub.titleId); }
   rerunQueue.delete(sub.titleId);
@@ -1032,5 +1118,5 @@ async function cancelSubscription(subscriptionId, { deleteFiles = false } = {}) 
 
 module.exports = {
   subscribe, processSubscription, resumeOnStartup, ensureDirs, ensureCategoryPath, ensureAllCategoryDirs, existingCategoryPaths, transferCandidate, applyPlan,
-  washDecision, effectiveScore, qualityInfo, approveReview, skipReview, previewPending, organizePending, processGroupResources, verifyDead, finishOrganize, setStatus, isLocalFsError, cancelSubscription
+  washDecision, effectiveScore, qualityInfo, approveReview, skipReview, previewPending, organizePending, processGroupResources, verifyDead, finishOrganize, setStatus, isLocalFsError, cancelSubscription, hasRetryTimer, searchAgainMs
 };
