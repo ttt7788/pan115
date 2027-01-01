@@ -42,9 +42,23 @@
       "key": "maxDetails",
       "label": "最多查详情条数",
       "type": "number"
+    },
+    {
+      "default": "",
+      "help": "留空用固定 Chrome UA；保持不变可让 Gying 识别为同一设备，改动后会重新登录",
+      "key": "userAgent",
+      "label": "User-Agent（可选）",
+      "type": "text"
+    },
+    {
+      "default": false,
+      "help": "勾选保存后清除已保存的登录会话并解除登录退避，下次搜索重新登录",
+      "key": "clearSession",
+      "label": "清除登录会话",
+      "type": "boolean"
     }
   ],
-  "description": "搜索 Gying 站点的 115 网盘与磁力资源（移植自 PanSou gying 插件）。需填 Gying 账号密码或 Cookie。",
+  "description": "搜索 Gying 站点的 115 网盘与磁力资源。登录会话保存复用、保持同一设备；需填 Gying 账号密码或 Cookie。",
   "entry": "index.js",
   "id": "gying",
   "name": "Gying 搜索",
@@ -53,5 +67,5 @@
     "network",
     "config"
   ],
-  "version": "1.1.0"
+  "version": "1.2.0"
 }
