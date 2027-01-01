@@ -21,16 +21,18 @@ async function readTextCapped(r, maxBytes) {
   }
   return Buffer.concat(chunks).toString('utf8');
 }
+// 严格按 host 白名单分类（子串匹配会把 x115.com、115.com.evil.com、
+// 其他网盘链接里嵌的 115.com/s/... 误判成 115，曾导致迅雷资源混入）
 const PAN_RULES = [
-['115', /(?:115\.com|115cdn\.com|anxia\.com)\/s\/([A-Za-z0-9]+)/i],
-['quark', /pan\.quark\.cn\/s\/([A-Za-z0-9]+)/i],
-['baidu', /pan\.baidu\.com\/s\/([A-Za-z0-9_-]+)/i],
-['aliyun', /(?:aliyundrive\.com|alipan\.com)\/s\/([A-Za-z0-9]+)/i],
-['xunlei', /pan\.xunlei\.com\/s\/([A-Za-z0-9_-]+)/i],
-['123', /(?:123pan\.com|123684\.com|123865\.com|123912\.com)\/s\/([A-Za-z0-9_-]+)/i],
-['tianyi', /cloud\.189\.cn\/(?:t\/|web\/share\?code=)([A-Za-z0-9]+)/i],
-['uc', /drive\.uc\.cn\/s\/([A-Za-z0-9]+)/i],
-['pikpak', /mypikpak\.com\/s\/([A-Za-z0-9_-]+)/i]
+['115', ['115.com', '115cdn.com', 'anxia.com'], /^\/s\/([A-Za-z0-9]+)/],
+['quark', ['pan.quark.cn'], /^\/s\/([A-Za-z0-9]+)/],
+['baidu', ['pan.baidu.com'], /^\/s\/([A-Za-z0-9_-]+)/],
+['aliyun', ['aliyundrive.com', 'alipan.com'], /^\/s\/([A-Za-z0-9]+)/],
+['xunlei', ['pan.xunlei.com'], /^\/s\/([A-Za-z0-9_-]+)/],
+['123', ['123pan.com', '123684.com', '123865.com', '123912.com'], /^\/s\/([A-Za-z0-9_-]+)/],
+['tianyi', ['cloud.189.cn'], /^\/(?:t\/|web\/share\?code=)([A-Za-z0-9]+)/],
+['uc', ['drive.uc.cn'], /^\/s\/([A-Za-z0-9]+)/],
+['pikpak', ['mypikpak.com'], /^\/s\/([A-Za-z0-9_-]+)/]
 ];
 const PAN_LABEL = { '115': '115网盘', quark: '夸克', baidu: '百度网盘', aliyun: '阿里云盘', xunlei: '迅雷', '123': '123云盘', tianyi: '天翼云盘', uc: 'UC网盘', pikpak: 'PikPak', magnet: '磁力', ed2k: '电驴'};
 const PAN_PRIORITY = { '115': 0, quark: 1, '123': 2, aliyun: 3, baidu: 4, xunlei: 5, tianyi: 6, uc: 7, pikpak: 8, magnet: 9, ed2k: 10};
@@ -39,9 +41,16 @@ function classifyUrl(url) {
 const u = String(url || '');
 if (/^magnet:\?/i.test(u)) return { panType: 'magnet', shareCode: (u.match(/btih:([A-Za-z0-9]+)/i) || [])[1] || ''};
 if (/^ed2k:\/\//i.test(u)) return { panType: 'ed2k', shareCode: ''};
-for (const [type, re] of PAN_RULES) {
-const m = re.exec(u);
+let parsed;
+try { parsed = new URL(u); } catch { return null; }
+if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+const host = parsed.hostname.toLowerCase();
+const pathAndQuery = parsed.pathname + parsed.search;
+for (const [type, hosts, re] of PAN_RULES) {
+if (!hosts.some(h => host === h || host.endsWith('.' + h))) continue;
+const m = re.exec(pathAndQuery);
 if (m) return { panType: type, shareCode: m[1]};
+return null; // host 已命中某网盘但路径不是分享链接，不再猜其他类型
 }
 return null;
 }
@@ -147,7 +156,15 @@ function sizeToMB(text) { return quality.sizeToMB(text); }
 function pluginResource(x) {
   const url = String((x && x.url) || '').trim();
   const c = classifyUrl(url);
-  if (!c || (c.panType !== '115' && c.panType !== 'magnet')) return null;
+  if (!c || (c.panType !== '115' && c.panType !== 'magnet')) {
+    // 入库侧兜底校验：插件返回的非 115 非磁力链接直接丢弃（防插件误收迅雷/夸克等）
+    let host = '';
+    try { host = new URL(url).hostname; } catch { /* 非 URL */ }
+    logger.warn('search', '丢弃插件返回的非 115 资源：来源「' + String((x && x.source) || '插件')
+      + '」' + (c ? (PAN_LABEL[c.panType] || c.panType) : '未知链接') + (host ? '（' + host + '）' : '')
+      + '，标题「' + String((x && x.name) || '').slice(0, 60) + '」');
+    return null;
+  }
   const name = String(x.name || magnetName(url) || url).slice(0, 200);
   const sizeText = String(x.sizeText || sizeOf(name) || '');
   const q = qualityOf(name, sizeText);
