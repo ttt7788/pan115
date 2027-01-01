@@ -4,5 +4,5 @@
  * 插件在 plugin.json / 在线索引里声明 minAppVersion，低于要求时提示先一键更新主程序。
  * 设置 → 基本、插件页、启动日志均可查当前版本。
  */
-const APP_VERSION = '1.6.0';
+const APP_VERSION = '1.6.1';
 module.exports = { APP_VERSION };
