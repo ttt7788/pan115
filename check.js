@@ -2491,6 +2491,78 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
       assert.ok(logs.some(m => m.includes('详情 1 条') && m.includes('115 2 条')), '详情链接阶段日志');
       assert.deepStrictEqual(gying._test.keywordsFor('饥饿游戏：收获日出'), ['饥饿游戏：收获日出', '饥饿游戏', '饥饿游戏收获日出']);
     });
+    await okAsync('插件：Gying 会话持久化复用/失效重登一次/失败退避/清会话', async () => {
+      const gying = require(pathMod.join(__dirname, 'plugins-src/gying/index.js'));
+      const manifest = JSON.parse(fsMod.readFileSync(pathMod.join(__dirname, 'plugins-src/gying/plugin.json'), 'utf8'));
+      assert.ok(manifest.config.some(c => c.key === 'userAgent'), 'UA 可配置');
+      assert.ok(manifest.config.some(c => c.key === 'clearSession' && c.type === 'boolean'), '清除登录会话开关');
+      const dir = fsMod.mkdtempSync(pathMod.join(require('os').tmpdir(), 'pan115-gying-'));
+      const cfg = { siteUrl: 'https://gying.example', username: 'u1', password: 'pw', cookie: '', includeMagnet: true, maxDetails: 8, userAgent: '', clearSession: false };
+      let logins = 0; const uas = []; let kicked = false; let loginOk = true;
+      const mkCtx = () => {
+        let fn = null;
+        const ctx = {
+          registerResourceSource: (n, f) => { fn = f; },
+          config: { get: k => cfg[k], set: (k, v) => { cfg[k] = v; } },
+          log: { info: () => {}, warn: () => {}, error: () => {} },
+          plugin: { dir },
+          fetch: async (url, opts) => {
+            uas.push(opts.headers['User-Agent']);
+            const u = String(url);
+            const resp = (body, cookies) => ({ status: 200, headers: { get: () => null, getSetCookie: () => cookies || [] }, text: async () => body });
+            if (u.includes('/user/login') && opts.method === 'POST') {
+              logins++;
+              return loginOk ? resp(JSON.stringify({ code: 200 }), ['PHPSESSID=sess' + logins + '; Path=/', 'app_auth=auth' + logins + '; Path=/'])
+                : resp(JSON.stringify({ code: 401 }));
+            }
+            if (u.includes('/user/login')) return resp('<html>login</html>');
+            if (kicked) return resp("_BT.PC.HTML('login')");
+            if (u.includes('/res/downurl/')) return resp(JSON.stringify({ code: 200, panlist: { url: ['https://115.com/s/swsess1'], p: ['ab12'], name: ['2160p'], type: [5] }, downlist: { list: {} } }));
+            return resp('<script>_obj.search = {"l":{"title":["自检片"],"year":[2026],"d":["mv"],"i":["a1"]}};</script>');
+          }
+        };
+        gying.activate(ctx);
+        return fn;
+      };
+      // 首次：登录一次并落盘
+      let fn = mkCtx();
+      let out = await fn({ title: '自检片', year: 2026, mediaType: 'movie' });
+      assert.strictEqual(out.length, 1); assert.strictEqual(logins, 1, '首次登录一次');
+      const sessFile = pathMod.join(dir, 'session.json');
+      assert.ok(fsMod.existsSync(sessFile), '会话已落盘');
+      if (process.platform !== 'win32') assert.strictEqual(fsMod.statSync(sessFile).mode & 0o777, 0o600, '会话文件 0600');
+      assert.strictEqual(JSON.parse(fsMod.readFileSync(sessFile, 'utf8')).cookies.PHPSESSID, 'sess1');
+      // 模拟重启：新 activate 复用会话，不再登录
+      fn = mkCtx();
+      out = await fn({ title: '自检片', year: 2026, mediaType: 'movie' });
+      assert.strictEqual(out.length, 1); assert.strictEqual(logins, 1, '重启后复用会话不重登');
+      assert.ok(uas.every(x => x === uas[0] && x.includes('Chrome/126')), '固定同一 UA');
+      // 会话被踢：失效后只重登一次并更新保存的 Cookie
+      kicked = true;
+      await assert.rejects(() => fn({ title: '自检片', year: 2026, mediaType: 'movie' }), /登录失败|退避|未登录|need-login|登录失效/);
+      // 上面 kicked 持续时重登后搜索仍 need-login 会再次抛错；恢复后应已是新会话
+      kicked = false;
+      const loginsAfterKick = logins;
+      out = await fn({ title: '自检片', year: 2026, mediaType: 'movie' });
+      assert.strictEqual(out.length, 1);
+      assert.ok(loginsAfterKick >= 2, '失效时重新登录');
+      assert.strictEqual(logins, loginsAfterKick, '新会话复用不重复登录');
+      // 换账号自动清会话并按新账号登录
+      cfg.username = 'u2';
+      out = await fn({ title: '自检片', year: 2026, mediaType: 'movie' });
+      assert.strictEqual(JSON.parse(fsMod.readFileSync(sessFile, 'utf8')).username, 'u2', '换账号清旧会话');
+      // 清除会话开关
+      cfg.clearSession = true;
+      out = await fn({ title: '自检片', year: 2026, mediaType: 'movie' });
+      assert.strictEqual(cfg.clearSession, false, '清除开关自动复位');
+      // 登录失败退避：清会话后密码错误，第二次不再打登录接口
+      cfg.clearSession = true; loginOk = false;
+      await assert.rejects(() => fn({ title: '自检片', year: 2026, mediaType: 'movie' }), /登录失败/);
+      const loginsAfterFail = logins;
+      await assert.rejects(() => fn({ title: '自检片', year: 2026, mediaType: 'movie' }), /退避/);
+      assert.strictEqual(logins, loginsAfterFail, '退避期内不重复登录');
+      fsMod.rmSync(dir, { recursive: true, force: true });
+    });
     await okAsync('插件：TG 频道搜索加载与 mock 搜索（频道解析/115/磁力/相关性过滤）', async () => {
       const tgDir = pathMod.join(__dirname, 'plugins-src/telegram');
       const manifest = JSON.parse(fsMod.readFileSync(pathMod.join(tgDir, 'plugin.json'), 'utf8'));
