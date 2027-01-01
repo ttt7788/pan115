@@ -2187,7 +2187,7 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(appJs.includes("location.hash = '#/find'"), '无站内历史时回找片子');
     assert.ok(appJs.includes('pendingScrollRestore') && appJs.includes('scrollPositions'), '返回恢复滚动位置');
     assert.ok(css.includes('.detail-back-row') && css.includes('.detail-back'), '浅色胶囊样式');
-    assert.ok(html.includes('/app.js?v=20270101-2030') && html.includes('/style.css?v=20270101-2030'), '静态版本已更新');
+    assert.ok(html.includes('/app.js?v=20270101-2100') && html.includes('/style.css?v=20270101-2100'), '静态版本已更新');
   });
 
   ok('详情页资源按渠道分区显示（网盘+磁力，行内不显示来源）', () => {
@@ -2360,7 +2360,7 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
       // 现有在线索引与插件源码都声明了 minAppVersion，回收站要求含工具插件支持的版本
       const onlineIndex = JSON.parse(fsMod.readFileSync(pathMod.join(__dirname, 'plugins-index.json'), 'utf8'));
       assert.ok(onlineIndex.plugins.every(x => /^\d+\.\d+\.\d+$/.test(x.minAppVersion || '')), '在线索引全部声明 minAppVersion');
-      assert.strictEqual(onlineIndex.plugins.find(x => x.id === 'recycle-clean').minAppVersion, '1.1.0', '回收站插件要求 1.1.0');
+      assert.strictEqual(onlineIndex.plugins.find(x => x.id === 'recycle-clean').minAppVersion, '1.2.0', '回收站插件要求 1.2.0（含定时任务）');
       for (const pid of ['gying', 'telegram', 'tencent-docs', 'recycle-clean']) {
         const srcMf = JSON.parse(fsMod.readFileSync(pathMod.join(__dirname, 'plugins-src', pid, 'plugin.json'), 'utf8'));
         assert.strictEqual(srcMf.minAppVersion, onlineIndex.plugins.find(x => x.id === pid).minAppVersion, pid + ' 源码与索引 minAppVersion 一致');
@@ -2722,15 +2722,17 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
       const serverJs = fsMod.readFileSync(pathMod.join(__dirname, 'server.js'), 'utf8');
       assert.ok(serverJs.includes('runAction'), '后端动作执行路由');
       const doc = fsMod.readFileSync(pathMod.join(__dirname, 'PLUGIN.md'), 'utf8');
-      assert.ok(doc.includes('registerAction') && doc.includes('ctx.pan115'), '开发文档同步工具插件接口');
+      assert.ok(doc.includes('registerAction') && doc.includes('ctx.pan115') && doc.includes('scheduleDaily'), '开发文档同步工具插件与定时任务接口');
     });
     await okAsync('插件：115 回收站清空 mock（查看/指定文件夹/全部清空/密码）', async () => {
       const dir = pathMod.join(__dirname, 'plugins-src/recycle-clean');
       const manifest = JSON.parse(fsMod.readFileSync(pathMod.join(dir, 'plugin.json'), 'utf8'));
       assert.strictEqual(manifest.id, 'recycle-clean');
-      assert.ok(manifest.permissions.includes('pan115') && manifest.permissions.includes('action'));
+      assert.ok(manifest.permissions.includes('pan115') && manifest.permissions.includes('action') && manifest.permissions.includes('schedule'), '回收站插件声明定时权限');
       assert.ok(manifest.config.some(c => c.key === 'password' && c.type === 'password'), '安全密钥脱敏配置');
       assert.ok(manifest.config.some(c => c.key === 'folder'), '指定文件夹配置');
+      assert.ok(manifest.config.some(c => c.key === 'scheduleEnabled' && c.type === 'boolean' && c.default === false), '定时清空开关默认关');
+      assert.ok(manifest.config.some(c => c.key === 'scheduleTime' && c.default === '04:30'), '定时清空时间配置');
       const onlineIndex = JSON.parse(fsMod.readFileSync(pathMod.join(__dirname, 'plugins-index.json'), 'utf8'));
       assert.ok(onlineIndex.plugins.some(x => x.id === 'recycle-clean' && x.downloadUrl.endsWith('plugins-dist/recycle-clean.zip')), '在线索引含回收站清空');
       assert.ok(fsMod.existsSync(pathMod.join(__dirname, 'plugins-dist/recycle-clean.zip')), '回收站插件安装包存在');
@@ -2743,11 +2745,13 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
         { id: '102', name: '旧片.mkv', size: 2 * 1024 ** 3, isDir: false, parentId: '101', parentName: '待整理' },
         { id: '103', name: '别的文件.mkv', size: 1024 ** 3, isDir: false, parentId: '999', parentName: '' }
       ];
-      const cfg = { password: '123456', folder: '待整理' };
+      const cfg = { password: '123456', folder: '待整理', scheduleEnabled: true, scheduleTime: '04:30' };
       const calls = [];
       const actions = {};
+      let scheduled = null;
       mod.activate({
         registerAction: (opts, fn) => { actions[opts.id] = fn; },
+        scheduleDaily: (opts, fn) => { scheduled = { opts, fn }; },
         config: { get: k => cfg[k], set: () => {} },
         log: { info: () => {}, warn: () => {}, error: () => {} },
         pan115: {
@@ -2768,9 +2772,76 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
       const none = await actions.clear();
       assert.strictEqual(none.deleted, 0, '无匹配不删除');
       assert.strictEqual(calls.length, 2, '无匹配不调用删除接口');
+      // 定时清空：注册信息 + 到点执行复用指定文件夹/安全密钥配置
+      assert.ok(scheduled && scheduled.opts.id === 'daily-clear', '注册定时清空任务');
+      assert.strictEqual(scheduled.opts.enabled(), true, '定时开关读配置');
+      assert.strictEqual(scheduled.opts.time(), '04:30', '定时时间读配置');
+      cfg.folder = '待整理';
+      const timed = await scheduled.fn();
+      assert.deepStrictEqual(calls[2], { ids: ['101', '102'], password: '123456' }, '定时清空复用文件夹与安全密钥');
+      assert.strictEqual(timed.deleted, 2);
+    });
+    await okAsync('插件：定时任务统一调度（到点触发/每天一次/失败不重试/禁用取消）', async () => {
+      assert.deepStrictEqual(plugins.parseDailyTime('04:30'), { hour: 4, minute: 30 });
+      assert.deepStrictEqual(plugins.parseDailyTime('4:05'), { hour: 4, minute: 5 });
+      assert.strictEqual(plugins.parseDailyTime('24:00'), null);
+      assert.strictEqual(plugins.parseDailyTime('4.30'), null);
+      const manifest = { id: 'check-schedule', name: '自检定时', version: '1.0.0', author: 'check', entry: 'index.js', apiVersion: 1,
+        minAppVersion: '1.2.0', permissions: ['schedule', 'config'],
+        config: [
+          { key: 'enabled', label: '开关', type: 'boolean', default: false },
+          { key: 'time', label: '时间', type: 'text', default: '04:30' },
+          { key: 'fail', label: '模拟失败', type: 'boolean', default: false },
+          { key: 'count', label: '次数', type: 'number', default: 0 }
+        ] };
+      const code = `'use strict';
+        function activate(ctx) {
+          ctx.scheduleDaily({
+            id: 'daily', label: '每日任务',
+            enabled: () => ctx.config.get('enabled') === true,
+            time: () => ctx.config.get('time')
+          }, async () => {
+            ctx.config.set('count', (ctx.config.get('count') || 0) + 1);
+            if (ctx.config.get('fail')) throw new Error('安全密钥错误（模拟）');
+            return { message: '跑了' };
+          });
+        }
+        module.exports = { activate };`;
+      await plugins.installFromZip(makeZip({ 'plugin.json': JSON.stringify(manifest), 'index.js': code }));
+      await plugins.setEnabled('check-schedule', true);
+      assert.strictEqual(plugins.list().find(x => x.id === 'check-schedule').schedules.length, 1, '已加载定时任务列表');
+      const day1 = new Date(2027, 0, 2, 4, 30, 0);
+      assert.strictEqual(await plugins._tickSchedules(day1), 0, '开关未开不执行');
+      await plugins.saveConfig('check-schedule', { enabled: true, time: '04:30' });
+      assert.strictEqual(await plugins._tickSchedules(new Date(2027, 0, 2, 4, 29, 0)), 0, '未到点不执行');
+      assert.strictEqual(await plugins._tickSchedules(day1), 1, '到点执行');
+      assert.strictEqual(db.getPluginState('check-schedule').config.count, 1);
+      assert.strictEqual(await plugins._tickSchedules(new Date(2027, 0, 2, 4, 31, 0)), 0, '同一天不重复执行');
+      // 次日失败（密码错误）：尝试一次后当天不再重试
+      await plugins.saveConfig('check-schedule', { fail: true });
+      assert.strictEqual(await plugins._tickSchedules(new Date(2027, 0, 3, 4, 30, 0)), 1, '次日再执行');
+      assert.strictEqual(db.getPluginState('check-schedule').config.count, 2);
+      assert.strictEqual(await plugins._tickSchedules(new Date(2027, 0, 3, 4, 35, 0)), 0, '失败当天不重试');
+      // 错过窗口（服务未运行）：当天跳过不补跑
+      await plugins.saveConfig('check-schedule', { fail: false });
+      assert.strictEqual(await plugins._tickSchedules(new Date(2027, 0, 4, 9, 0, 0)), 0, '错过窗口不补跑');
+      assert.strictEqual(db.getPluginState('check-schedule').config.count, 2);
+      // 禁用自动取消
+      await plugins.setEnabled('check-schedule', false);
+      assert.deepStrictEqual(plugins.list().find(x => x.id === 'check-schedule').schedules, [], '禁用后无定时任务');
+      assert.strictEqual(await plugins._tickSchedules(new Date(2027, 0, 5, 4, 30, 0)), 0, '禁用后不执行');
+      await plugins.uninstall('check-schedule');
+      // 无 schedule 权限注册定时任务应抛错
+      const noPerm = { ...manifest, id: 'check-schedule2', permissions: ['config'] };
+      await plugins.installFromZip(makeZip({ 'plugin.json': JSON.stringify(noPerm),
+        'index.js': "module.exports={activate(ctx){ctx.scheduleDaily({id:'x',label:'x'},async()=>1)}}" }));
+      await assert.rejects(() => plugins.setEnabled('check-schedule2', true), /schedule 权限/);
+      await plugins.uninstall('check-schedule2');
+      const appJs = fsMod.readFileSync(pathMod.join(__dirname, 'public/app.js'), 'utf8');
+      assert.ok(appJs.includes("schedule: '定时任务'"), '插件中心展示定时任务权限');
     });
   } finally {
-    for (const id of ['check-search', 'check-bad', 'check-evil', 'check-online', 'telegram', 'check-tool', 'check-tool2']) {
+    for (const id of ['check-search', 'check-bad', 'check-evil', 'check-online', 'telegram', 'check-tool', 'check-tool2', 'check-schedule', 'check-schedule2']) {
       try { await plugins.uninstall(id); } catch { /* 已卸载 */ }
     }
   }
