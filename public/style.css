@@ -586,3 +586,29 @@ body.admin-mode .hero{width:calc(100vw - 248px);margin:0 calc(50% - (100vw - 248
 .danger-btn:disabled{opacity:.5;cursor:default;transform:none}
 .cancel-options{display:flex;flex-direction:column;gap:10px;margin-top:20px}
 .cancel-options button{width:100%}
+
+/* ---------- 资源采集库 ---------- */
+.cat-head{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:16px}
+.cat-head .section-title{margin:0}
+.cat-head-actions{margin-left:auto}
+.cat-filters{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:14px 16px;margin-bottom:22px}
+.cat-filters select,.cat-filters input{width:auto;height:40px;border:1px solid var(--line);border-radius:11px;background-color:var(--surface);
+  color:var(--text);padding:0 36px 0 12px;font:inherit;font-size:14px;outline:none}
+.cat-filters input{padding:0 12px}
+.cat-filters input{min-width:180px;flex:1;max-width:280px}
+.cat-filters select:focus,.cat-filters input:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.cat-types{display:flex;gap:4px;background:var(--surface-2);border-radius:999px;padding:4px}
+.cat-type{border:0;background:transparent;color:var(--muted);font:inherit;font-size:14px;font-weight:650;
+  padding:7px 18px;border-radius:999px;cursor:pointer;transition:all .16s}
+.cat-type.active{background:var(--surface);color:var(--text);box-shadow:0 1px 5px rgba(0,0,0,.08)}
+.cat-card{display:flex;flex-direction:column}
+.cat-card .card{flex:1}
+.cat-src{color:var(--faint);font-size:12px}
+.cat-actions{margin-top:10px}
+.cat-actions .cat-sub{width:100%;padding:9px 0;font-size:14px}
+.cat-actions .cat-sub:disabled{cursor:default;opacity:.75}
+.cat-more{text-align:center;margin:28px 0 8px}
+@media (max-width:640px){
+  .cat-filters input{max-width:none;flex-basis:100%}
+  .cat-head-actions{margin-left:0}
+}
