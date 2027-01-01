@@ -2187,7 +2187,7 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(appJs.includes("location.hash = '#/find'"), '无站内历史时回找片子');
     assert.ok(appJs.includes('pendingScrollRestore') && appJs.includes('scrollPositions'), '返回恢复滚动位置');
     assert.ok(css.includes('.detail-back-row') && css.includes('.detail-back'), '浅色胶囊样式');
-    assert.ok(html.includes('/app.js?v=20270101-1935') && html.includes('/style.css?v=20270101-1935'), '静态版本已更新');
+    assert.ok(html.includes('/app.js?v=20270101-2010') && html.includes('/style.css?v=20270101-2010'), '静态版本已更新');
   });
 
   ok('详情页资源按渠道分区显示（网盘+磁力，行内不显示来源）', () => {
@@ -2612,8 +2612,102 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
         config.save({ tgChannels: savedTg, pansouChannels: savedPansouCh, pansouEnabled: savedPansouOn });
       }
     });
+
+    await okAsync('插件：工具动作注册/执行/权限与回收站接口表单', async () => {
+      const pan = require('./pan115');
+      assert.deepStrictEqual(pan.buildRecycleCleanForm([], ''), { password: '000000' }, '清空全部不传 tid，密码补齐 6 位');
+      assert.deepStrictEqual(pan.buildRecycleCleanForm(['11', '22', '11'], '123'), { password: '000123', tid: '11,22' }, '指定条目 tid 逗号分隔去重');
+      assert.strictEqual(pan.normalizeSecretPassword(' 654321 '), '654321');
+      const parsed = pan.parseRecycleList({ count: 2, offset: 0, data: [
+        { id: '101', file_name: '旧电影.mkv', file_size: '1073741824', type: '1', dtime: 1700000000, parent_id: '555' },
+        { id: '102', file_name: '待整理', file_size: 0, type: '2' }
+      ] });
+      assert.strictEqual(parsed.count, 2);
+      assert.ok(parsed.list[0].name === '旧电影.mkv' && parsed.list[0].size === 1073741824 && !parsed.list[0].isDir && parsed.list[0].parentId === '555');
+      assert.ok(parsed.list[1].isDir, 'type=2 是文件夹');
+      assert.ok(/安全密钥/.test(pan.recycleCleanError(new Error('password error')).message), '密码错误明确报错');
+      // 工具插件：registerAction + pan115 权限
+      const manifest = { id: 'check-tool', name: '自检工具', version: '1.0.0', author: 'check', entry: 'index.js', apiVersion: 1,
+        permissions: ['action', 'pan115', 'config'], config: [{ key: 'password', label: '密码', type: 'password', default: '' }] };
+      const code = `'use strict';
+        function activate(ctx) {
+          ctx.registerAction({ id: 'view', label: '查看', confirm: true }, async () => ({ message: '共 3 条' }));
+          ctx.registerAction('清空', async () => { throw new Error('模拟失败'); });
+        }
+        module.exports = { activate };`;
+      await plugins.installFromZip(makeZip({ 'plugin.json': JSON.stringify(manifest), 'index.js': code }));
+      await plugins.setEnabled('check-tool', true);
+      const listed = plugins.list().find(x => x.id === 'check-tool');
+      assert.strictEqual(listed.actions.length, 2, '设置弹窗动作列表');
+      assert.ok(listed.actions[0].confirm.includes('查看'), 'confirm 文案');
+      assert.deepStrictEqual(await plugins.runAction('check-tool', 'view'), { message: '共 3 条' });
+      await assert.rejects(() => plugins.runAction('check-tool', '清空'), /模拟失败/);
+      await assert.rejects(() => plugins.runAction('check-tool', 'nope'), /没有这个动作/);
+      await plugins.setEnabled('check-tool', false);
+      await assert.rejects(() => plugins.runAction('check-tool', 'view'), /未启用/);
+      assert.deepStrictEqual(plugins.list().find(x => x.id === 'check-tool').actions, [], '禁用后无动作按钮');
+      await plugins.uninstall('check-tool');
+      // 无 action 权限注册动作应抛错
+      const noPerm = { ...manifest, id: 'check-tool2', permissions: ['config'] };
+      await plugins.installFromZip(makeZip({ 'plugin.json': JSON.stringify(noPerm),
+        'index.js': "module.exports={activate(ctx){ctx.registerAction('x',async()=>1)}}" }));
+      await assert.rejects(() => plugins.setEnabled('check-tool2', true), /action 权限/);
+      await plugins.uninstall('check-tool2');
+      const appJs = fsMod.readFileSync(pathMod.join(__dirname, 'public/app.js'), 'utf8');
+      assert.ok(appJs.includes('data-plugin-action') && appJs.includes('/action/'), '设置弹窗动作按钮与执行接口');
+      assert.ok(appJs.includes("pan115: '115 网盘'"), '插件中心展示 pan115 权限');
+      const serverJs = fsMod.readFileSync(pathMod.join(__dirname, 'server.js'), 'utf8');
+      assert.ok(serverJs.includes('runAction'), '后端动作执行路由');
+      const doc = fsMod.readFileSync(pathMod.join(__dirname, 'PLUGIN.md'), 'utf8');
+      assert.ok(doc.includes('registerAction') && doc.includes('ctx.pan115'), '开发文档同步工具插件接口');
+    });
+    await okAsync('插件：115 回收站清空 mock（查看/指定文件夹/全部清空/密码）', async () => {
+      const dir = pathMod.join(__dirname, 'plugins-src/recycle-clean');
+      const manifest = JSON.parse(fsMod.readFileSync(pathMod.join(dir, 'plugin.json'), 'utf8'));
+      assert.strictEqual(manifest.id, 'recycle-clean');
+      assert.ok(manifest.permissions.includes('pan115') && manifest.permissions.includes('action'));
+      assert.ok(manifest.config.some(c => c.key === 'password' && c.type === 'password'), '安全密钥脱敏配置');
+      assert.ok(manifest.config.some(c => c.key === 'folder'), '指定文件夹配置');
+      const onlineIndex = JSON.parse(fsMod.readFileSync(pathMod.join(__dirname, 'plugins-index.json'), 'utf8'));
+      assert.ok(onlineIndex.plugins.some(x => x.id === 'recycle-clean' && x.downloadUrl.endsWith('plugins-dist/recycle-clean.zip')), '在线索引含回收站清空');
+      assert.ok(fsMod.existsSync(pathMod.join(__dirname, 'plugins-dist/recycle-clean.zip')), '回收站插件安装包存在');
+      const mod = require(pathMod.join(dir, 'index.js'));
+      assert.ok(mod._test.matchFolder({ id: '1', name: '待整理', isDir: true, parentId: '', parentName: '' }, '待整理'));
+      assert.ok(mod._test.matchFolder({ id: '2', name: 'a.mkv', isDir: false, parentId: '555', parentName: '' }, '555'));
+      assert.ok(!mod._test.matchFolder({ id: '3', name: 'b.mkv', isDir: false, parentId: '999', parentName: '' }, '待整理'));
+      const items = [
+        { id: '101', name: '待整理', size: 0, isDir: true, parentId: '', parentName: '' },
+        { id: '102', name: '旧片.mkv', size: 2 * 1024 ** 3, isDir: false, parentId: '101', parentName: '待整理' },
+        { id: '103', name: '别的文件.mkv', size: 1024 ** 3, isDir: false, parentId: '999', parentName: '' }
+      ];
+      const cfg = { password: '123456', folder: '待整理' };
+      const calls = [];
+      const actions = {};
+      mod.activate({
+        registerAction: (opts, fn) => { actions[opts.id] = fn; },
+        config: { get: k => cfg[k], set: () => {} },
+        log: { info: () => {}, warn: () => {}, error: () => {} },
+        pan115: {
+          recycleListAll: async () => ({ count: items.length, list: items, truncated: false }),
+          recycleClean: async (ids, password) => { calls.push({ ids, password }); return { cleared: ids.length ? 'selected' : 'all', deleted: ids.length }; }
+        }
+      });
+      const view = await actions.view();
+      assert.ok(view.message.includes('回收站共 3 条') && view.message.includes('匹配 2 条'), '查看统计与指定文件夹匹配');
+      const cleared = await actions.clear();
+      assert.deepStrictEqual(calls[0], { ids: ['101', '102'], password: '123456' }, '指定文件夹只删匹配条目并带密码');
+      assert.strictEqual(cleared.deleted, 2);
+      cfg.folder = '';
+      const clearedAll = await actions.clear();
+      assert.deepStrictEqual(calls[1], { ids: [], password: '123456' }, '留空文件夹清空全部（不传 tid）');
+      assert.strictEqual(clearedAll.deleted, 3);
+      cfg.folder = '不存在的文件夹';
+      const none = await actions.clear();
+      assert.strictEqual(none.deleted, 0, '无匹配不删除');
+      assert.strictEqual(calls.length, 2, '无匹配不调用删除接口');
+    });
   } finally {
-    for (const id of ['check-search', 'check-bad', 'check-evil', 'check-online', 'telegram']) {
+    for (const id of ['check-search', 'check-bad', 'check-evil', 'check-online', 'telegram', 'check-tool', 'check-tool2']) {
       try { await plugins.uninstall(id); } catch { /* 已卸载 */ }
     }
   }
