@@ -1355,7 +1355,7 @@ async function renderPlugins() {
   async function loadAll() {
     const [localResult, onlineResult] = await Promise.allSettled([
       api('/api/plugins'),
-      api('/api/plugins/online')
+      api('/api/plugins/online?t=' + Date.now())
     ]);
     if (seq !== routeSeq) return;
     installedLoaded = true;
