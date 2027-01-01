@@ -1086,7 +1086,7 @@ const LOG_LEVELS = [['all', '全部级别'], ['info', '信息'], ['warn', '警�
 let logTimer = null;
 
 /* ---------------- 插件中心（资源搜索插件） ---------------- */
-const PLUGIN_PERM_TEXT = { resource: '资源搜索', network: '网络请求', config: '插件配置' };
+const PLUGIN_PERM_TEXT = { resource: '资源搜索', network: '网络请求', config: '插件配置', action: '工具动作', pan115: '115 网盘' };
 function pluginConfigFieldHtml(p, f) {
   const v = p.config[f.key] === undefined ? f.default : p.config[f.key];
   const id = 'pcfg-' + p.id + '-' + f.key;
@@ -1175,7 +1175,7 @@ async function renderPlugins() {
   clearInterval(heroTimer);
   clearInterval(logTimer);
   app.innerHTML = `<h2 class="section-title">插件</h2>
-    <p class="muted plugin-intro">资源搜索插件：启用后，详情页搜资源与订阅自动查找资源时会并发调用插件的搜索源，返回的 115 链接与磁力合并展示。只安装可信来源的插件。</p>
+    <p class="muted plugin-intro">插件分两类：资源搜索插件在详情页搜资源与订阅自动查找时并发调用；工具插件在设置弹窗里提供动作按钮（如清空回收站）。只安装可信来源的插件。</p>
     <div class="plugin-toolbar">
       <h3>全部插件</h3>
       <button type="button" class="ghost-btn" id="plugin-refresh">刷新</button>
@@ -1240,6 +1240,14 @@ async function renderPlugins() {
         <div class="plugin-config">
           ${p.configSchema.map(f => pluginConfigFieldHtml(p, f)).join('')}
         </div>` : '<p class="muted plugin-desc">这个插件没有可配置项。</p>'}
+      ${(p.actions || []).length ? `
+        <div class="plugin-tool-actions">
+          <h4>工具</h4>
+          <div class="row plugin-action-btns">
+            ${p.actions.map(a => `<button type="button" class="${a.danger ? 'danger-btn' : 'primary-btn'}" data-plugin-action="${esc(a.id)}" title="${esc(a.description || '')}">${esc(a.label)}</button>`).join('')}
+          </div>
+          <div class="plugin-action-result hidden" data-action-result></div>
+        </div>` : (p.enabled ? '' : '<p class="muted plugin-desc">启用插件后，这里会显示它的工具按钮（如果有）。</p>')}
       <div class="row plugin-modal-actions">
         <button class="primary-btn" data-modal-save>保存配置</button>
         <button class="ghost-btn" data-modal-close>关闭</button>
@@ -1270,6 +1278,30 @@ async function renderPlugins() {
         closeModal();
         loadAll();
       } catch (err) { toast(err.message); e.target.disabled = false; }
+    });
+    modalBody.querySelectorAll('[data-plugin-action]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const action = (p.actions || []).find(a => a.id === btn.dataset.pluginAction);
+        if (!action) return;
+        if (action.confirm && !confirm(action.confirm)) return;
+        const resultBox = modalBody.querySelector('[data-action-result]');
+        const label = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = '执行中…';
+        if (resultBox) { resultBox.classList.remove('hidden'); resultBox.textContent = '正在执行「' + action.label + '」…'; }
+        try {
+          const j = await api('/api/plugins/' + p.id + '/action/' + encodeURIComponent(action.id), postJson({ params: {} }));
+          const r = j.result || {};
+          const text = typeof r === 'string' ? r : (r.message || JSON.stringify(r, null, 2));
+          if (resultBox) resultBox.textContent = text;
+          toast(action.label + '完成');
+        } catch (err) {
+          if (resultBox) resultBox.textContent = '执行失败：' + err.message;
+          toast(err.message);
+        }
+        btn.disabled = false;
+        btn.textContent = label;
+      });
     });
     modalBody.querySelector('[data-modal-uninstall]').addEventListener('click', async () => {
       if (!confirm('卸载这个插件？插件文件和它的配置都会删除。')) return;
@@ -1304,7 +1336,7 @@ async function renderPlugins() {
         : `<span class="plugin-state ${local.enabled ? 'on' : ''}">${local.enabled ? '已启用' : '已禁用'}</span>`)
       : '<span class="plugin-state">未安装</span>';
     const upgradeBadge = upgradable ? `<span class="plugin-state upgrade">可升级 v${esc(remote.version)}</span>` : '';
-    const perms = local ? (local.permissions || []) : ['resource'];
+    const perms = local ? (local.permissions || []) : (remote.permissions || ['resource']);
     return `
       <article class="plugin-card ${local ? 'plugin-card-click' : ''}" data-plugin-card="${esc(p.id)}" ${local ? 'title="点击打开设置"' : ''}>
         <div class="plugin-card-top">
