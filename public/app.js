@@ -1073,12 +1073,76 @@ function pluginConfigFieldHtml(p, f) {
   }
   return `<div class="field"><label for="${id}">${esc(f.label)}</label>${input}${f.help ? `<div class="hint">${esc(f.help)}</div>` : ''}</div>`;
 }
+/* 插件开发文档：后端读 PLUGIN.md 返回 Markdown，前端安全渲染（先转义再套样式） */
+function mdInline(t) {
+  return esc(t)
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+}
+function renderMarkdown(md) {
+  const lines = String(md || '').replace(/\r\n/g, '\n').split('\n');
+  const out = [];
+  let i = 0;
+  const isTableSep = l => /^\s*\|?[\s:|-]+\|?\s*$/.test(l) && l.includes('-');
+  const cells = l => l.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
+  while (i < lines.length) {
+    const line = lines[i];
+    if (/^```/.test(line)) {
+      const buf = [];
+      i++;
+      while (i < lines.length && !/^```/.test(lines[i])) buf.push(lines[i++]);
+      i++;
+      out.push('<div class="doc-code"><button type="button" class="doc-copy" data-doc-copy>复制</button><pre><code>' + esc(buf.join('\n')) + '</code></pre></div>');
+      continue;
+    }
+    const h = /^(#{1,4})\s+(.*)$/.exec(line);
+    if (h) { const lv = Math.min(h[1].length + 1, 5); out.push('<h' + lv + '>' + mdInline(h[2]) + '</h' + lv + '>'); i++; continue; }
+    if (line.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+      const head = cells(line); i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].includes('|') && lines[i].trim()) rows.push(cells(lines[i++]));
+      out.push('<div class="doc-table-wrap"><table class="doc-table"><thead><tr>' + head.map(c => '<th>' + mdInline(c) + '</th>').join('')
+        + '</tr></thead><tbody>' + rows.map(r => '<tr>' + r.map(c => '<td>' + mdInline(c) + '</td>').join('') + '</tr>').join('') + '</tbody></table></div>');
+      continue;
+    }
+    if (/^\s*[-*]\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) items.push(lines[i++].replace(/^\s*[-*]\s+/, ''));
+      out.push('<ul>' + items.map(x => '<li>' + mdInline(x) + '</li>').join('') + '</ul>');
+      continue;
+    }
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) items.push(lines[i++].replace(/^\s*\d+\.\s+/, ''));
+      out.push('<ol>' + items.map(x => '<li>' + mdInline(x) + '</li>').join('') + '</ol>');
+      continue;
+    }
+    if (!line.trim()) { i++; continue; }
+    const para = [line.trim()];
+    i++;
+    while (i < lines.length && lines[i].trim() && !/^(#{1,4}\s|```|\s*[-*]\s|\s*\d+\.\s)/.test(lines[i])
+      && !(lines[i].includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1]))) para.push(lines[i++].trim());
+    out.push('<p>' + mdInline(para.join('')) + '</p>');
+  }
+  return out.join('\n');
+}
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch { /* 局域网 http 无 clipboard API，走兜底 */ }
+  const ta = document.createElement('textarea');
+  ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+  document.body.appendChild(ta); ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch { ok = false; }
+  ta.remove();
+  return ok;
+}
 async function renderPlugins() {
   const seq = routeSeq;
   clearInterval(heroTimer);
   clearInterval(logTimer);
   app.innerHTML = `<h2 class="section-title">插件</h2>
-    <p class="muted plugin-intro">资源搜索插件：启用后，详情页搜资源与订阅自动查找资源时会并发调用插件的搜索源，返回的 115 链接与磁力合并展示。开发说明见项目文件 PLUGIN.md，只安装可信来源的插件。</p>
+    <p class="muted plugin-intro">资源搜索插件：启用后，详情页搜资源与订阅自动查找资源时会并发调用插件的搜索源，返回的 115 链接与磁力合并展示。开发说明见下方「开发文档」，只安装可信来源的插件。</p>
     <div class="panel plugin-install">
       <h3>安装插件</h3>
       <div class="plugin-install-row">
@@ -1087,7 +1151,14 @@ async function renderPlugins() {
         <button class="primary-btn" id="plugin-url-btn">从地址安装</button>
       </div>
     </div>
-    <div id="plugin-list">${loading('正在加载插件…')}</div>`;
+    <div id="plugin-list">${loading('正在加载插件…')}</div>
+    <div class="panel plugin-doc">
+      <div class="plugin-doc-head">
+        <h3>开发文档</h3>
+        <button type="button" class="ghost-btn" id="plugin-doc-toggle">展开</button>
+      </div>
+      <div id="plugin-doc-body" class="doc-body hidden"></div>
+    </div>`;
   const listBox = document.getElementById('plugin-list');
   async function load() {
     try {
@@ -1188,6 +1259,32 @@ async function renderPlugins() {
     } catch (err) { toast(err.message); }
     e.target.disabled = false;
     load();
+  });
+  const docToggle = document.getElementById('plugin-doc-toggle');
+  const docBody = document.getElementById('plugin-doc-body');
+  let docLoaded = false;
+  docToggle.addEventListener('click', async () => {
+    const opening = docBody.classList.contains('hidden');
+    docBody.classList.toggle('hidden', !opening);
+    docToggle.textContent = opening ? '收起' : '展开';
+    if (!opening || docLoaded) return;
+    docBody.innerHTML = loading('正在加载开发文档…');
+    try {
+      const data = await api('/api/plugins/doc');
+      if (seq !== routeSeq) return;
+      docBody.innerHTML = renderMarkdown(data.markdown);
+      docLoaded = true;
+      docBody.querySelectorAll('[data-doc-copy]').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const code = btn.parentElement.querySelector('code');
+          const ok = await copyText(code ? code.textContent : '');
+          btn.textContent = ok ? '已复制' : '复制失败';
+          setTimeout(() => { btn.textContent = '复制'; }, 1600);
+        });
+      });
+    } catch (e) {
+      if (seq === routeSeq) docBody.innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
+    }
   });
   load();
 }
