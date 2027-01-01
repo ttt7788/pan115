@@ -102,10 +102,10 @@ async function fetchBuffer(url, opts, maxBytes = MAX_SUB_BYTES) {
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 function createRateLimiter({ windowMs = 60000, now = Date.now, sleepFn = sleep, onWait = null } = {}) {
   const stamps = new Map();
-  let chain = Promise.resolve();
+  const chains = new Map(); // 按源分链：某源排队等待不阻塞其他源
   function acquire(key, limit, label) {
     const lim = Math.max(1, Math.floor(Number(limit)) || 5);
-    const task = chain.then(async () => {
+    const task = (chains.get(key) || Promise.resolve()).then(async () => {
       let waitedMs = 0;
       for (;;) {
         const t = now();
@@ -121,7 +121,7 @@ function createRateLimiter({ windowMs = 60000, now = Date.now, sleepFn = sleep, 
         await sleepFn(waitMs);
       }
     });
-    chain = task.catch(() => {});
+    chains.set(key, task.catch(() => {}));
     return task;
   }
   function usage(key) {
@@ -227,8 +227,93 @@ function matchScore(cand, target, sb) {
   score += formatScore(cand.ext || organize.extOf(name), sb.format || 'any');
   return score;
 }
-function threshold(sb) {
-  return sb.strictness === 'strict' ? 70 : sb.strictness === 'loose' ? 20 : 45;
+function threshold(sb, target) {
+  if (sb.strictness === 'loose') return 20;
+  if (sb.strictness !== 'strict') return 45;
+  // 电影无季集分：满分约 片名40+年份8+语言10+格式6=64，严格阈值须可达
+  // （片名+年份+语言=58 通过；只有片名+未知语言不通过）
+  return target && target.episode == null && target.season == null ? 55 : 70;
+}
+
+/**
+ * 解析文件名里的季集，并区分「明确标注季」与「只有集号」：
+ * S02E05 / 第2季第5集 → {season, episode, explicitSeason:true}
+ * 第5集 / EP05 / E05   → {season:null, episode, explicitSeason:false}
+ * 无季集信息 → null。整包范围 E01-E12 → {range:[1,12]}（season 可能明确）
+ */
+function parseSeasonEpisode(name) {
+  const s = String(name || '');
+  let m = /S(\d{1,2})[\s._-]?E(\d{1,3})\s*[-~至]\s*E?(\d{1,3})/i.exec(s)
+    || /第\s*(\d{1,2})\s*季.*?第\s*(\d{1,3})\s*[-~至]\s*(\d{1,3})\s*[集话]/i.exec(s);
+  if (m) return { season: Number(m[1]), episode: null, range: [Number(m[2]), Number(m[3])], explicitSeason: true };
+  m = /E(\d{1,3})\s*[-~至]\s*E?(\d{1,3})/i.exec(s) || /第\s*(\d{1,3})\s*[-~至]\s*(\d{1,3})\s*[集话]/i.exec(s);
+  if (m && Number(m[2]) > Number(m[1])) return { season: null, episode: null, range: [Number(m[1]), Number(m[2])], explicitSeason: false };
+  m = /S(\d{1,2})[\s._-]?E(\d{1,3})/i.exec(s) || /第\s*(\d{1,2})\s*季.*?第\s*(\d{1,3})\s*[集话回]/i.exec(s);
+  if (m) return { season: Number(m[1]), episode: Number(m[2]), explicitSeason: true };
+  m = /第\s*(\d{1,3})\s*[集话回]/i.exec(s);
+  if (m) return { season: null, episode: Number(m[1]), explicitSeason: false };
+  m = /\bEP(\d{1,3})\b/i.exec(s) || /\bE(\d{1,3})\b/i.exec(s.replace(/\.(srt|ass|ssa|vtt|zip|rar|7z)$/i, ''));
+  if (m && Number(m[1]) > 0 && Number(m[1]) < 500) return { season: null, episode: Number(m[1]), explicitSeason: false };
+  return null;
+}
+/** 文件名里明确标注的季（S02 / 第2季，含 S02E05 的季）；无则 null */
+function explicitSeasonOf(name) {
+  const ep = parseSeasonEpisode(name);
+  if (ep && ep.explicitSeason) return ep.season;
+  const s = String(name || '').replace(/S\d{1,2}[\s._-]?E\d{1,3}/gi, ' ');
+  const m = /\bS(\d{1,2})\b/i.exec(s) || /第\s*(\d{1,2})\s*季/i.exec(s);
+  return m ? Number(m[1]) : null;
+}
+/**
+ * 候选与目标季集是否明确冲突（冲突一律不接受，不靠分数/宽松模式放行）：
+ * 明确季不符；单集目标时明确集号不符（范围覆盖则不冲突）。
+ */
+function candidateSeasonEpisodeConflict(candName, target) {
+  if (!target || target.season == null) return false;
+  const season = explicitSeasonOf(candName);
+  if (season != null && season !== target.season) return true;
+  if (target.episode == null) return false;
+  const ep = parseSeasonEpisode(candName);
+  if (!ep) return false;
+  if (ep.range) return !(target.episode >= ep.range[0] && target.episode <= ep.range[1]);
+  return ep.episode != null && ep.episode !== target.episode;
+}
+/**
+ * 从一个候选下载出的内含文件里，为某一集（或电影）挑字幕文件。
+ * 剧集逐集匹配内含文件季集：明确季集冲突不接受；单文件不复制到多集
+ * （groupSize>1 时无季集信息的单文件/范围合并文件一律不用）；
+ * 单集时内含单文件无季集信息可用（候选本身已按季集匹配过）。
+ * used: 已被其他集占用的内含文件下标集合（防同一文件分给多集）。
+ * 返回 {file, index} 或 null。
+ */
+function pickSubtitleFile(subFiles, target, cand, sb, groupSize, used) {
+  const isTv = target && target.season != null && target.episode != null;
+  const ranked = (subFiles || []).map((f, index) => {
+    const lang = detectLang(f.name) || (cand && cand.lang) || '';
+    return { file: f, index, ep: parseSeasonEpisode(f.name),
+      score: langScore(lang, sb.language || 'chs') * 10 + formatScore(f.ext, sb.format || 'any') };
+  }).filter(x => !(used && used.has(x.index)));
+  let pool;
+  if (!isTv) {
+    const noEp = ranked.filter(x => !x.ep);
+    pool = noEp.length ? noEp : ranked;
+  } else {
+    pool = ranked.filter(x => {
+      if (x.ep && x.ep.range) return false; // 范围合并文件不能逐集拆用
+      if (x.ep && x.ep.episode != null) {
+        if (x.ep.episode !== target.episode) return false;
+        if (x.ep.explicitSeason && x.ep.season !== target.season) return false;
+        return true;
+      }
+      const season = explicitSeasonOf(x.file.name);
+      if (season != null && season !== target.season) return false;
+      // 无集号信息：只有本组单集且包内单文件时才可用，多集绝不复制
+      return groupSize === 1 && (subFiles || []).length === 1;
+    });
+  }
+  if (!pool.length) return null;
+  pool.sort((a, b) => b.score - a.score || a.index - b.index);
+  return pool[0];
 }
 
 /* ---------------- 字幕文件校验/编码 ---------------- */
@@ -412,18 +497,45 @@ async function assrtSearch(query) {
   const j = await assrtApi('/v1/sub/search', { q: query, cnt: 15, is_file: 1 }, '搜索');
   return parseAssrtSearch(j);
 }
-/* 搜索结果缓存 10 分钟：整包多季/重试补齐时相同关键词不重复消耗配额 */
+/* 搜索结果缓存：有结果 10 分钟、空结果只缓存 1 分钟（新字幕上传后能尽快搜到）；
+ * 同键并发搜索合并为一次（in-flight），不重复消耗配额。 */
 const searchCache = new Map();
+const searchInFlight = new Map();
+const SEARCH_CACHE_TTL_MS = 10 * 60 * 1000;
+const SEARCH_EMPTY_TTL_MS = 60 * 1000;
+/** 缓存键含类型/年份/语言/季集：同名不同年、电影与剧集、换语言偏好互不串缓存 */
+function subtitleCacheKey(source, title, target, sb) {
+  return [source, title.mediaType || '', title.tmdbId || '', title.title || '',
+    title.originalTitle || '', title.year || '',
+    target && target.season != null ? 's' + target.season : '',
+    target && target.episode != null ? 'e' + target.episode : '',
+    (sb && sb.language) || 'chs'].join(':');
+}
 async function cachedSearch(key, label, fn) {
   const hit = searchCache.get(key);
-  if (hit && Date.now() - hit.at < 10 * 60 * 1000) {
-    logger.info('subtitle', '字幕搜索命中缓存（不消耗配额）：' + label + '，候选 ' + hit.value.length + ' 条');
-    return hit.value;
+  if (hit) {
+    const ttl = hit.value && hit.value.length ? SEARCH_CACHE_TTL_MS : SEARCH_EMPTY_TTL_MS;
+    if (Date.now() - hit.at < ttl) {
+      logger.info('subtitle', '字幕搜索命中缓存（不消耗配额）：' + label + '，候选 ' + hit.value.length + ' 条');
+      return hit.value;
+    }
+    searchCache.delete(key);
   }
-  const value = await fn();
-  searchCache.set(key, { at: Date.now(), value });
-  if (searchCache.size > 100) searchCache.delete(searchCache.keys().next().value);
-  return value;
+  if (searchInFlight.has(key)) return searchInFlight.get(key);
+  const task = (async () => {
+    const value = await fn();
+    searchCache.set(key, { at: Date.now(), value });
+    if (searchCache.size > 100) {
+      for (const [k, v] of searchCache) {
+        const ttl = v.value && v.value.length ? SEARCH_CACHE_TTL_MS : SEARCH_EMPTY_TTL_MS;
+        if (Date.now() - v.at >= ttl) searchCache.delete(k);
+      }
+      while (searchCache.size > 100) searchCache.delete(searchCache.keys().next().value);
+    }
+    return value;
+  })();
+  searchInFlight.set(key, task);
+  try { return await task; } finally { searchInFlight.delete(key); }
 }
 async function assrtDownload(id) {
   const j = await assrtApi('/v1/sub/detail', { id }, '详情');
@@ -1087,9 +1199,25 @@ async function zimukuDownload(cand) {
 }
 
 /* ---------------- 主流程 ---------------- */
+/* 同名字幕后缀白名单：base.chs.srt / base.zh-cn.ass / base.default.srt 算同名；
+ * base.backup.srt、base.1080p.srt 这类不算（与 strm.js findSubtitleFiles 同规则） */
+const SUB_SUFFIX_TOKENS = new Set(['chs', 'cht', 'zh', 'cn', 'tw', 'hk', 'hans', 'hant', 'chi', 'zho',
+  'eng', 'en', 'gb', 'big5', 'bilingual', 'default', 'forced', 'sdh', 'cc', '简体', '繁体', '简中', '繁中', '中文', '双语']);
+function isSameNameSubtitle(fileName, baseName) {
+  const name = String(fileName || '');
+  if (!name.startsWith(baseName + '.')) return false;
+  const ext = organize.extOf(name);
+  if (!SUB_EXTS.includes(ext)) return false;
+  const middle = name.slice(baseName.length + 1, name.length - ext.length - 1);
+  if (!middle) return true; // base.srt 本身
+  return middle.toLowerCase().split(/[.\-_]/).filter(Boolean)
+    .every(t => SUB_SUFFIX_TOKENS.has(t));
+}
 function existingSubtitle(dirAbs, baseName) {
   try {
-    return fs.readdirSync(dirAbs).find(n => n.startsWith(baseName + '.') && SUB_EXTS.includes(organize.extOf(n))) || null;
+    const hits = fs.readdirSync(dirAbs).filter(n => isSameNameSubtitle(n, baseName));
+    hits.sort((a, b) => SUB_EXTS.indexOf(organize.extOf(a)) - SUB_EXTS.indexOf(organize.extOf(b)) || a.localeCompare(b));
+    return hits[0] || null;
   } catch { return null; }
 }
 function subtitleFileName(strmRelPath, ext, sb) {
@@ -1102,8 +1230,33 @@ function subtitleFileName(strmRelPath, ext, sb) {
  * 返回 { state, detail, files:[落盘相对路径], missing:[未补到的 relPath] }
  * state: done | partial | exists | no_source | not_found | failed | skipped
  */
+/* 同标题并发补齐合并：相同条目直接复用进行中的任务；条目不同则排队等前一轮
+ * 结束再跑（届时已有字幕会被跳过），避免重复搜索/下载消耗配额。 */
+const ensureInFlight = new Map();
 async function ensureSubtitles(title, items, strmRootAbs, opts = {}) {
+  const titleKey = [title.mediaType || '', title.tmdbId || '', title.title || '', title.year || ''].join(':');
+  const itemsKey = (items || []).map(i => i.relPath).sort().join('|');
+  const running = ensureInFlight.get(titleKey);
+  if (running) {
+    if (running.itemsKey === itemsKey) {
+      logger.info('subtitle', '字幕补齐已在进行中，合并等待：《' + title.title + '》');
+      return running.promise;
+    }
+    return running.promise.catch(() => {}).then(() => ensureSubtitles(title, items, strmRootAbs, opts));
+  }
+  const promise = ensureSubtitlesInner(title, items, strmRootAbs, opts);
+  ensureInFlight.set(titleKey, { itemsKey, promise });
+  try { return await promise; } finally {
+    if (ensureInFlight.get(titleKey) && ensureInFlight.get(titleKey).promise === promise) {
+      ensureInFlight.delete(titleKey);
+    }
+  }
+}
+
+async function ensureSubtitlesInner(title, items, strmRootAbs, opts = {}) {
   const sb = subConfig();
+  const deadline = Date.now() + (Number(opts.budgetMs) > 0 ? Number(opts.budgetMs) : 10 * 60 * 1000);
+  const overBudget = () => Date.now() > deadline;
   if (!enabled()) return { state: 'skipped', detail: '字幕自动下载已关闭', files: [], missing: [] };
   const force = !!(config.get().strm && config.get().strm.forceRefreshMetadata);
   const todo = [];
@@ -1127,6 +1280,7 @@ async function ensureSubtitles(title, items, strmRootAbs, opts = {}) {
   }
 
   const done = new Set();
+  let totalTried = 0; // 全组总下载尝试预算
   const errors = [];
   // 按季分组搜索（电影一组）；整包字幕一次下载覆盖多集
   const groups = new Map();
@@ -1143,31 +1297,49 @@ async function ensureSubtitles(title, items, strmRootAbs, opts = {}) {
       episode: title.mediaType === 'tv' && group.length === 1 ? first.episode : null
     };
     let candidates = [];
+    // 已有近满分候选就提前停，不再消耗后续渠道配额；多集组只认整包/范围候选
+    // （单集候选分数再高也覆盖不了整组，仍要继续找整包）
+    const scoreCeiling = 40 + (title.year ? 8 : 0) + (target.episode != null ? 40 : 0) + 10 + 6;
+    const hasHighScore = () => candidates.some(c => {
+      if (candidateSeasonEpisodeConflict(c.name, target)) return false;
+      const score = matchScore(c, target, sb);
+      if (score < Math.max(threshold(sb, target), scoreCeiling - 8)) return false;
+      if (group.length > 1) {
+        const ep = parseSeasonEpisode(c.name);
+        return !!((ep && ep.range) || /全集|全\d+集|整季|合集|complete|season\s*pack/i.test(c.name));
+      }
+      return true;
+    });
     // 多渠道顺序搜索合并：某渠道失败不影响其他渠道，每渠道候选数记日志
     for (const source of sources) {
+      if (overBudget()) { errors.push('字幕补齐超过总时间预算，已停止继续搜索'); break; }
+      if (candidates.length && hasHighScore()) {
+        logger.info('subtitle', '已有高分字幕候选，跳过其余渠道：《' + title.title + '》');
+        break;
+      }
       try {
         let found = [];
         if (source === 'assrt') {
           const q = title.title + (title.mediaType === 'tv' ? ' S' + String(target.season).padStart(2, '0') : title.year ? ' ' + title.year : '');
           logger.info('subtitle', 'ASSRT 搜索字幕：《' + title.title + '》关键词「' + q + '」');
-          found = await cachedSearch('assrt:' + q, 'ASSRT「' + q + '」', () => assrtSearch(q));
+          found = await cachedSearch(subtitleCacheKey('assrt', title, target, sb) + ':' + q,
+            'ASSRT「' + q + '」', () => assrtSearch(q));
           if (!found.length && title.originalTitle && title.originalTitle !== title.title) {
-            found = await cachedSearch('assrt:' + title.originalTitle,
+            found = await cachedSearch(subtitleCacheKey('assrt', title, target, sb) + ':' + title.originalTitle,
               'ASSRT「' + title.originalTitle + '」', () => assrtSearch(title.originalTitle));
           }
         } else if (source === 'opensubtitles') {
           logger.info('subtitle', 'OpenSubtitles 搜索字幕：《' + title.title + '》TMDB ' + title.tmdbId);
-          const key = 'os:' + title.tmdbId + ':s' + (target.season || '') + ':e' + (target.episode || '');
-          found = await cachedSearch(key, 'OpenSubtitles TMDB ' + title.tmdbId, () => osSearch(title, target));
+          found = await cachedSearch(subtitleCacheKey('opensubtitles', title, target, sb),
+            'OpenSubtitles TMDB ' + title.tmdbId, () => osSearch(title, target));
         } else {
           const label = SOURCE_NAMES[source] || source;
           logger.info('subtitle', label + ' 搜索字幕：《' + title.title + '》'
             + (title.mediaType === 'tv' ? ' ' + seasonTag(target.season, target.episode) : ''));
-          const key = source + ':' + title.title + ':' + (title.originalTitle || '')
-            + ':s' + (target.season || '') + ':e' + (target.episode || '');
           const fn = { subhd: subhdSearch, zimuku: zimukuSearch, subdl: subdlSearch,
             subf2m: subf2mSearch, subtitlecat: subtitleCatSearch }[source];
-          found = await cachedSearch(key, label + '「' + title.title + '」', () => fn(title, target));
+          found = await cachedSearch(subtitleCacheKey(source, title, target, sb),
+            label + '「' + title.title + '」', () => fn(title, target));
         }
         logger.info('subtitle', (SOURCE_NAMES[source] || source) + ' 候选 ' + found.length + ' 条：《' + title.title + '》');
         candidates.push(...found);
@@ -1179,8 +1351,9 @@ async function ensureSubtitles(title, items, strmRootAbs, opts = {}) {
     const seenCand = new Set();
     candidates = candidates
       .filter(c => { const k = c.source + ':' + c.id; if (seenCand.has(k)) return false; seenCand.add(k); return true; })
+      .filter(c => !candidateSeasonEpisodeConflict(c.name, target))
       .map(c => ({ ...c, score: matchScore(c, target, sb) }))
-      .filter(c => c.score >= threshold(sb))
+      .filter(c => c.score >= threshold(sb, target))
       .sort((a, b) => b.score - a.score);
     logger.info('subtitle', '《' + title.title + '》字幕候选 ' + candidates.length + ' 条（达匹配阈值）',
       candidates.slice(0, 5).map(c => c.source + '「' + c.name + '」分' + c.score));
@@ -1191,27 +1364,26 @@ async function ensureSubtitles(title, items, strmRootAbs, opts = {}) {
     const blockedSources = new Set();
     let tried = 0;
     for (const cand of candidates) {
-      if (tried >= 6) break;
+      if (tried >= 6 || totalTried >= 12) break;
+      if (overBudget()) { errors.push('字幕补齐超过总时间预算，已停止继续下载'); break; }
       if (blockedSources.has(cand.source)) continue;
       if (group.every(it => done.has(it.relPath))) break;
-      tried++;
+      tried++; totalTried++;
       try {
         logger.info('subtitle', '下载字幕候选：' + cand.source + '「' + cand.name + '」（匹配分 ' + cand.score + '）');
         const subFiles = cand.source === 'assrt' ? await assrtDownload(cand.id)
           : cand.source === 'opensubtitles' ? await osDownload(cand.id)
           : await { subhd: subhdDownload, zimuku: zimukuDownload, subdl: subdlDownload,
               subf2m: subf2mDownload, subtitlecat: subtitleCatDownload }[cand.source](cand);
+        // 逐集按内含文件季集匹配；同一内含文件只分给一集，单文件不复制到多集
+        const usedFiles = new Set();
         for (const it of group) {
           if (done.has(it.relPath)) continue;
           const epTarget = { ...target, episode: title.mediaType === 'tv' ? it.episode : null };
-          const ranked = subFiles
-            .map(f => ({ ...f, score: matchScore({ name: f.name, lang: detectLang(f.name) || cand.lang, ext: f.ext }, epTarget, sb) }))
-            .sort((a, b) => b.score - a.score);
-          const pick = ranked[0];
-          // 单文件包且本组只有一集/电影：直接用；多集时要求季集对得上
-          const acceptable = pick && (group.length === 1 || subFiles.length === 1 && title.mediaType === 'movie'
-            || pick.score >= threshold(sb));
-          if (!acceptable) continue;
+          const picked = pickSubtitleFile(subFiles, epTarget, cand, sb, group.length, usedFiles);
+          if (!picked) continue;
+          usedFiles.add(picked.index);
+          const pick = picked.file;
           const dirAbs = path.join(strmRootAbs, path.dirname(it.relPath));
           fs.mkdirSync(dirAbs, { recursive: true });
           const fileName = subtitleFileName(it.relPath, pick.ext, sb);
@@ -1248,5 +1420,7 @@ module.exports = {
   parseSubtitleCatSearch, parseSubtitleCatDetail, parseSubhdCards,
   parseZimukuSearch, parseZimukuDetail, SOURCE_NAMES,
   createRateLimiter, rateLimitPerMinute, assrtSearch,
+  parseSeasonEpisode, explicitSeasonOf, candidateSeasonEpisodeConflict, pickSubtitleFile,
+  isSameNameSubtitle, cachedSearch, subtitleCacheKey,
   subhdSearch, zimukuSearch, subdlSearch, subf2mSearch, subtitleCatSearch
 };
