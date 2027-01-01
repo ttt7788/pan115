@@ -9,6 +9,7 @@ let running = false;
 let lastResult = null; // {at, total, added, updated, sources:{label:n}, error}
 let timer = null;
 let retryTimer = null, retryCount = 0;
+let backfillRunning = false;
 const RETRY_DELAYS_MS = [5 * 60 * 1000, 15 * 60 * 1000, 30 * 60 * 1000]; // 全榜失败有限重试，之后等每小时调度
 
 function status() {
@@ -98,11 +99,50 @@ async function collectNow(opts = {}) {
       retryCount = 0;
       db.setMeta('catalogLastRun', lastResult);
     }
+    if (!opts.fetchPage && !opts.skipBackfill) backfillCountries({ delayMs: opts.delayMs }).catch(e => logger.warn('catalog', '采集后国家补齐失败：' + e.message));
     logger.info('catalog', '采集完成：共 ' + seen.size + ' 部（新增 ' + added + '，更新 ' + updated + '）'
       + (failedItems ? '，入库失败跳过 ' + failedItems + ' 条' : '')
       + (errors.length ? '，' + errors.length + ' 个错误' : ''));
     return lastResult;
   } finally { running = false; }
+}
+
+/**
+ * 存量国家自动补齐：榜单数据电影不带国家，逐部按 TMDB 详情回填 catalog.countries。
+ * 限速串行、走统一代理（tmdb.detail 内置），日志记进度；TMDB 也无国家的标记已检查不反复查。
+ * 更新后启动自动跑，不用用户点采集。
+ */
+async function backfillCountries(opts = {}) {
+  if (backfillRunning) return { running: true, skipped: true };
+  const fetchDetail = opts.fetchDetail || tmdb.detail;
+  let missing;
+  try { missing = db.listCatalogMissingCountries(opts.limit || 2000); if (opts.ids) missing = missing.filter(m => opts.ids.includes(m.id)); } catch (e) { return { error: e.message }; }
+  if (!missing.length) return { total: 0, filled: 0, empty: 0, failed: 0 };
+  backfillRunning = true;
+  let filled = 0, empty = 0, failed = 0;
+  logger.info('catalog', '存量国家补齐开始：' + missing.length + ' 部无国家数据，逐部查 TMDB 详情');
+  try {
+    for (let i = 0; i < missing.length; i++) {
+      const m = missing[i];
+      try {
+        const t = await fetchDetail(m.mediaType, m.tmdbId);
+        const codes = t && t.extra ? [...new Set([...(t.extra.countryCodes || []),
+          ...(t.extra.countries || []).filter(c => /^[A-Za-z]{2}$/.test(String(c))).map(c => String(c).toUpperCase())])] : [];
+        if (t) db.upsertTitle(t); // upsertTitle 回填 catalog.countries
+        if (codes.length) filled++;
+        else { empty++; db.markCountryChecked(m.id); }
+      } catch (e) {
+        failed++;
+        if (e.code === 'NO_TMDB_KEY') { logger.warn('catalog', '国家补齐停止：未配置 TMDB Key'); break; }
+        if (failed <= 5) logger.warn('catalog', '国家补齐失败《' + (m.title || m.id) + '》：' + e.message);
+      }
+      if ((i + 1) % 50 === 0) logger.info('catalog', '国家补齐进度 ' + (i + 1) + '/' + missing.length + '（已补 ' + filled + '）');
+      if (opts.delayMs !== 0) await new Promise(r => setTimeout(r, opts.delayMs != null ? opts.delayMs : 300));
+    }
+    logger.info('catalog', '存量国家补齐完成：补上 ' + filled + ' 部，TMDB 无国家 ' + empty + ' 部，失败 ' + failed + ' 部'
+      + (db.countCatalogMissingCountries() ? '，还剩 ' + db.countCatalogMissingCountries() + ' 部下次启动继续' : ''));
+    return { total: missing.length, filled, empty, failed };
+  } finally { backfillRunning = false; }
 }
 
 function sameLocalDay(a, b) {
@@ -127,8 +167,10 @@ function startScheduler() {
     if (dueNow()) collectNow().catch(e => logger.error('catalog', '自动采集失败：' + e.message, e));
   };
   setTimeout(tick, 15000).unref();
+  // 更新后自动补齐存量国家（不用用户点采集）
+  setTimeout(() => backfillCountries().catch(e => logger.warn('catalog', '国家补齐失败：' + e.message)), 20000).unref();
   timer = setInterval(tick, 3600 * 1000);
   timer.unref();
 }
 
-module.exports = { collectNow, status, startScheduler, dueNow };
+module.exports = { collectNow, status, startScheduler, dueNow, backfillCountries };
