@@ -68,37 +68,67 @@ function sanitize(value, depth = 0) {
 
 /* ---------------- 数据库写入（批量异步，失败降级内存） ---------------- */
 let store = null, storeTried = false, storeBroken = false;
+/** 内存 seq 与 DB 自增 id 统一：启动/恢复时先对齐到 DB 最大 id，游标不倒退、不撞号 */
+function syncSeqFromStore() {
+  try {
+    if (store && typeof store.maxLogId === 'function') seq = Math.max(seq, Number(store.maxLogId()) || 0);
+  } catch { /* 忽略，下次 flush 成功后再对齐 */ }
+}
 function getStore() {
   if (storeTried) return storeBroken ? null : store;
   storeTried = true;
-  try { store = require('./db'); } catch { storeBroken = true; }
+  try { store = require('./db'); syncSeqFromStore(); } catch { storeBroken = true; }
   return storeBroken ? null : store;
 }
 /** 测试注入：传入 {insertLogs,queryLogs,exportLogs,clearLogs,cleanupLogs} 或 null 模拟故障 */
-function _setStoreForTest(fake) { store = fake; storeTried = true; storeBroken = !fake; }
+function _setStoreForTest(fake) { store = fake; storeTried = true; storeBroken = !fake; if (fake) syncSeqFromStore(); }
 
 const pending = [];
+const PENDING_MAX = 10000; // DB 长时间不可用时的内存上限（超出丢最旧，内存环仍保留最近 3000）
 let flushTimer = null, lastCleanupDay = '';
-function flush() {
+let retryAt = 0, retryDelayMs = 1000;
+function scheduleFlush(delayMs) {
+  if (flushTimer) return;
+  flushTimer = setTimeout(() => { flushTimer = null; flush(); }, delayMs);
+  if (flushTimer.unref) flushTimer.unref();
+}
+/**
+ * 批量落盘。失败保留整批待重试（指数退避，上限 60 秒），不丢日志；
+ * force=true 时忽略退避立即尝试（查询/退出/重启前）。
+ * 落盘成功后把 DB 分配的 id 回填到内存条目，内存与 DB 共用同一套 id。
+ */
+function flush(force) {
   if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
   if (!pending.length) return true;
-  const batch = pending.splice(0, pending.length);
+  if (!force && Date.now() < retryAt) { scheduleFlush(retryAt - Date.now()); return false; }
   const st = getStore();
-  if (!st) return false; // 降级：只留内存环
-  try { st.insertLogs(batch); return true; }
-  catch { return false; } // 写失败不崩，内存环仍可查
+  let ids = null;
+  if (st) {
+    try { ids = st.insertLogs(pending); } catch { ids = null; }
+  }
+  if (!ids) {
+    retryAt = Date.now() + retryDelayMs;
+    retryDelayMs = Math.min(60000, retryDelayMs * 2);
+    scheduleFlush(retryAt - Date.now());
+    return false;
+  }
+  const batch = pending.splice(0, pending.length);
+  batch.forEach((entry, i) => { if (ids[i]) { entry.id = ids[i]; seq = Math.max(seq, ids[i]); } });
+  retryAt = 0; retryDelayMs = 1000;
+  return true;
 }
 function queueInsert(entry) {
   pending.push(entry);
+  if (pending.length > PENDING_MAX) pending.splice(0, pending.length - PENDING_MAX);
   if (pending.length >= 50) { flush(); return; }
-  if (!flushTimer) {
-    flushTimer = setTimeout(flush, 200);
-    if (flushTimer.unref) flushTimer.unref();
-  }
+  scheduleFlush(200);
 }
+/* 退出前尽量落盘（insertLogs 为同步 SQLite 写入，exit 阶段可执行） */
+process.on('beforeExit', () => { try { flush(true); } catch { /* 忽略 */ } });
+process.on('exit', () => { try { flush(true); } catch { /* 忽略 */ } });
 /** 按保留天数清理过期日志（启动后首次写入与每日各跑一次） */
 function cleanupExpired(nowMs = Date.now()) {
-  flush();
+  flush(true);
   const st = getStore();
   let removed = 0;
   if (st) {
@@ -169,10 +199,10 @@ function match(entry, { level, module: mod, keyword } = {}) {
 }
 /** 查数据库（SQL 层筛选/分页）；数据库不可用时降级内存环。返回最新在前。 */
 function query({ level, module: mod, keyword, limit = 200, beforeId = 0, sinceId = 0 } = {}) {
-  flush();
+  flush(true);
   const st = getStore();
   if (st) {
-    try { return { ...st.queryLogs({ level, module: mod, keyword, limit, beforeId, sinceId }), source: 'db' }; }
+    try { const r = st.queryLogs({ level, module: mod, keyword, limit, beforeId, sinceId }); return { ...r, lastId: Math.max(r.lastId || 0, seq), source: 'db' }; }
     catch { /* 降级内存 */ }
   }
   const out = [];
@@ -193,7 +223,7 @@ function formatLine(e) {
   return line;
 }
 function exportText(filter = {}) {
-  flush();
+  flush(true);
   const st = getStore();
   if (st) {
     try { return st.exportLogs(filter).map(formatLine).join('\n') + '\n'; } catch { /* 降级 */ }
@@ -202,6 +232,7 @@ function exportText(filter = {}) {
 }
 function clear() {
   pending.length = 0;
+  retryAt = 0; retryDelayMs = 1000;
   if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
   ring.length = 0;
   const st = getStore();
