@@ -1050,9 +1050,148 @@ async function renderOrganize() {
 /* ---------------- 日志（后台） ---------------- */
 const LOG_MODULES = [['all', '全部模块'], ['system', '系统'], ['search', '搜索'], ['transfer', '转存'],
   ['organize', '整理'], ['wash', '洗版'], ['strm', 'STRM'], ['subtitle', '字幕'], ['metadata', '海报/NFO'],
-  ['pan115', '115'], ['tmdb', 'TMDB'], ['subscription', '订阅']];
+  ['pan115', '115'], ['tmdb', 'TMDB'], ['subscription', '订阅'], ['plugin', '插件'], ['catalog', '资源采集']];
 const LOG_LEVELS = [['all', '全部级别'], ['info', '信息'], ['warn', '警告'], ['error', '错误'], ['debug', '调试']];
 let logTimer = null;
+
+/* ---------------- 插件中心（资源搜索插件） ---------------- */
+const PLUGIN_PERM_TEXT = { resource: '资源搜索', network: '网络请求', config: '插件配置' };
+function pluginConfigFieldHtml(p, f) {
+  const v = p.config[f.key] === undefined ? f.default : p.config[f.key];
+  const id = 'pcfg-' + p.id + '-' + f.key;
+  let input;
+  if (f.type === 'boolean') {
+    input = `<label class="plugin-check"><input type="checkbox" id="${id}" data-pcfg="${esc(f.key)}" data-ptype="boolean" ${v ? 'checked' : ''}> ${esc(f.label)}</label>`;
+    return `<div class="field check-field">${input}${f.help ? `<div class="hint">${esc(f.help)}</div>` : ''}</div>`;
+  }
+  if (f.type === 'select') {
+    input = `<select id="${id}" data-pcfg="${esc(f.key)}" data-ptype="select">${(f.options || []).map(o =>
+      `<option value="${esc(o)}" ${String(v) === o ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>`;
+  } else {
+    const type = f.type === 'password' ? 'password' : f.type === 'number' ? 'number' : 'text';
+    input = `<input id="${id}" type="${type}" data-pcfg="${esc(f.key)}" data-ptype="${esc(f.type)}" value="${esc(v == null ? '' : v)}" autocomplete="off">`;
+  }
+  return `<div class="field"><label for="${id}">${esc(f.label)}</label>${input}${f.help ? `<div class="hint">${esc(f.help)}</div>` : ''}</div>`;
+}
+async function renderPlugins() {
+  const seq = routeSeq;
+  clearInterval(heroTimer);
+  clearInterval(logTimer);
+  app.innerHTML = `<h2 class="section-title">插件</h2>
+    <p class="muted plugin-intro">资源搜索插件：启用后，详情页搜资源与订阅自动查找资源时会并发调用插件的搜索源，返回的 115 链接与磁力合并展示。开发说明见项目文件 PLUGIN.md，只安装可信来源的插件。</p>
+    <div class="panel plugin-install">
+      <h3>安装插件</h3>
+      <div class="plugin-install-row">
+        <label class="ghost-btn plugin-upload">上传 zip 安装<input type="file" id="plugin-zip" accept=".zip,application/zip" hidden></label>
+        <input id="plugin-url" placeholder="或填 https 插件包地址">
+        <button class="primary-btn" id="plugin-url-btn">从地址安装</button>
+      </div>
+    </div>
+    <div id="plugin-list">${loading('正在加载插件…')}</div>`;
+  const listBox = document.getElementById('plugin-list');
+  async function load() {
+    try {
+      const data = await api('/api/plugins');
+      if (seq !== routeSeq) return;
+      if (!data.list.length) { listBox.innerHTML = '<div class="empty">还没有插件，上传 zip 或填地址安装。</div>'; return; }
+      listBox.innerHTML = data.list.map(p => `
+        <div class="panel plugin-card" data-plugin="${esc(p.id)}">
+          <div class="plugin-head">
+            <div class="plugin-title">
+              <strong>${esc(p.name)}</strong>
+              <span class="plugin-ver">v${esc(p.version || '-')}</span>
+              ${p.author ? `<span class="muted">${esc(p.author)}</span>` : ''}
+              <span class="plugin-state ${p.error ? 'bad' : p.enabled ? 'on' : ''}">${p.error ? '加载失败' : p.enabled ? '已启用' : '已禁用'}</span>
+            </div>
+            <label class="plugin-switch" title="启用/禁用">
+              <input type="checkbox" data-plugin-toggle ${p.enabled ? 'checked' : ''}>
+              <span></span>
+            </label>
+          </div>
+          ${p.description ? `<p class="muted plugin-desc">${esc(p.description)}</p>` : ''}
+          <div class="plugin-meta">
+            ${(p.permissions || []).map(x => `<span class="tag">${esc(PLUGIN_PERM_TEXT[x] || x)}</span>`).join('')}
+            ${p.homepage ? `<a href="${esc(p.homepage)}" target="_blank" rel="noopener noreferrer">主页</a>` : ''}
+          </div>
+          ${p.error ? `<p class="plugin-error">${esc(p.error)}</p>` : ''}
+          ${(p.configSchema || []).length ? `
+            <div class="plugin-config">
+              ${p.configSchema.map(f => pluginConfigFieldHtml(p, f)).join('')}
+              <div class="row"><button class="primary-btn" data-plugin-save>保存配置</button></div>
+            </div>` : ''}
+          <div class="row plugin-actions">
+            <button class="ghost-btn danger-text" data-plugin-uninstall>卸载</button>
+          </div>
+        </div>`).join('');
+      listBox.querySelectorAll('[data-plugin]').forEach(card => {
+        const pid = card.dataset.plugin;
+        card.querySelector('[data-plugin-toggle]').addEventListener('change', async e => {
+          const on = e.target.checked;
+          e.target.disabled = true;
+          try {
+            await api('/api/plugins/' + pid + '/' + (on ? 'enable' : 'disable'), { method: 'POST' });
+            toast(on ? '插件已启用' : '插件已禁用');
+          } catch (err) { toast(err.message); }
+          load();
+        });
+        const saveBtn = card.querySelector('[data-plugin-save]');
+        if (saveBtn) saveBtn.addEventListener('click', async () => {
+          const config = {};
+          card.querySelectorAll('[data-pcfg]').forEach(el => {
+            config[el.dataset.pcfg] = el.dataset.ptype === 'boolean' ? el.checked
+              : el.dataset.ptype === 'number' ? Number(el.value) : el.value;
+          });
+          saveBtn.disabled = true;
+          try {
+            await api('/api/plugins/' + pid + '/config', postJson({ config }));
+            toast('插件配置已保存');
+          } catch (err) { toast(err.message); }
+          saveBtn.disabled = false;
+          load();
+        });
+        card.querySelector('[data-plugin-uninstall]').addEventListener('click', async () => {
+          if (!confirm('卸载这个插件？插件文件和它的配置都会删除。')) return;
+          try {
+            await api('/api/plugins/' + pid, { method: 'DELETE' });
+            toast('插件已卸载');
+          } catch (err) { toast(err.message); }
+          load();
+        });
+      });
+    } catch (e) {
+      if (seq === routeSeq) listBox.innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
+    }
+  }
+  document.getElementById('plugin-zip').addEventListener('change', async e => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    if (file.size > 10 * 1024 * 1024) { toast('安装包过大（上限 10MB）'); e.target.value = ''; return; }
+    toast('正在安装插件…');
+    try {
+      const buf = await file.arrayBuffer();
+      const r = await fetch('/api/plugins/install-zip', { method: 'POST', headers: { 'Content-Type': 'application/zip' }, body: buf });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || ('安装失败 ' + r.status));
+      toast('插件「' + j.plugin.name + '」已安装，去启用它');
+    } catch (err) { toast(err.message); }
+    e.target.value = '';
+    load();
+  });
+  document.getElementById('plugin-url-btn').addEventListener('click', async e => {
+    const url = document.getElementById('plugin-url').value.trim();
+    if (!url) { toast('先填插件包地址'); return; }
+    e.target.disabled = true;
+    try {
+      const j = await api('/api/plugins/install-url', postJson({ url }));
+      toast('插件「' + j.plugin.name + '」已安装，去启用它');
+      document.getElementById('plugin-url').value = '';
+    } catch (err) { toast(err.message); }
+    e.target.disabled = false;
+    load();
+  });
+  load();
+}
+
 async function renderLogs() {
   const seq = routeSeq;
   clearInterval(heroTimer);
@@ -1938,6 +2077,7 @@ function route() {
   else if (parts[0] === 'settings') rendered = renderSettings();
   else if (parts[0] === 'logs') rendered = renderLogs();
   else if (parts[0] === 'catalog') rendered = renderCatalog();
+  else if (parts[0] === 'plugins') rendered = renderPlugins();
   else rendered = renderFind();
   if (restore) {
     Promise.resolve(rendered).finally(() => {
