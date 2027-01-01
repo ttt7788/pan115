@@ -1,6 +1,13 @@
 {
-  "version": "1.5.0",
+  "version": "1.5.1",
   "changelog": [
+    {
+      "version": "1.5.1",
+      "items": [
+        "国家筛选改为 TMDB 国家全列表可选（中国/美国/日本/韩国/中国香港/中国台湾等，有数量显示数量）",
+        "存量片子国家自动补齐：更新后后台逐部查 TMDB 详情回填，不用手动采集，日志看进度"
+      ]
+    },
     {
       "version": "1.5.0",
       "items": [
@@ -66,8 +73,8 @@
     },
     {
       "name": "db.js",
-      "size": 28367,
-      "sha256": "4d29c0f01994a31f3a7398779b7dd76bdeaab5ece94583cdb8bb99850f19a978"
+      "size": 31368,
+      "sha256": "40e1d32473d91b2774a51c2e507aa1930755b1dd99d50f1b24e7ca90e790ffae"
     },
     {
       "name": "logger.js",
@@ -121,8 +128,8 @@
     },
     {
       "name": "CHANGELOG.md",
-      "size": 1506,
-      "sha256": "1d8428493b0ec288ed029a654c229c4ee88ca78d35df0c0e0d40ba385946535b"
+      "size": 1767,
+      "sha256": "0b7d59fbc038b57290c8e8430695be6e5934a010c1f6b067afbceaaa395dadfe"
     },
     {
       "name": "play-proxy.js",
@@ -161,8 +168,8 @@
     },
     {
       "name": "collector.js",
-      "size": 6101,
-      "sha256": "be416f05193c5de8f973e9020c77439a79aaa5e5e1cf4c3c46196fb6a9569851"
+      "size": 8899,
+      "sha256": "26bb24ecdcbcea21a8e4332eb320e01e3734d8744069adff25fb23fd37020a02"
     },
     {
       "name": "plugin.js",
@@ -177,7 +184,7 @@
     {
       "name": "version.js",
       "size": 387,
-      "sha256": "a1a083786a7c2290f3711da6ddb146a1ba1c09248d5ef6752cc2376018ca482e"
+      "sha256": "24f3cb4f233e49c526a85c14ef11c090f250f3442a9e5586a61856d0b17bf42d"
     },
     {
       "name": "PLUGIN.md",
@@ -186,8 +193,8 @@
     },
     {
       "name": "public/app.js",
-      "size": 148136,
-      "sha256": "5877acd608f29547aa8ac5b97ac78145808ad4d8457073d95518b458ec9213b0"
+      "size": 148161,
+      "sha256": "8e6c9d8c6d2d655edf6c6d3aaf913f8d89e64ce6d75786a393b0fa8f5850a830"
     },
     {
       "name": "public/style.css",
@@ -197,7 +204,7 @@
     {
       "name": "public/index.html",
       "size": 7015,
-      "sha256": "5773d6db7bd3f2a5d2f80a631d339c83899d974db4125d8ad3badbc4bdaccb8e"
+      "sha256": "0f6614eb09621c4fe2f0a99d3c949b853e821992a803f5d65473bdfa35918e62"
     },
     {
       "name": "public/vendor/artplayer.js",
