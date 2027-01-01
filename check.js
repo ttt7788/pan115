@@ -2153,7 +2153,7 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(appJs.includes("location.hash = '#/find'"), '无站内历史时回找片子');
     assert.ok(appJs.includes('pendingScrollRestore') && appJs.includes('scrollPositions'), '返回恢复滚动位置');
     assert.ok(css.includes('.detail-back-row') && css.includes('.detail-back'), '浅色胶囊样式');
-    assert.ok(html.includes('/app.js?v=20270101-1900') && html.includes('/style.css?v=20270101-1900'), '静态版本已更新');
+    assert.ok(html.includes('/app.js?v=20270101-1930') && html.includes('/style.css?v=20270101-1930'), '静态版本已更新');
   });
 
   ok('资源行不显示来源文字（网盘/分组/磁力）', () => {
@@ -2287,7 +2287,11 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
       assert.ok(css.includes('.doc-body') && css.includes('.doc-code'), '开发文档浅色样式');
       assert.ok(upd.FILES.includes('PLUGIN.md'), '开发文档随一键更新同步');
       assert.ok(!fsMod.existsSync(pathMod.join(__dirname, 'plugins/example/plugin.json')), '示例插件已删除');
-      assert.ok(appJs.includes('在线插件') && appJs.includes('/api/plugins/online') && appJs.includes('/api/plugins/install-online'), '插件中心有在线插件区');
+      assert.ok(appJs.includes('/api/plugins/online') && appJs.includes('/api/plugins/install-online'), '插件中心有在线安装');
+      assert.ok(appJs.includes('mergedPlugins') && appJs.includes('plugin-grid') && appJs.includes('data-plugin-card'), '在线与已安装合并为一插件一张卡');
+      assert.ok(!appJs.includes('plugin-online-list') && !appJs.includes('plugin-section-title'), '不再有在线/已安装重复分区');
+      assert.ok(appJs.includes('data-plugin-settings') && appJs.includes('data-plugin-toggle') && appJs.includes('data-plugin-install'), '卡片含设置/启停/安装升级操作');
+      assert.ok(css.includes('.plugin-grid') && css.includes('.plugin-card-actions'), '插件卡片网格样式');
       assert.ok(appJs.includes('openPluginSettings') && appJs.includes('plugin-modal'), '点卡片/安装后弹出设置界面');
       assert.ok(serverJs.includes("'/api/plugins/online'") && serverJs.includes("'/api/plugins/install-online'"), '在线插件接口');
       const onlineIndex = JSON.parse(fsMod.readFileSync(pathMod.join(__dirname, 'plugins-index.json'), 'utf8'));
