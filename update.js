@@ -4,13 +4,14 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const logger = require('./logger');
+const { APP_VERSION } = require('./version');
 const { spawn } = require('child_process');
 
 const ROOT = __dirname;
 const FILES = [
   'server.js', 'config.js', 'db.js', 'logger.js', 'metadata.js', 'notify.js',
   'organize.js', 'pan115.js', 'pipeline.js', 'quality.js', 'resource-group.js',
-  'search.js', 'strm.js', 'play-proxy.js', 'proxy-fetch.js', 'offline.js', 'manual-organize.js', 'paths.js', 'subtitle.js', 'tmdb.js', 'collector.js', 'plugin.js', 'update.js', 'version.js', 'PLUGIN.md',
+  'search.js', 'strm.js', 'CHANGELOG.md', 'play-proxy.js', 'proxy-fetch.js', 'offline.js', 'manual-organize.js', 'paths.js', 'subtitle.js', 'tmdb.js', 'collector.js', 'plugin.js', 'update.js', 'version.js', 'PLUGIN.md',
   'public/app.js', 'public/style.css', 'public/index.html', 'public/vendor/artplayer.js', 'public/vendor/LICENSE'
 ];
 
@@ -27,6 +28,72 @@ function manifest() {
     const buf = fs.readFileSync(path.join(ROOT, f));
     return { name: f, size: buf.length, sha256: sha256(buf) };
   });
+}
+
+/** 解析 CHANGELOG.md：## 版本号 下的 - 条目 */
+function parseChangelog(text) {
+  const out = []; let cur = null;
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const m = line.match(/^##\s+v?([0-9]+(?:\.[0-9]+)*)\s*$/);
+    if (m) { cur = { version: m[1], items: [] }; out.push(cur); continue; }
+    const it = line.match(/^[-*]\s+(.+)$/);
+    if (it && cur) cur.items.push(it[1].trim());
+  }
+  return out;
+}
+function changelog() {
+  try { return parseChangelog(fs.readFileSync(path.join(ROOT, 'CHANGELOG.md'), 'utf8')); } catch { return []; }
+}
+/** 完整更新清单：版本号 + 更新日志 + 文件哈希 */
+function manifestObject() {
+  return { version: APP_VERSION, changelog: changelog(), files: manifest() };
+}
+function compareVersion(a, b) {
+  const pa = String(a || '0').split('.').map(n => parseInt(n, 10) || 0);
+  const pb = String(b || '0').split('.').map(n => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d) return d > 0 ? 1 : -1;
+  }
+  return 0;
+}
+async function fetchManifest(source, key, opts) {
+  const base = String(source || '').replace(/\/+$/, '');
+  let baseUrl;
+  try { baseUrl = new URL(base); } catch { throw new Error('请先在设置里填写更新源地址'); }
+  const localHost = ['127.0.0.1', 'localhost'].includes(baseUrl.hostname);
+  if (baseUrl.protocol !== 'https:' && !localHost) throw new Error('更新源必须使用 https 地址（防中间人替换代码）');
+  const isGithubRaw = baseUrl.hostname === 'raw.githubusercontent.com';
+  const headers = isGithubRaw ? { ...NO_CACHE_HEADERS } : { 'x-update-key': key || '' };
+  const fetchImpl = (opts && opts.fetchImpl) || fetch;
+  const manifestUrl = base + (isGithubRaw ? '/update-manifest.json' : '/api/update/manifest');
+  let resp;
+  try {
+    resp = await fetchImpl(isGithubRaw ? cacheBust(manifestUrl) : manifestUrl,
+      { headers, redirect: isGithubRaw ? 'follow' : 'manual', signal: AbortSignal.timeout(60000) });
+  } catch (e) {
+    const cause = e.cause && (e.cause.code || e.cause.message) || e.message;
+    throw new Error('连不上更新源 ' + base + '（' + cause + '）');
+  }
+  if (!resp.ok) throw new Error('更新源连接失败 HTTP ' + resp.status);
+  const data = await resp.json();
+  if (!data || !Array.isArray(data.files)) throw new Error('更新清单格式不正确');
+  return data;
+}
+/** 只检查不下载：比对版本与文件哈希 */
+async function checkUpdate(source, key, opts) {
+  const data = await fetchManifest(source, key, opts);
+  const latestVersion = data.version || '';
+  const local = {}; manifest().forEach(f => { local[f.name] = f.sha256; });
+  const changed = data.files.filter(f => local[f.name] !== f.sha256).map(f => f.name);
+  const hasUpdate = latestVersion ? compareVersion(latestVersion, APP_VERSION) > 0 : changed.length > 0;
+  const log = Array.isArray(data.changelog) ? data.changelog : [];
+  return {
+    currentVersion: APP_VERSION, latestVersion: latestVersion || APP_VERSION,
+    hasUpdate, changedFiles: changed,
+    changelog: hasUpdate ? log.filter(e => compareVersion(e.version, APP_VERSION) > 0) : log.slice(0, 1),
+    message: hasUpdate ? '有新版本 v' + (latestVersion || '') + ' 可更新' : '已是最新版本 v' + APP_VERSION
+  };
 }
 
 /* ---------- 更新进度状态（前端轮询 /api/update/status） ---------- */
@@ -302,4 +369,4 @@ function scheduleRestart(updated, opts) {
   return decision;
 }
 
-module.exports = { manifest, readFile, pullUpdate, startUpdate, getUpdateStatus, resetUpdateStatus, FILES, decideRestart, scheduleRestart, RESTART_EXIT_CODE, derivePidFile, cacheBust };
+module.exports = { manifest, manifestObject, parseChangelog, changelog, compareVersion, checkUpdate, fetchManifest, readFile, pullUpdate, startUpdate, getUpdateStatus, resetUpdateStatus, FILES, decideRestart, scheduleRestart, RESTART_EXIT_CODE, derivePidFile, cacheBust };
