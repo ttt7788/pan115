@@ -1,7 +1,7 @@
 'use strict';
 /**
  * 115 网盘网页接口客户端（webapi.115.com），Cookie 登录态。
- * 只封装本项目需要的：列目录/建目录/分享信息/分享转存/移动/重命名/直链。
+ * 只封装本项目需要的：列目录/建目录/分享信息/分享转存/移动/重命名/直链/回收站。
  * 文件与目录 id 是 19 位大整数，全程字符串传递。
  */
 const config = require('./config');
@@ -237,6 +237,91 @@ async function deleteFiles(fileIds) {
     await call('/files/delete', { method: 'POST', form: buildDeleteForm(ids.slice(i, i + 100)) });
   }
   return { deleted: ids.length };
+}
+
+
+/* ------------------------------------------------------------ 回收站
+ * 网页接口（参考 p115client recyclebin_list / recyclebin_clean）：
+ *   GET  webapi.115.com/rb?aid=7&cid=0&offset=&limit=&o=dtime&asc=0   列表
+ *   POST webapi.115.com/rb/secret_del  form{tid=逗号分隔回收站id, password=6位安全密钥}
+ *        不传 tid = 清空全部；传 tid = 只彻底删除这些条目。
+ * 安全密钥可在 115 设置「账号安全/安全密钥」里关闭校验，关闭后 password 传什么都行。
+ */
+function normRecycleEntry(it) {
+  const raw = it || {};
+  const id = raw.id ?? raw.rid ?? raw.tid ?? raw.file_id ?? raw.fid ?? '';
+  const isDir = raw.type === '2' || raw.type === 2 || raw.is_dir === true || raw.is_dir === 1;
+  return {
+    id: String(id),
+    name: String(raw.file_name ?? raw.n ?? raw.name ?? ''),
+    size: Number(raw.file_size ?? raw.s ?? raw.size ?? 0) || 0,
+    isDir,
+    // 原父目录（字段名各版本不一，尽量都认；没有则为空，文件夹匹配靠条目本身）
+    parentId: String(raw.parent_id ?? raw.pid ?? raw.parent_cid ?? ''),
+    parentName: String(raw.parent_name ?? raw.pname ?? ''),
+    deletedAt: Number(raw.dtime ?? raw.delete_time ?? 0) || 0
+  };
+}
+function parseRecycleList(j) {
+  const rows = Array.isArray(j && j.data) ? j.data : [];
+  return {
+    count: Number(j && j.count) || rows.length,
+    offset: Number(j && j.offset) || 0,
+    list: rows.map(normRecycleEntry).filter(x => x.id)
+  };
+}
+async function recycleList({ offset = 0, limit = 1000 } = {}) {
+  const j = await call('/rb', {
+    query: { aid: 7, cid: 0, offset: Math.max(0, Number(offset) || 0), limit: Math.min(1150, Math.max(1, Number(limit) || 1000)), o: 'dtime', asc: 0 }
+  });
+  return parseRecycleList(j);
+}
+/** 拉全部回收站条目（有界分页，默认最多 50000 条） */
+async function recycleListAll(maxItems = 50000) {
+  const all = [];
+  let offset = 0, count = 0;
+  for (let page = 0; page < 100; page++) {
+    const r = await recycleList({ offset, limit: 1000 });
+    count = r.count;
+    all.push(...r.list);
+    offset += r.list.length;
+    if (!r.list.length || offset >= count || all.length >= maxItems) break;
+  }
+  return { count, list: all.slice(0, maxItems), truncated: count > all.length };
+}
+/** 安全密钥补齐 6 位（p115client 同款：空/短密码左补 0，如 '' -> '000000'） */
+function normalizeSecretPassword(password) {
+  return String(password == null ? '' : password).trim().padStart(6, '0');
+}
+function buildRecycleCleanForm(ids, password) {
+  const form = { password: normalizeSecretPassword(password) };
+  const list = [...new Set((Array.isArray(ids) ? ids : []).map(String).filter(Boolean))];
+  if (list.length) form.tid = list.join(',');
+  return form;
+}
+function recycleCleanError(e) {
+  const msg = String((e && e.message) || e || '');
+  if (/密码|密钥|password|secret/i.test(msg)) {
+    return makeError('115 安全密钥（密码）错误或未通过校验，请在插件设置里检查 6 位安全密钥', 'RB_PASSWORD', { errno: e && e.errno });
+  }
+  return e;
+}
+/**
+ * 彻底删除回收站条目：ids 为空数组 = 清空全部回收站；传 ids = 只删这些。
+ * 分批 1000 条，避免单请求过大。注意不可恢复，调用方必须先二次确认。
+ */
+async function recycleClean(ids, password) {
+  const list = [...new Set((Array.isArray(ids) ? ids : []).map(String).filter(Boolean))];
+  try {
+    if (!list.length) {
+      await call('/rb/secret_del', { method: 'POST', form: buildRecycleCleanForm([], password) });
+      return { cleared: 'all', deleted: 0 };
+    }
+    for (let i = 0; i < list.length; i += 1000) {
+      await call('/rb/secret_del', { method: 'POST', form: buildRecycleCleanForm(list.slice(i, i + 1000), password) });
+    }
+    return { cleared: 'selected', deleted: list.length };
+  } catch (e) { throw recycleCleanError(e); }
 }
 
 async function renameMany(pairs) {
@@ -515,7 +600,7 @@ function offlineTaskFailed(t) { return !!t && (t.status === -1 || t.status === 3
 module.exports = {
   UA,
   listDir, listRecursive, mkdir, ensureDir, ensurePath, move, renameMany, deleteFiles, buildDeleteForm,
-  getFileInfo, downloadUrl, shareInfo, shareList, shareReceive, me, checkAccount, normEntry, DEAD_ERRNOS, AUTH_ERRNOS,
+  getFileInfo, downloadUrl, recycleList, recycleListAll, recycleClean, normRecycleEntry, parseRecycleList, buildRecycleCleanForm, normalizeSecretPassword, recycleCleanError, shareInfo, shareList, shareReceive, me, checkAccount, normEntry, DEAD_ERRNOS, AUTH_ERRNOS,
   offlineAddTask, offlineTaskList, offlineSpace, parseOfflineSpace, buildOfflineAddForm, parseOfflineTaskList, offlineTaskDone, offlineTaskFailed, offlineErrorText,
   QR_APPS, DEFAULT_QR_APP, qrApps, appLabel, qrcodeImageUrl, qrcodeToken, qrcodeStatus, qrcodeLogin, credentialOf
 };
