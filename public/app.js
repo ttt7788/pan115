@@ -257,8 +257,8 @@ function observeReveal() {
   document.querySelectorAll('.reveal:not(.in)').forEach(el => revealIo.observe(el));
 }
 
-/* ---------------- 首页（Netflix 式 Hero 轮播 + 横向海报行） ---------------- */
-async function renderResources() {
+/* ---------------- 找片子（Hero 轮播 + 横向海报行） ---------------- */
+async function renderFind() {
   const seq = routeSeq;
   clearInterval(heroTimer);
   document.body.classList.add('on-home');
@@ -350,11 +350,158 @@ async function renderResources() {
         <div class="row-head"><h2 class="section-title">${esc(row.title)}</h2></div>
         <div class="row-scroll">${cards}</div>
       </section>`;
-    }).join('') || '<div class="empty">资源页分区已全部关闭，可在设置 → 基本里重新开启。</div>';
+    }).join('') || '<div class="empty">找片子页分区已全部关闭，可在设置 → 基本里重新开启。</div>';
     observeReveal();
   } catch (e) {
     (document.getElementById('home-rows') || {}).innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
   }
+}
+
+/* ---------------- 资源（TMDB 采集库海报墙） ---------------- */
+let catalogState = { type: '', genre: '', year: '', q: '', sort: 'popularity', offset: 0, total: 0 };
+function catalogCardHtml(t) {
+  const subBtn = t.subscriptionStatus === 'done'
+    ? '<button class="ghost-btn cat-sub" disabled>✓ 已入库</button>'
+    : t.subscribed
+      ? '<button class="ghost-btn cat-sub" disabled>✓ 已订阅</button>'
+      : `<button class="primary-btn cat-sub" data-id="${esc(t.id)}">＋ 订阅</button>`;
+  return `<div class="cat-card reveal">
+    <a class="card" href="#/title/${t.mediaType}/${t.tmdbId}">
+      <div class="card-media"><img class="poster" loading="lazy" src="${poster(t)}" alt="${esc(t.title)}">
+        <div class="card-hover">
+          <div class="hover-title">${esc(t.title)}</div>
+          <div class="hover-meta"><span class="rate">★ ${t.rating || '-'}</span><span>${t.year || ''}</span>${badgeHtml(t)}</div>
+          <p>${esc((t.overview || '暂无简介').slice(0, 90))}</p>
+          <span class="hover-cta">查看详情 →</span>
+        </div>
+      </div>
+      <div class="meta"><div class="name">${esc(t.title)}</div>
+        <div class="sub"><span>${t.year || ''}</span><span class="rate">★ ${t.rating || '-'}</span>${badgeHtml(t)}</div>
+        <div class="sub cat-src">${esc((t.sources || []).slice(0, 2).join(' · '))}</div>
+      </div>
+    </a>
+    <div class="cat-actions">${subBtn}</div>
+  </div>`;
+}
+async function renderCatalog() {
+  const seq = routeSeq;
+  clearInterval(heroTimer);
+  const st = catalogState;
+  app.innerHTML = `<div class="cat-head">
+      <h2 class="section-title">资源</h2>
+      <span class="muted" id="cat-stats">正在加载采集库…</span>
+      <span class="cat-head-actions">
+        <button class="ghost-btn" id="cat-collect" type="button">立即采集</button>
+      </span>
+    </div>
+    <div class="cat-filters panel">
+      <div class="cat-types" id="cat-types">
+        ${[['', '全部'], ['movie', '电影'], ['tv', '剧集']].map(([v, t]) =>
+          `<button type="button" class="cat-type ${st.type === v ? 'active' : ''}" data-type="${v}">${t}</button>`).join('')}
+      </div>
+      <select id="cat-genre"><option value="">全部类型</option></select>
+      <select id="cat-year"><option value="">全部年份</option></select>
+      <select id="cat-sort">
+        ${[['popularity', '按热度'], ['rating', '按评分'], ['collected', '最新采集'], ['release', '最新上映']]
+          .map(([v, t]) => `<option value="${v}" ${st.sort === v ? 'selected' : ''}>${t}</option>`).join('')}
+      </select>
+      <input id="cat-q" placeholder="搜索库内片名" value="${esc(st.q)}" autocomplete="off">
+    </div>
+    <div id="cat-grid">${loading('正在加载资源…')}</div>
+    <div class="cat-more hidden" id="cat-more"><button class="ghost-btn" id="cat-more-btn" type="button">加载更多</button></div>`;
+  const grid = document.getElementById('cat-grid');
+  async function load(append) {
+    const params = new URLSearchParams({
+      type: st.type, genre: st.genre, year: st.year, q: st.q, sort: st.sort,
+      limit: '60', offset: String(append ? st.offset : 0)
+    });
+    const data = await api('/api/catalog?' + params);
+    if (seq !== routeSeq) return;
+    st.total = data.total;
+    st.offset = (append ? st.offset : 0) + data.list.length;
+    const genreSel = document.getElementById('cat-genre');
+    const yearSel = document.getElementById('cat-year');
+    if (genreSel.options.length <= 1) {
+      genreSel.innerHTML = '<option value="">全部类型</option>'
+        + (data.genres || []).map(g => `<option value="${esc(g)}" ${st.genre === g ? 'selected' : ''}>${esc(g)}</option>`).join('');
+      yearSel.innerHTML = '<option value="">全部年份</option>'
+        + (data.years || []).map(y => `<option value="${y}" ${String(st.year) === String(y) ? 'selected' : ''}>${y}</option>`).join('');
+    }
+    const s = data.status || {};
+    const stats = s.stats || {};
+    const last = s.lastRun && s.lastRun.at
+      ? '上次采集 ' + new Date(s.lastRun.at).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+        + '，新增 ' + (s.lastRun.added || 0) + ' 部'
+      : '还没采集过，点「立即采集」开始';
+    document.getElementById('cat-stats').textContent =
+      '共 ' + (stats.total || 0) + ' 部（电影 ' + (stats.movies || 0) + ' · 剧集 ' + (stats.tvs || 0) + '）· ' + last
+      + (s.enabled ? ' · 每天 ' + s.hour + ':00 自动采集' : ' · 自动采集已关闭');
+    const cards = data.list.map(catalogCardHtml).join('');
+    if (append) grid.querySelector('.grid').insertAdjacentHTML('beforeend', cards);
+    else grid.innerHTML = data.list.length
+      ? '<div class="grid">' + cards + '</div>'
+      : '<div class="empty">库里还没有符合条件的片子。点「立即采集」从 TMDB 采集最新热门、热映与热播。</div>';
+    document.getElementById('cat-more').classList.toggle('hidden', st.offset >= st.total);
+    bindCatSubs();
+    observeReveal();
+  }
+  function bindCatSubs() {
+    grid.querySelectorAll('.cat-sub[data-id]:not([disabled])').forEach(btn => {
+      if (btn.dataset.bound) return;
+      btn.dataset.bound = '1';
+      btn.addEventListener('click', async () => {
+        btn.disabled = true; btn.textContent = '订阅中…';
+        try {
+          await api('/api/subscribe', postJson({ titleId: btn.dataset.id, origin: location.origin }));
+          btn.textContent = '✓ 已订阅';
+          btn.className = 'ghost-btn cat-sub';
+          toast('已订阅，正在自动查找资源并转存');
+        } catch (e) { btn.disabled = false; btn.textContent = '＋ 订阅'; toast(e.message); }
+      });
+    });
+  }
+  document.querySelectorAll('#cat-types .cat-type').forEach(b => b.addEventListener('click', () => {
+    st.type = b.dataset.type; st.offset = 0;
+    document.querySelectorAll('#cat-types .cat-type').forEach(x => x.classList.toggle('active', x === b));
+    load(false).catch(e => { grid.innerHTML = '<div class="empty">' + esc(e.message) + '</div>'; });
+  }));
+  for (const [id, key] of [['cat-genre', 'genre'], ['cat-year', 'year'], ['cat-sort', 'sort']]) {
+    document.getElementById(id).addEventListener('change', e => {
+      st[key] = e.target.value; st.offset = 0;
+      load(false).catch(err => { grid.innerHTML = '<div class="empty">' + esc(err.message) + '</div>'; });
+    });
+  }
+  let qTimer = null;
+  document.getElementById('cat-q').addEventListener('input', e => {
+    clearTimeout(qTimer);
+    qTimer = setTimeout(() => {
+      st.q = e.target.value.trim(); st.offset = 0;
+      load(false).catch(err => { grid.innerHTML = '<div class="empty">' + esc(err.message) + '</div>'; });
+    }, 350);
+  });
+  document.getElementById('cat-more-btn').addEventListener('click', () =>
+    load(true).catch(e => toast(e.message)));
+  document.getElementById('cat-collect').addEventListener('click', async ev => {
+    const btn = ev.currentTarget;
+    btn.disabled = true; btn.textContent = '采集中…';
+    try {
+      await api('/api/catalog/collect', { method: 'POST' });
+      toast('已开始采集，完成后自动刷新');
+      for (let i = 0; i < 90; i++) {
+        await new Promise(r => setTimeout(r, 2000));
+        if (seq !== routeSeq) return;
+        const s = await api('/api/catalog/status');
+        if (!s.running) break;
+      }
+      st.offset = 0;
+      document.getElementById('cat-genre').innerHTML = '<option value="">全部类型</option>';
+      await load(false);
+      toast('采集完成');
+    } catch (e) { toast(e.message); }
+    btn.disabled = false; btn.textContent = '立即采集';
+  });
+  try { await load(false); }
+  catch (e) { if (seq === routeSeq) grid.innerHTML = '<div class="empty">' + esc(e.message) + '</div>'; }
 }
 
 async function renderSearch(q) {
@@ -1077,9 +1224,9 @@ async function renderSettings() {
         <div class="form-grid">
           ${F.text('set-site-name', '站名', s.siteName, '显示在顶栏 Logo 与浏览器标题')}
           ${F.check('set-adult', '成人内容过滤', s.adultFilter, '开启后 TMDB 搜索与热门不展示成人条目')}
-          ${F.check('set-sec-trending', '资源页显示「本周热门 Top 10」', s.homeSections.trending)}
-          ${F.check('set-sec-movie', '资源页显示「热门电影」', s.homeSections.movie)}
-          ${F.check('set-sec-tv', '资源页显示「热门剧集」', s.homeSections.tv)}
+          ${F.check('set-sec-trending', '找片子页显示「本周热门 Top 10」', s.homeSections.trending)}
+          ${F.check('set-sec-movie', '找片子页显示「热门电影」', s.homeSections.movie)}
+          ${F.check('set-sec-tv', '找片子页显示「热门剧集」', s.homeSections.tv)}
         </div>
         <div class="form-grid" style="margin-top:8px">
           ${F.pass('set-cur-password', '当前管理员密码（改密码时填）')}
@@ -1109,7 +1256,16 @@ async function renderSettings() {
           ${F.text('set-tmdb-base', '服务地址', s.tmdbApiBase, '一般不用改')}
           ${F.text('set-tmdb-img', '图片地址', s.tmdbImageBase, '一般不用改')}
         </div>
+        <h3 style="margin-top:26px">资源采集</h3>
+        <p class="muted">每天自动采集 TMDB 热门、正在热映、热播剧集与即将上映，存入「资源」库，可直接订阅。</p>
+        <div class="form-grid">
+          ${F.check('set-catalog-on', '每天自动采集', !s.catalog || s.catalog.enabled !== false)}
+          ${F.num('set-catalog-hour', '采集时间（几点，0–23）', s.catalog ? s.catalog.hour : 4)}
+          ${F.num('set-catalog-pages', '每榜单采集页数（1–5）', s.catalog ? s.catalog.pages : 2, '每页约 20 部，页数越多库越大')}
+        </div>
         <button class="primary-btn save-tab" data-save="tmdb">保存 TMDB 设置</button>
+        <button class="ghost-btn" id="catalog-collect" type="button">立即采集</button>
+        <span class="muted" id="catalog-collect-result"></span>
       </section>
       <section class="panel stab-panel hidden" data-panel="search">
         <h3>资源搜索</h3>
@@ -1342,7 +1498,11 @@ async function renderSettings() {
         tmdbApiKey: val('set-tmdb-key'), tmdbReadToken: val('set-tmdb-token'),
         tmdbAuthMode: val('set-tmdb-mode'), tmdbLanguage: val('set-tmdb-lang'),
         tmdbRegion: val('set-tmdb-region').toUpperCase(), tmdbTimeoutSec: num('set-tmdb-timeout'),
-        tmdbApiBase: val('set-tmdb-base'), tmdbImageBase: val('set-tmdb-img')
+        tmdbApiBase: val('set-tmdb-base'), tmdbImageBase: val('set-tmdb-img'),
+        catalog: {
+          enabled: chk('set-catalog-on'),
+          hour: num('set-catalog-hour'), pages: num('set-catalog-pages')
+        }
       }),
       search: () => ({
         tgChannels: [...document.querySelectorAll('.chan-row')].map(row => ({
@@ -1439,6 +1599,27 @@ async function renderSettings() {
       } catch (e) { toast(e.message); }
       btn.disabled = false;
     }));
+    document.getElementById('catalog-collect').addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget; btn.disabled = true;
+      const out = document.getElementById('catalog-collect-result');
+      out.textContent = '正在采集 TMDB 最新数据…';
+      try {
+        await api('/api/settings', postJson(collectors.tmdb()));
+        await api('/api/catalog/collect', { method: 'POST' });
+        for (let i = 0; i < 90; i++) {
+          await new Promise(r => setTimeout(r, 2000));
+          const s = await api('/api/catalog/status');
+          if (!s.running) {
+            const lr = s.lastRun || {};
+            out.textContent = '采集完成：共 ' + (lr.total || 0) + ' 部，新增 ' + (lr.added || 0)
+              + '，资源库现有 ' + ((s.stats || {}).total || 0) + ' 部';
+            break;
+          }
+          if (i === 89) out.textContent = '采集仍在进行，稍后到「资源」页查看';
+        }
+      } catch (e) { out.textContent = e.message; }
+      btn.disabled = false;
+    });
     document.getElementById('proxy-test').addEventListener('click', async (ev) => {
       const btn = ev.currentTarget; btn.disabled = true;
       const out = document.getElementById('proxy-test-result');
@@ -1711,9 +1892,9 @@ function route() {
     openLogin();
     return;
   }
-  const page = ['resources', 'search', 'title'].includes(parts[0]) ? 'resources' : parts[0];
+  const page = ['find', 'resources', 'search', 'title'].includes(parts[0]) ? 'find' : parts[0];
   document.body.classList.toggle('admin-mode', true);
-  document.body.classList.toggle('on-home', page === 'resources' && parts[0] === 'resources');
+  document.body.classList.toggle('on-home', page === 'find' && ['find', 'resources', ''].includes(parts[0]));
   document.querySelectorAll('#admin-side [data-side]').forEach(a =>
     a.classList.toggle('active', a.dataset.side === page));
   window.scrollTo(0, 0);
@@ -1727,7 +1908,8 @@ function route() {
   else if (parts[0] === 'organize') renderOrganize();
   else if (parts[0] === 'settings') renderSettings();
   else if (parts[0] === 'logs') renderLogs();
-  else renderResources();
+  else if (parts[0] === 'catalog') renderCatalog();
+  else renderFind();
 }
 window.addEventListener('hashchange', route);
 loadSite().then(() => refreshAuth()).then(route);
