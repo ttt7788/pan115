@@ -2102,7 +2102,7 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(appJs.includes("location.hash = '#/find'"), '无站内历史时回找片子');
     assert.ok(appJs.includes('pendingScrollRestore') && appJs.includes('scrollPositions'), '返回恢复滚动位置');
     assert.ok(css.includes('.detail-back-row') && css.includes('.detail-back'), '浅色胶囊样式');
-    assert.ok(html.includes('/app.js?v=20270101-1510') && html.includes('/style.css?v=20270101-1510'), '静态版本已更新');
+    assert.ok(html.includes('/app.js?v=20270101-1600') && html.includes('/style.css?v=20270101-1600'), '静态版本已更新');
   });
 
   ok('资源行不显示来源文字（网盘/分组/磁力）', () => {
@@ -2111,6 +2111,130 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(!appJs.includes('来源 ${esc(g.source)}'), '分组资源不显示来源');
     assert.ok(!appJs.includes('来源 ${esc(m.source)}'), '磁力资源不显示来源');
   });
+
+
+  /* ---------------- 插件中心（资源搜索插件） ---------------- */
+  const plugins = require('./plugin');
+  const fsMod = require('fs');
+  const pathMod = require('path');
+  function makeZip(files) {
+    // 最小 zip（store 方式）构造器，供插件安装自检
+    const chunks = [], central = [];
+    let offset = 0;
+    for (const [name, content] of Object.entries(files)) {
+      const data = Buffer.from(content);
+      const nameBuf = Buffer.from(name);
+      const local = Buffer.alloc(30);
+      local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4);
+      local.writeUInt32LE(data.length, 18); local.writeUInt32LE(data.length, 22);
+      local.writeUInt16LE(nameBuf.length, 26);
+      chunks.push(local, nameBuf, data);
+      const cen = Buffer.alloc(46);
+      cen.writeUInt32LE(0x02014b50, 0); cen.writeUInt16LE(20, 4); cen.writeUInt16LE(20, 6);
+      cen.writeUInt32LE(data.length, 20); cen.writeUInt32LE(data.length, 24);
+      cen.writeUInt16LE(nameBuf.length, 28); cen.writeUInt32LE(offset, 42);
+      central.push(cen, nameBuf);
+      offset += 30 + nameBuf.length + data.length;
+    }
+    const centralBuf = Buffer.concat(central);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(Object.keys(files).length, 8);
+    eocd.writeUInt16LE(Object.keys(files).length, 10);
+    eocd.writeUInt32LE(centralBuf.length, 12);
+    eocd.writeUInt32LE(offset, 16);
+    return Buffer.concat([...chunks, centralBuf, eocd]);
+  }
+  const testPluginManifest = {
+    id: 'check-search', name: '自检搜索插件', version: '1.2.3', author: 'check',
+    description: '自检用', entry: 'index.js', apiVersion: 1,
+    permissions: ['resource', 'config'],
+    config: [
+      { key: 'apiKey', label: 'API Key', type: 'password', default: '' },
+      { key: 'limit', label: '条数', type: 'number', default: 5 }
+    ]
+  };
+  const testPluginCode = `'use strict';
+    function activate(ctx) {
+      ctx.registerResourceSource('自检源', async (q) => {
+        if (q.title.includes('爆炸')) throw new Error('模拟搜索失败');
+        return [
+          { url: 'https://115.com/s/check115a', name: q.title + ' 2160p WEB-DL H.265', sizeText: '18GB', receiveCode: 'zz99' },
+          { url: 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=' + encodeURIComponent(q.title + ' 1080p'), name: q.title + ' 1080p', sizeText: '8GB' },
+          { url: 'https://pan.quark.cn/s/not115', name: '夸克应被忽略' }
+        ];
+      });
+    }
+    module.exports = { activate };`;
+  try {
+    await okAsync('插件：zip 安装/列表/默认禁用/配置脱敏', async () => {
+      const zip = makeZip({ 'check-search/plugin.json': JSON.stringify(testPluginManifest), 'check-search/index.js': testPluginCode });
+      const info = await plugins.installFromZip(zip);
+      assert.strictEqual(info.id, 'check-search');
+      assert.strictEqual(info.enabled, false, '新装默认禁用');
+      assert.ok(plugins.list().some(p => p.id === 'check-search'));
+      await plugins.saveConfig('check-search', { apiKey: 'secret-key-1', limit: 9 });
+      const listed = plugins.list().find(p => p.id === 'check-search');
+      assert.strictEqual(listed.config.apiKey, '••••••', '密码配置脱敏回显');
+      assert.strictEqual(listed.config.limit, 9);
+      assert.strictEqual(db.getPluginState('check-search').config.apiKey, 'secret-key-1', '状态存数据库');
+    });
+    await okAsync('插件：启用后参与资源搜索，115/磁力规范化，失败隔离', async () => {
+      await plugins.setEnabled('check-search', true);
+      const raw = await plugins.searchPluginResources({ title: '自检片', year: 2026, mediaType: 'movie', tmdbId: 1, season: null, episode: null });
+      assert.strictEqual(raw.length, 3);
+      const norm = raw.map(search.pluginResource).filter(Boolean);
+      assert.strictEqual(norm.length, 2, '只收 115 与磁力，夸克忽略');
+      const p115 = norm.find(r => r.panType === '115');
+      assert.ok(p115 && p115.shareCode === 'check115a' && p115.receiveCode === 'zz99' && p115.score > 0);
+      assert.ok(norm.find(r => r.panType === 'magnet'));
+      const failed = await plugins.searchPluginResources({ title: '爆炸片', year: 2026, mediaType: 'movie' });
+      assert.deepStrictEqual(failed, [], '插件搜索失败返回空，不抛错影响其他来源');
+    });
+    await okAsync('插件：加载失败隔离，启用失败自动禁用', async () => {
+      const bad = { ...testPluginManifest, id: 'check-bad', name: '坏插件', permissions: ['resource'] };
+      await plugins.installFromZip(makeZip({
+        'plugin.json': JSON.stringify(bad),
+        'index.js': "module.exports = { activate() { throw new Error('启动就炸'); } };"
+      }));
+      await assert.rejects(() => plugins.setEnabled('check-bad', true), /启动就炸/);
+      assert.strictEqual(db.getPluginState('check-bad').enabled, false, '启用失败保持禁用');
+      const raw = await plugins.searchPluginResources({ title: '自检片', year: 2026, mediaType: 'movie' });
+      assert.strictEqual(raw.length, 3, '坏插件不影响好插件');
+    });
+    await okAsync('插件：权限与版本校验、zip 路径穿越拒绝', async () => {
+      assert.throws(() => plugins.validateManifest({ ...testPluginManifest, permissions: ['subtitle'] }, null), /未知权限/);
+      assert.throws(() => plugins.validateManifest({ ...testPluginManifest, apiVersion: 99 }, null), /不兼容/);
+      await assert.rejects(() => plugins.installFromZip(makeZip({
+        'plugin.json': JSON.stringify({ ...testPluginManifest, id: 'check-evil' }),
+        '../evil.js': 'x', 'index.js': 'module.exports={activate(){}}'
+      })), /不安全路径/);
+      await assert.rejects(() => plugins.installFromUrl('http://example.com/x.zip'), /https/);
+    });
+    await okAsync('插件：禁用后不再参与搜索，卸载删文件与状态', async () => {
+      await plugins.setEnabled('check-search', false);
+      assert.deepStrictEqual(await plugins.searchPluginResources({ title: '自检片' }), []);
+      await plugins.uninstall('check-search');
+      await plugins.uninstall('check-bad');
+      assert.ok(!fsMod.existsSync(pathMod.join(plugins.PLUGINS_DIR, 'check-search')));
+      assert.strictEqual(db.getPluginState('check-search'), null);
+    });
+    ok('插件中心页面与更新清单（不覆盖用户插件）', () => {
+      const html = fsMod.readFileSync(pathMod.join(__dirname, 'public/index.html'), 'utf8');
+      const appJs = fsMod.readFileSync(pathMod.join(__dirname, 'public/app.js'), 'utf8');
+      assert.ok(html.includes('href="#/plugins"') && html.includes('插件'));
+      assert.ok(appJs.includes('renderPlugins') && appJs.includes('/api/plugins/install-zip') && appJs.includes('/api/plugins/install-url'));
+      const upd = require('./update');
+      assert.ok(upd.FILES.includes('plugin.js') && upd.FILES.includes('plugins/example/index.js'));
+      assert.ok(!upd.FILES.some(f => f.startsWith('plugins/') && !f.startsWith('plugins/example/')), '更新清单不含用户插件');
+      assert.ok(fsMod.existsSync(pathMod.join(__dirname, 'PLUGIN.md')), '开发文档存在');
+      assert.ok(fsMod.existsSync(pathMod.join(__dirname, 'plugins/example/plugin.json')), '示例插件存在');
+    });
+  } finally {
+    for (const id of ['check-search', 'check-bad', 'check-evil']) {
+      try { await plugins.uninstall(id); } catch { /* 已卸载 */ }
+    }
+  }
 
   // 清理自检数据，恢复配置
   db.db.prepare("DELETE FROM organize_records WHERE title_id LIKE '%:99900%'").run();
