@@ -2569,11 +2569,26 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
       assert.strictEqual(db.listCatalog({ country: 'CN', type: 'movie', q: '采集' }).total, 1, '国家+类型组合');
       const facet = db.listCatalog({ q: '采集' }).countries;
       assert.ok(facet.some(c => c.code === 'CN' && c.name === '中国') && facet.some(c => c.code === 'JP' && c.name === '日本'), '国家筛选面中文名');
+      // 国家下拉 = TMDB 国家全列表，不依赖库内数据（无数量也可选）
+      assert.ok(facet.length >= 240, '国家全列表条数 ' + facet.length);
+      for (const [code, name] of [['US','美国'],['KR','韩国'],['HK','中国香港'],['TW','中国台湾'],['GB','英国'],['FR','法国'],['DE','德国'],['IN','印度'],['TH','泰国']]) {
+        const c = facet.find(x => x.code === code);
+        assert.ok(c && c.name === name, '国家全列表含 ' + name);
+      }
+      assert.strictEqual(db.listCatalog({ country: 'US', q: '采集' }).total, 0, '选无数量国家返回空不报错');
       // 详情回填：存量无国家 -> upsertTitle 带 countries 中文名回填 catalog
       db.db.prepare("UPDATE catalog SET countries='[]' WHERE title_id='movie:999803'").run();
       const backfill = db.getTitle('movie:999803');
       db.upsertTitle({ ...backfill, extra: { ...backfill.extra, countries: ['日本'] } });
       assert.strictEqual(db.listCatalog({ country: 'JP', q: '采集' }).total, 1, '详情补齐回填国家');
+      // 存量国家自动补齐：无国家 -> mock TMDB 详情回填；TMDB 无国家标记已检查不反复查
+      db.db.prepare("UPDATE catalog SET countries='[]' WHERE title_id='movie:999802'").run();
+      const bf = await collector.backfillCountries({ delayMs: 0, ids: ['movie:999802'], fetchDetail: async (mt, id) => {
+        if (id === 999802) return { ...db.getTitle('movie:999802'), extra: { ...db.getTitle('movie:999802').extra, countryCodes: ['US'], countries: ['美国'] } };
+        return null;
+      }});
+      assert.ok(bf.filled >= 1, '国家补齐 filled');
+      assert.strictEqual(db.listCatalog({ country: 'US', q: '采集热门' }).total, 1, '补齐后按美国筛选');
       // 模糊查找：子序列（部分字）、分词、大小写不敏感
       assert.strictEqual(db.listCatalog({ q: '采热片' }).total, 1, '子序列模糊');
       assert.strictEqual(db.listCatalog({ q: '采集 热门' }).total, 1, '分词模糊');
@@ -2615,7 +2630,7 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(appJs.includes("location.hash = '#/find'"), '无站内历史时回找片子');
     assert.ok(appJs.includes('pendingScrollRestore') && appJs.includes('scrollPositions'), '返回恢复滚动位置');
     assert.ok(css.includes('.detail-back-row') && css.includes('.detail-back'), '浅色胶囊样式');
-    assert.ok(html.includes('/app.js?v=20270101-2320') && html.includes('/style.css?v=20270101-2320'), '静态版本已更新');
+    assert.ok(html.includes('/app.js?v=20270101-2340') && html.includes('/style.css?v=20270101-2340'), '静态版本已更新');
   });
 
   ok('详情页资源按渠道分区显示（网盘+磁力，行内不显示来源）', () => {
