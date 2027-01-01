@@ -28,6 +28,7 @@ async function pushOffline({ magnet, titleId, origin }) {
     return { ...publicTask(existing), already: true, message: '该磁力已在离线下载中' };
   }
   const sub = db.createSubscription(titleId);
+  const prevStatus = sub.status;
   const dirs = await pipeline.ensureDirs();
   const workDir = await pan.ensureDir(dirs.pending, 'sub-' + sub.id + '-offline-' + hash.slice(0, 8));
   const name = search.magnetName(magnet) || title.title;
@@ -35,7 +36,7 @@ async function pushOffline({ magnet, titleId, origin }) {
   const r = await pan.offlineAddTask(magnet, workDir.id);
   const task = {
     hash, titleId, titleName: title.title, name: r.name || name,
-    status: 'downloading', percent: 0, startedAt: Date.now(), error: ''
+    status: 'downloading', percent: 0, startedAt: Date.now(), error: '', prevStatus
   };
   tasks.set(hash, task);
   const detail = (db.getSubscription(titleId) || sub).detail || {};
@@ -45,6 +46,21 @@ async function pushOffline({ magnet, titleId, origin }) {
   logger.info('transfer', '离线任务已创建：《' + title.title + '》' + task.name);
   poll(task, origin).catch(e => logger.warn('transfer', '离线轮询异常：' + e.message));
   return { ...publicTask(task), message: '已推送 115 离线下载，完成后自动整理生成 STRM' };
+}
+
+/** 离线失败/超时恢复订阅状态：不永久卡在 transferring；已入库的恢复 done，其余 waiting。仅当 detail 仍指向本任务时更新 */
+function restoreAfterOffline(task, offlineStatus, message) {
+  try {
+    const sub = db.getSubscription(task.titleId);
+    if (!sub) return;
+    const detail = sub.detail || {};
+    if (!detail.offline || detail.offline.hash !== task.hash.slice(0, 8)) return;
+    detail.offline = { ...detail.offline, status: offlineStatus };
+    detail.lastError = message;
+    detail.events = [...(detail.events || []), { at: Date.now(), msg: message }].slice(-80);
+    const status = task.prevStatus === 'done' || detail.usedResourceId ? 'done' : 'waiting';
+    db.updateSubscription(sub.id, status, detail);
+  } catch (e) { logger.warn('transfer', '离线状态恢复失败：' + e.message); }
 }
 
 async function poll(task, origin) {
@@ -61,14 +77,22 @@ async function poll(task, origin) {
     if (pan.offlineTaskFailed(hit)) {
       task.status = 'failed'; task.error = '115 离线下载失败';
       logger.warn('transfer', '离线下载失败：《' + task.titleName + '》' + task.name);
+      restoreAfterOffline(task, 'failed', '磁力离线下载失败，可重新推送或换资源');
       return;
     }
     if (pan.offlineTaskDone(hit)) {
       task.status = 'done'; task.percent = 100;
       logger.info('transfer', '离线下载完成：《' + task.titleName + '》，开始自动整理');
       try {
-        const r = await pipeline.organizePending(origin);
-        logger.info('organize', '离线完成整理结果：' + JSON.stringify((r.results || []).map(x => x.title + ':' + x.result)));
+        // organizePending 已与流水线整理统一全局锁；同片正在处理被跳过时有界重试，不丢离线文件
+        const retryMs = Number(process.env.PAN115_OFFLINE_ORGANIZE_RETRY_MS) || 15000;
+        for (let i = 0; i < 40; i++) {
+          const r = await pipeline.organizePending(origin);
+          logger.info('organize', '离线完成整理结果：' + JSON.stringify((r.results || []).map(x => x.title + ':' + x.result)));
+          const skippedRunning = (r.results || []).some(x => x.result === 'skipped' && /正在处理中/.test(x.reason || ''));
+          if (!skippedRunning) break;
+          await new Promise(res => setTimeout(res, retryMs));
+        }
       } catch (e) {
         logger.warn('organize', '离线完成自动整理失败，可在整理页手动整理：' + e.message);
       }
@@ -77,6 +101,7 @@ async function poll(task, origin) {
   }
   task.status = 'timeout';
   logger.warn('transfer', '离线下载等待超时（30 分钟）：《' + task.titleName + '》，完成后可在整理页手动整理');
+  restoreAfterOffline(task, 'timeout', '磁力离线下载等待超时，完成后可在整理页手动整理');
 }
 
 function taskStatus(hash) {
