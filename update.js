@@ -16,6 +16,12 @@ const FILES = [
 
 function sha256(buf) { return crypto.createHash('sha256').update(buf).digest('hex'); }
 
+/** 给 GitHub raw 地址加时间戳防 CDN/代理缓存（新代码发布后清单不更新、提示无更新的常见原因） */
+function cacheBust(url) {
+  return url + (url.includes('?') ? '&' : '?') + 't=' + Date.now();
+}
+const NO_CACHE_HEADERS = { 'Cache-Control': 'no-cache', Pragma: 'no-cache' };
+
 function manifest() {
   return FILES.filter(f => fs.existsSync(path.join(ROOT, f))).map(f => {
     const buf = fs.readFileSync(path.join(ROOT, f));
@@ -99,10 +105,13 @@ async function pullUpdate(source, key, opts) {
   const localHost = ['127.0.0.1', 'localhost'].includes(baseUrl.hostname);
   if (baseUrl.protocol !== 'https:' && !localHost) throw new Error('更新源必须使用 https 地址（防中间人替换代码）');
   const isGithubRaw = baseUrl.hostname === 'raw.githubusercontent.com';
-  const headers = isGithubRaw ? {} : { 'x-update-key': key || '' };
+  // GitHub raw 走 CDN 缓存：清单与文件拉取都带时间戳 + no-cache 头，每次更新都拉最新
+  const headers = isGithubRaw ? { ...NO_CACHE_HEADERS } : { 'x-update-key': key || '' };
+  const fetchImpl = (opts && opts.fetchImpl) || fetch;
   let mResp;
   try {
-    mResp = await fetch(base + (isGithubRaw ? '/update-manifest.json' : '/api/update/manifest'),
+    const manifestUrl = base + (isGithubRaw ? '/update-manifest.json' : '/api/update/manifest');
+    mResp = await fetchImpl(isGithubRaw ? cacheBust(manifestUrl) : manifestUrl,
       { headers, redirect: isGithubRaw ? 'follow' : 'manual', signal: AbortSignal.timeout(60000) });
   } catch (e) {
     const cause = e.cause && (e.cause.code || e.cause.message) || e.message;
@@ -136,7 +145,8 @@ async function pullUpdate(source, key, opts) {
     let resp = null, lastErr = null;
     for (let attempt = 0; attempt < 3 && !resp; attempt++) {
       try {
-        const r = await fetch(isGithubRaw ? base + '/' + f.name : base + '/api/update/file?name=' + encodeURIComponent(f.name),
+        const fileUrl = isGithubRaw ? base + '/' + f.name : base + '/api/update/file?name=' + encodeURIComponent(f.name);
+        const r = await fetchImpl(isGithubRaw ? cacheBust(fileUrl) : fileUrl,
           { headers, redirect: isGithubRaw ? 'follow' : 'manual', signal: AbortSignal.timeout(120000) });
         if (!r.ok) throw new Error('下载 ' + f.name + ' 失败 HTTP ' + r.status);
         resp = r;
@@ -292,4 +302,4 @@ function scheduleRestart(updated, opts) {
   return decision;
 }
 
-module.exports = { manifest, readFile, pullUpdate, startUpdate, getUpdateStatus, resetUpdateStatus, FILES, decideRestart, scheduleRestart, RESTART_EXIT_CODE, derivePidFile };
+module.exports = { manifest, readFile, pullUpdate, startUpdate, getUpdateStatus, resetUpdateStatus, FILES, decideRestart, scheduleRestart, RESTART_EXIT_CODE, derivePidFile, cacheBust };
