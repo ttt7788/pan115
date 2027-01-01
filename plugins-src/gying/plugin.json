@@ -67,5 +67,6 @@
     "network",
     "config"
   ],
-  "version": "1.2.0"
+  "version": "1.2.0",
+  "minAppVersion": "1.0.0"
 }
