@@ -1,6 +1,15 @@
 {
-  "version": "1.5.1",
+  "version": "1.6.0",
   "changelog": [
+    {
+      "version": "1.6.0",
+      "items": [
+        "详情页资源搜索加缓存：搜过的片子下次打开直接显示上次结果（含磁力），不再自动全渠道搜索",
+        "资源区显示「上次搜索时间」与「重新搜索」按钮，点重新搜索才刷新；坏链标记与缓存同步显示",
+        "设置 → 资源搜索新增「资源缓存有效期（小时）」默认 24 小时，过期仍先显示缓存并提示可重新搜索",
+        "订阅自动查找与等待重试不受缓存阻挡，搜到的结果同步进详情缓存"
+      ]
+    },
     {
       "version": "1.5.1",
       "items": [
@@ -63,18 +72,18 @@
   "files": [
     {
       "name": "server.js",
-      "size": 55648,
-      "sha256": "3a8be81c3f4a8a83c7ee03ec636fda41605db9d07f5d3ef2f03739515f7b293d"
+      "size": 57255,
+      "sha256": "d93b51e526bbc5462065a47309eb73ff6f6ab65ce70d8e7a76649e6ecbe9baba"
     },
     {
       "name": "config.js",
-      "size": 31807,
-      "sha256": "6590f516d3b3655cb002352f5d5abe3a68c4e41b3b7e9948997a69d2072ac2f2"
+      "size": 32113,
+      "sha256": "ba10c62b068a70316bf416456ffa4295c102b862e8dc8c06f061b54594882f81"
     },
     {
       "name": "db.js",
-      "size": 31368,
-      "sha256": "40e1d32473d91b2774a51c2e507aa1930755b1dd99d50f1b24e7ca90e790ffae"
+      "size": 32639,
+      "sha256": "96a0f66d1bba03e0784d2d013a2fc4b13b1ffcdac20d171ec6f1daae5b92492a"
     },
     {
       "name": "logger.js",
@@ -103,8 +112,8 @@
     },
     {
       "name": "pipeline.js",
-      "size": 86773,
-      "sha256": "8bdf86c75e6c8596068f885e6f0eee4f059197f16467df7d272614c749416041"
+      "size": 87259,
+      "sha256": "34e9456e3b2f67d8dcffb4090d8b6f24e070b76e3a79186e779404927779dca7"
     },
     {
       "name": "quality.js",
@@ -118,8 +127,8 @@
     },
     {
       "name": "search.js",
-      "size": 13774,
-      "sha256": "1e19771794b8e94a567f0eec3145ef4fac8303cdcd9e451a9afeeb12490d55a4"
+      "size": 13916,
+      "sha256": "4a0b92ae06c0e260ce4598e1609d4b552eed747bc427f02b94b0fa99403b45e0"
     },
     {
       "name": "strm.js",
@@ -128,8 +137,8 @@
     },
     {
       "name": "CHANGELOG.md",
-      "size": 1767,
-      "sha256": "0b7d59fbc038b57290c8e8430695be6e5934a010c1f6b067afbceaaa395dadfe"
+      "size": 2272,
+      "sha256": "db5cc4f8c962f0e1eb140c4276f719c581520f5fb3a07b8d7ef2c8d7e731accc"
     },
     {
       "name": "play-proxy.js",
@@ -184,7 +193,7 @@
     {
       "name": "version.js",
       "size": 387,
-      "sha256": "24f3cb4f233e49c526a85c14ef11c090f250f3442a9e5586a61856d0b17bf42d"
+      "sha256": "fb3003ead8a79014c47568742d9f5c41f8fd306d9819122c2bae56635ff24f65"
     },
     {
       "name": "PLUGIN.md",
@@ -193,18 +202,18 @@
     },
     {
       "name": "public/app.js",
-      "size": 148161,
-      "sha256": "8e6c9d8c6d2d655edf6c6d3aaf913f8d89e64ce6d75786a393b0fa8f5850a830"
+      "size": 149489,
+      "sha256": "0f8e3567204546318ed78563f659ccf03638fb395d03b9312103e8847f325c52"
     },
     {
       "name": "public/style.css",
-      "size": 51389,
-      "sha256": "1a6f3ac0693b57454ba63abe4eccf433495397f2ef8688dcf1433b702d7e27d8"
+      "size": 51639,
+      "sha256": "24f24271c85bfa09452d0affe3f83f764e55ca77d89c3f0da6a7ea817053c122"
     },
     {
       "name": "public/index.html",
       "size": 7015,
-      "sha256": "0f6614eb09621c4fe2f0a99d3c949b853e821992a803f5d65473bdfa35918e62"
+      "sha256": "a26334eadf9f642a0878028bf7087658627371ea2384f6c8fae6f5405267e9af"
     },
     {
       "name": "public/vendor/artplayer.js",
