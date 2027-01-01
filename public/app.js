@@ -405,7 +405,7 @@ async function renderFind() {
 }
 
 /* ---------------- 资源（TMDB 采集库海报墙） ---------------- */
-let catalogState = { type: '', genre: '', year: '', q: '', sort: 'popularity', offset: 0, total: 0 };
+let catalogState = { type: '', genre: '', year: '', country: '', q: '', sort: 'popularity', offset: 0, total: 0 };
 function catalogCardHtml(t) {
   const subBtn = t.subscriptionStatus === 'done'
     ? '<button class="ghost-btn cat-sub" disabled>✓ 已入库</button>'
@@ -447,12 +447,13 @@ async function renderCatalog() {
           `<button type="button" class="cat-type ${st.type === v ? 'active' : ''}" data-type="${v}">${t}</button>`).join('')}
       </div>
       <select id="cat-genre"><option value="">全部类型</option></select>
+      <select id="cat-country"><option value="">全部国家</option></select>
       <select id="cat-year"><option value="">全部年份</option></select>
       <select id="cat-sort">
         ${[['popularity', '按热度'], ['rating', '按评分'], ['collected', '最新采集'], ['release', '最新上映']]
           .map(([v, t]) => `<option value="${v}" ${st.sort === v ? 'selected' : ''}>${t}</option>`).join('')}
       </select>
-      <input id="cat-q" placeholder="搜索库内片名" value="${esc(st.q)}" autocomplete="off">
+      <input id="cat-q" placeholder="模糊搜索库内片名" value="${esc(st.q)}" autocomplete="off">
     </div>
     <div id="cat-grid">${loading('正在加载资源…')}</div>
     <div class="cat-more hidden" id="cat-more"><button class="ghost-btn" id="cat-more-btn" type="button">加载更多</button></div>`;
@@ -463,7 +464,7 @@ async function renderCatalog() {
   async function load(append, limitOverride) {
     const gen = ++loadGen;
     const params = new URLSearchParams({
-      type: st.type, genre: st.genre, year: st.year, q: st.q, sort: st.sort,
+      type: st.type, genre: st.genre, year: st.year, country: st.country, q: st.q, sort: st.sort,
       limit: String(limitOverride || 60), offset: String(append ? st.offset : 0)
     });
     const data = await api('/api/catalog?' + params);
@@ -472,11 +473,14 @@ async function renderCatalog() {
     st.offset = (append ? st.offset : 0) + data.list.length;
     const genreSel = document.getElementById('cat-genre');
     const yearSel = document.getElementById('cat-year');
+    const countrySel = document.getElementById('cat-country');
     if (genreSel.options.length <= 1) {
       genreSel.innerHTML = '<option value="">全部类型</option>'
         + (data.genres || []).map(g => `<option value="${esc(g)}" ${st.genre === g ? 'selected' : ''}>${esc(g)}</option>`).join('');
       yearSel.innerHTML = '<option value="">全部年份</option>'
         + (data.years || []).map(y => `<option value="${y}" ${String(st.year) === String(y) ? 'selected' : ''}>${y}</option>`).join('');
+      if (countrySel) countrySel.innerHTML = '<option value="">全部国家</option>'
+        + (data.countries || []).map(c => `<option value="${esc(c.code)}" ${st.country === c.code ? 'selected' : ''}>${esc(c.name)}（${c.count}）</option>`).join('');
     }
     const s = data.status || {};
     const stats = s.stats || {};
@@ -521,7 +525,7 @@ async function renderCatalog() {
     document.querySelectorAll('#cat-types .cat-type').forEach(x => x.classList.toggle('active', x === b));
     load(false).catch(e => { if (seq === routeSeq) grid.innerHTML = '<div class="empty">' + esc(e.message) + '</div>'; });
   }));
-  for (const [id, key] of [['cat-genre', 'genre'], ['cat-year', 'year'], ['cat-sort', 'sort']]) {
+  for (const [id, key] of [['cat-genre', 'genre'], ['cat-country', 'country'], ['cat-year', 'year'], ['cat-sort', 'sort']]) {
     document.getElementById(id).addEventListener('change', e => {
       st[key] = e.target.value; st.offset = 0;
       load(false).catch(err => { if (seq === routeSeq) grid.innerHTML = '<div class="empty">' + esc(err.message) + '</div>'; });
@@ -561,6 +565,8 @@ async function renderCatalog() {
       st.offset = 0;
       const genreSel = document.getElementById('cat-genre');
       if (genreSel) genreSel.innerHTML = '<option value="">全部类型</option>';
+      const countrySel2 = document.getElementById('cat-country');
+      if (countrySel2) countrySel2.innerHTML = '<option value="">全部国家</option>';
       await load(false);
       if (seq === routeSeq) toast('采集完成');
     } catch (e) { if (seq === routeSeq) toast(e.message); }
