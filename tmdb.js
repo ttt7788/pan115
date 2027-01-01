@@ -6,7 +6,39 @@ const { proxyFetch } = require('./proxy-fetch');
 const GENRE_NAMES = {28:'动作',12:'冒险',16:'动画',35:'喜剧',80:'犯罪',99:'纪录片',18:'剧情',10751:'家庭',14:'奇幻',36:'历史',27:'恐怖',10402:'音乐',9648:'悬疑',10749:'爱情',878:'科幻',10770:'电视电影',53:'惊悚',10752:'战争',37:'西部',10759:'动作冒险',10762:'儿童',10763:'新闻',10764:'真人秀',10765:'科幻奇幻',10766:'肥皂剧',10767:'脱口秀',10768:'战争政治'};
 const imgBase = () => (config.get().tmdbImageBase || 'https://image.tmdb.org/t/p').replace(/\/$/, '');
 
+/* 短缓存 + in-flight 合并：首页三榜/详情并发重复请求只打一次 TMDB */
+const TMDB_CACHE_TTL_MS = 60000;
+const tmdbCache = new Map();
+const tmdbInflight = new Map();
+function retryAfterMs(resp) {
+  try {
+    const v = resp.headers && resp.headers.get && resp.headers.get('retry-after');
+    if (!v) return 0;
+    const sec = Number(v);
+    if (Number.isFinite(sec)) return Math.min(30000, Math.max(0, sec * 1000));
+    const at = Date.parse(v);
+    return Number.isFinite(at) ? Math.min(30000, Math.max(0, at - Date.now())) : 0;
+  } catch { return 0; }
+}
 async function tmdbGet(pathname, params = {}) {
+  const cfg0 = config.get();
+  const cacheKey = [cfg0.tmdbApiBase, cfg0.tmdbLanguage, cfg0.tmdbRegion, pathname,
+    JSON.stringify(params || {})].join('|');
+  const hit = tmdbCache.get(cacheKey);
+  if (hit && Date.now() - hit.at < TMDB_CACHE_TTL_MS) return JSON.parse(JSON.stringify(hit.value));
+  if (tmdbInflight.has(cacheKey)) return JSON.parse(JSON.stringify(await tmdbInflight.get(cacheKey)));
+  const job = tmdbGetOnce(pathname, params);
+  tmdbInflight.set(cacheKey, job);
+  try {
+    const value = await job;
+    if (tmdbCache.size > 300) tmdbCache.clear();
+    tmdbCache.set(cacheKey, { at: Date.now(), value });
+    return JSON.parse(JSON.stringify(value));
+  } finally { tmdbInflight.delete(cacheKey); }
+}
+function _clearTmdbCache() { tmdbCache.clear(); tmdbInflight.clear(); }
+
+async function tmdbGetOnce(pathname, params = {}) {
   const cfg = config.get();
   if (!cfg.tmdbApiKey && !cfg.tmdbReadToken) throw Object.assign(new Error('未配置 TMDB Key'), { code: 'NO_TMDB_KEY' });
   const u = new URL((cfg.tmdbApiBase || 'https://api.tmdb.org/3').replace(/\/$/, '') + pathname);
@@ -24,7 +56,8 @@ async function tmdbGet(pathname, params = {}) {
       const r = await proxyFetch(u, { headers, signal: ctl.signal });
       if (!r.ok) {
         if ((r.status === 429 || r.status >= 500) && attempt < 2) {
-          const wait = r.status === 429 ? 2000 * (attempt + 1) : 800;
+          const wait = Math.max(retryAfterMs(r), r.status === 429 ? 2000 * (attempt + 1) : 800);
+          try { if (r.body) await r.body.cancel(); } catch { /* 忽略 */ }
           logger.warn('tmdb', 'TMDB HTTP ' + r.status + '，' + wait + 'ms 后重试：' + pathname);
           await new Promise(res => setTimeout(res, wait));
           continue;
@@ -140,4 +173,4 @@ async function collectPage(source, page) {
   return (j.results || []).map(x => normalize(x, source.mediaType)).filter(Boolean).filter(adultOk);
 }
 
-module.exports = { trending, trendingByType, search, detail, seasonDetail, normalize, imgBase, COLLECT_SOURCES, collectPage };
+module.exports = { trending, trendingByType, search, detail, seasonDetail, normalize, imgBase, COLLECT_SOURCES, collectPage, _clearTmdbCache };
