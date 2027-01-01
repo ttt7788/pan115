@@ -674,3 +674,23 @@ body.admin-mode .hero{width:calc(100vw - 248px);margin:0 calc(50% - (100vw - 248
 .doc-table{border-collapse:collapse;width:100%;font-size:13.5px}
 .doc-table th,.doc-table td{border:1px solid var(--line-soft);padding:8px 12px;text-align:left;vertical-align:top;line-height:1.6}
 .doc-table th{background:var(--surface-2);color:var(--text);font-weight:650;white-space:nowrap}
+
+/* 在线插件与设置弹窗 */
+.plugin-section-title{margin:26px 0 2px;font-size:17px}
+.plugin-online{margin-top:18px}
+.plugin-online-card{display:flex;justify-content:space-between;align-items:center;gap:16px;
+  padding:16px 0;border-top:1px solid var(--line-soft)}
+.plugin-online-card:first-child{border-top:0}
+.plugin-online-main{min-width:0}
+.plugin-online-card .primary-btn,.plugin-online-card .ghost-btn{flex:none}
+.plugin-card-click{cursor:pointer;transition:border-color .16s,box-shadow .16s}
+.plugin-card-click:hover{border-color:rgba(23,92,64,.45);box-shadow:var(--shadow)}
+.plugin-open-hint{font-size:12.5px;margin-left:auto}
+.plugin-modal-card{width:min(560px,100%);max-height:88vh;overflow-y:auto;text-align:left}
+.plugin-modal-card .plugin-config{margin-top:16px}
+.plugin-modal-actions{margin-top:22px;gap:10px;flex-wrap:wrap;align-items:center}
+.plugin-modal-actions .danger-text{margin-left:auto}
+@media (max-width:640px){
+  .plugin-online-card{flex-direction:column;align-items:stretch}
+  .plugin-online-card .primary-btn,.plugin-online-card .ghost-btn{width:100%;justify-content:center}
+}
