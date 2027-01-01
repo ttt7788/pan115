@@ -255,7 +255,8 @@ function searchCacheKey(title, year, meta) {
 }
 async function searchResources(title, year, meta) {
   const key = searchCacheKey(title, year, meta);
-  const hit = searchCache.get(key);
+  // meta.force：订阅自动查找/等待重试/手动重新搜索时绕过短缓存，确保拿到最新结果
+  const hit = meta && meta.force ? null : searchCache.get(key);
   if (hit && Date.now() - hit.at < SEARCH_CACHE_TTL_MS) return JSON.parse(JSON.stringify(hit.value));
   if (searchInflight.has(key)) return JSON.parse(JSON.stringify(await searchInflight.get(key)));
   const job = searchResourcesOnce(title, year, meta);
