@@ -2267,6 +2267,44 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(appSrc.includes("'#/settings/update'"), '插件提示跳更新页');
   });
 
+  await okAsync('更新门禁：必须先检查到新版本才能更新（mock）', async () => {
+    const upd = require('./update');
+    const { APP_VERSION } = require('./version');
+    const src = 'https://raw.githubusercontent.com/ttt7788/pan115/main';
+    const mockManifest = version => async () => ({ ok: true, status: 200, headers: { get: () => null },
+      json: async () => ({ version, changelog: [{ version, items: ['x'] }],
+        files: [{ name: 'server.js', size: 1, sha256: 'x' }] }) });
+    // 未检查：拒绝
+    upd.resetLastCheck();
+    let gate = upd.assertCanUpdate(src);
+    assert.strictEqual(gate.ok, false); assert.ok(/先.*检查更新/.test(gate.error), '未检查提示先检查');
+    // 检查后已是最新：拒绝
+    const same = await upd.checkUpdate(src, '', { fetchImpl: mockManifest(APP_VERSION) });
+    assert.strictEqual(same.hasUpdate, false);
+    gate = upd.assertCanUpdate(src);
+    assert.strictEqual(gate.ok, false); assert.ok(gate.error.includes('已是最新'), '已是最新拒绝更新');
+    // 检查到新版本：允许；换源/过期则拒绝
+    const newer = await upd.checkUpdate(src, '', { fetchImpl: mockManifest('9.9.9') });
+    assert.strictEqual(newer.hasUpdate, true);
+    assert.strictEqual(upd.assertCanUpdate(src).ok, true, '检查到新版可更新');
+    assert.strictEqual(upd.assertCanUpdate('https://example.com/other').ok, false, '更新源变更需重新检查');
+    assert.strictEqual(upd.assertCanUpdate(src, Date.now() + upd.CHECK_VALID_MS + 1000).ok, false, '检查过期需重新检查');
+    // pull 本身复核版本：清单版本不高于当前直接拒绝，不下载文件（防绕过检查）
+    let fetches = 0;
+    const counting = async (...a) => { fetches++; return mockManifest(APP_VERSION)(...a); };
+    await assert.rejects(() => upd.pullUpdate(src, '', { fetchImpl: counting }), /已是最新版本/);
+    assert.strictEqual(fetches, 1, '无新版时只拉清单、不下载文件');
+    upd.resetLastCheck();
+    // 前后端门禁入口
+    const fs5 = require('fs'); const path5 = require('path');
+    const appSrc = fs5.readFileSync(path5.join(__dirname, 'public', 'app.js'), 'utf8');
+    assert.ok(appSrc.includes('id="code-update" type="button" disabled'), '更新按钮默认禁用');
+    assert.ok(appSrc.includes('setUpdateGate(!!r.hasUpdate'), '检查到新版才启用按钮');
+    assert.ok(appSrc.includes('先检查更新，确认有新版本后才能一键更新'), '按钮禁用说明');
+    const serverSrc = fs5.readFileSync(path5.join(__dirname, 'server.js'), 'utf8');
+    assert.ok(serverSrc.includes('assertCanUpdate') && serverSrc.includes('409'), '后端 pull 校验拒绝绕过');
+  });
+
   await okAsync('单独测代理：端口/协议/隧道/通畅 + SOCKS5 分阶段与 IPv4 回退（mock）', async () => {
     const pf = require('./proxy-fetch');
     const httpMod = require('http');
@@ -2630,7 +2668,7 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(appJs.includes("location.hash = '#/find'"), '无站内历史时回找片子');
     assert.ok(appJs.includes('pendingScrollRestore') && appJs.includes('scrollPositions'), '返回恢复滚动位置');
     assert.ok(css.includes('.detail-back-row') && css.includes('.detail-back'), '浅色胶囊样式');
-    assert.ok(html.includes('/app.js?v=20270101-2350') && html.includes('/style.css?v=20270101-2350'), '静态版本已更新');
+    assert.ok(html.includes('/app.js?v=20270102-0001') && html.includes('/style.css?v=20270102-0001'), '静态版本已更新');
   });
 
   ok('详情页资源按渠道分区显示（网盘+磁力，行内不显示来源）', () => {
@@ -3584,6 +3622,18 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.strictEqual(row.magnets.length, 1, '磁力随缓存保存');
     db.setResourceSearchCache(tid, { 'Gying 搜索': 3 }, []);
     assert.strictEqual(db.getResourceSearchCache(tid).channels['Gying 搜索'], 3, '重新搜索更新缓存');
+    // 只缓存有资源：空结果不写缓存，并清掉已有记录
+    assert.strictEqual(db.setResourceSearchCache(tid, {}, []), null, '空结果不缓存');
+    assert.strictEqual(db.getResourceSearchCache(tid), null, '空结果后无缓存，下次重新搜索');
+    assert.strictEqual(db.setResourceSearchCache(tid, { '盘搜': 0, '磁力': 0 }, []), null, '渠道全为 0 不缓存');
+    // 存量空结果缓存：读取时清理并当作没搜过
+    db.db.prepare('INSERT INTO resource_search_cache(title_id,searched_at,channels,magnets) VALUES(?,?,?,?)')
+      .run(tid, Date.now(), '{}', '[]');
+    assert.strictEqual(db.getResourceSearchCache(tid), null, '存量空缓存被忽略');
+    assert.strictEqual(db.db.prepare('SELECT COUNT(*) AS n FROM resource_search_cache WHERE title_id=?').get(tid).n, 0, '存量空缓存已清理');
+    // 只有磁力也算有资源，照常缓存
+    db.setResourceSearchCache(tid, {}, [{ hash: 'def', magnet: 'magnet:?xt=urn:btih:def', name: 'y' }]);
+    assert.strictEqual(db.getResourceSearchCache(tid).magnets.length, 1, '只有磁力也缓存');
     db.db.prepare('DELETE FROM resource_search_cache WHERE title_id=?').run(tid);
     assert.strictEqual(db.getResourceSearchCache(tid), null);
     const app = require('fs').readFileSync(require('path').join(__dirname, 'public/app.js'), 'utf8');
@@ -3591,6 +3641,8 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(app.includes('set-resource-cache-hours'), '设置页缓存有效期');
     const srv = require('fs').readFileSync(require('path').join(__dirname, 'server.js'), 'utf8');
     assert.ok(srv.includes('cacheRow && !refresh') && srv.includes('fromCache'), '接口有缓存不自动搜索');
+    assert.ok(srv.includes('found115.length || magnets.length') && srv.includes('deleteResourceSearchCache'), '接口只缓存有资源、空结果清缓存');
+    assert.ok(app.includes('未搜到资源，未缓存，下次打开会自动重新搜索'), '前端提示空结果未缓存');
     assert.strictEqual(config.get().resourceCacheHours >= 1, true, '默认缓存有效期');
   });
 
