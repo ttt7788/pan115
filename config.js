@@ -58,9 +58,9 @@ const DEFAULTS = {
   tmdbTimeoutSec: 15,
   // 资源采集库：每天自动采集 TMDB 最新榜单入库
   catalog: { enabled: true, hour: 4, pages: 2 }, // hour=每天几点采集（0-23），pages=每榜单采几页
-  // 资源搜索
-  tgChannels: [], // [{name, enabled}]
-  pansouChannels: ['tgsearchers7'],
+  // 资源搜索（TG 频道已改为插件；tgChannels/pansouChannels 为旧配置残留，仅供 telegram 插件首次安装迁移，设置页不再展示）
+  tgChannels: [], // [{name, enabled}] 旧版内置 TG 频道
+  pansouChannels: ['tgsearchers7'], // 旧版盘搜 TG 频道
   pansouEnabled: true,
   pansouApiUrl: '',
   searchTimeoutSec: 15,
@@ -380,11 +380,6 @@ function validatePatch(p) {
   if (p.dirCids) for (const [k, v] of Object.entries(p.dirCids)) {
     if (v !== '' && v != null && !/^\d+$/.test(String(v))) return '目录 cid 必须是纯数字（' + k + '）';
   }
-  if (p.tgChannels !== undefined) {
-    for (const ch of normalizeChannels(p.tgChannels)) {
-      if (!/^[A-Za-z0-9_]{3,64}$/.test(ch.name)) return 'TG 频道名不合法：' + ch.name;
-    }
-  }
   if (p.organize) {
     const o = p.organize;
     if (o.categoryYaml !== undefined) { try { parseCategoryYaml(o.categoryYaml); } catch (e) { return e.message; } }
@@ -546,8 +541,7 @@ function masked() {
     tmdbLanguage: c.tmdbLanguage, tmdbRegion: c.tmdbRegion,
     tmdbImageBase: c.tmdbImageBase, tmdbTimeoutSec: c.tmdbTimeoutSec,
     catalog: c.catalog,
-    tgChannels: c.tgChannels,
-    pansouChannels: c.pansouChannels, pansouEnabled: c.pansouEnabled, pansouApiUrl: c.pansouApiUrl,
+    pansouEnabled: c.pansouEnabled, pansouApiUrl: c.pansouApiUrl,
     searchTimeoutSec: c.searchTimeoutSec, searchQualityPreference: c.searchQualityPreference,
     searchMinSizeMB: c.searchMinSizeMB, searchExcludeKeywords: c.searchExcludeKeywords,
     searchPerSourceLimit: c.searchPerSourceLimit,
