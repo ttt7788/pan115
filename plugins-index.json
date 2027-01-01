@@ -15,6 +15,14 @@
       "author": "115影库",
       "description": "搜索 Telegram 公开频道里的 115 网盘与磁力资源（原内置 TG 频道搜索）。旧设置里的频道首次安装自动迁移并启用。",
       "downloadUrl": "https://raw.githubusercontent.com/ttt7788/pan115/main/plugins-dist/telegram.zip"
+    },
+    {
+      "id": "tencent-docs",
+      "name": "腾讯文档资源",
+      "version": "1.0.0",
+      "author": "115影库",
+      "description": "搜索腾讯文档资源表（《115 链接》《5000T持续更新中》及自定义智能表格）里的 115 网盘链接。免登录拉取、本地缓存，失效链接自动跳过。",
+      "downloadUrl": "https://raw.githubusercontent.com/ttt7788/pan115/main/plugins-dist/tencent-docs.zip"
     }
   ]
 }
