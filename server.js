@@ -281,11 +281,16 @@ const server = http.createServer(async (req, res) => {
       if (!safeEqual(given, key)) {
         return sendJson(res, 401, { error: '更新密钥不一致' });
       }
-      if (pathname === '/api/update/manifest') return sendJson(res, 200, { files: codeUpdate.manifest() });
+      if (pathname === '/api/update/manifest') return sendJson(res, 200, codeUpdate.manifestObject());
       const buf = codeUpdate.readFile(u.searchParams.get('name') || '');
       if (!buf) return sendJson(res, 404, { error: '文件不在更新清单内' });
       res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store' });
       return res.end(buf);
+    }
+    if (pathname === '/api/update/check' && req.method === 'GET') {
+      if (!authed) return sendJson(res, 401, { error: '请先登录' });
+      try { return sendJson(res, 200, await codeUpdate.checkUpdate(config.get().updateSource, updateKey())); }
+      catch (e) { return sendJson(res, 502, { error: e.message }); }
     }
     if (pathname === '/api/update/status' && req.method === 'GET') {
       if (!authed) return sendJson(res, 401, { error: '请先登录' });
