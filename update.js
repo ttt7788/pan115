@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const logger = require('./logger');
+const { proxyFetch } = require('./proxy-fetch');
 const { APP_VERSION } = require('./version');
 const { spawn } = require('child_process');
 
@@ -16,6 +17,46 @@ const FILES = [
 ];
 
 function sha256(buf) { return crypto.createHash('sha256').update(buf).digest('hex'); }
+
+const MAX_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_MANIFEST_BYTES = 1024 * 1024;
+/** 流式读取响应正文并限长（超限立即中断，不把整包读进内存再判断） */
+async function readResponseCapped(resp, maxBytes, label) {
+  const declared = Number(resp.headers && resp.headers.get && resp.headers.get('content-length'));
+  if (declared > maxBytes) throw new Error((label || '文件') + ' 文件过大，已拒绝');
+  if (resp.body && typeof resp.body.getReader === 'function') {
+    const reader = resp.body.getReader();
+    const chunks = []; let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch { /* 忽略 */ }
+        throw new Error((label || '文件') + ' 文件过大，已拒绝');
+      }
+      chunks.push(Buffer.from(value));
+    }
+    return Buffer.concat(chunks);
+  }
+  if (typeof resp.arrayBuffer === 'function') {
+    const buf = Buffer.from(await resp.arrayBuffer());
+    if (buf.length > maxBytes) throw new Error((label || '文件') + ' 文件过大，已拒绝');
+    return buf;
+  }
+  if (typeof resp.text === 'function') {
+    const buf = Buffer.from(await resp.text(), 'utf8');
+    if (buf.length > maxBytes) throw new Error((label || '文件') + ' 文件过大，已拒绝');
+    return buf;
+  }
+  if (typeof resp.json === 'function') return Buffer.from(JSON.stringify(await resp.json()), 'utf8');
+  throw new Error((label || '文件') + ' 响应正文不可读');
+}
+/** 更新清单允许下载的文件名（与 FILES 清单一致，含 CHANGELOG.md/PLUGIN.md） */
+function isSafeUpdateName(n) {
+  return /^[A-Za-z0-9._-]+\.js$/.test(n) || n === 'CHANGELOG.md' || n === 'PLUGIN.md'
+    || (/^public\/[A-Za-z0-9._/-]+$/.test(n) && !n.includes('..'));
+}
 
 /** 给 GitHub raw 地址加时间戳防 CDN/代理缓存（新代码发布后清单不更新、提示无更新的常见原因） */
 function cacheBust(url) {
@@ -65,20 +106,29 @@ async function fetchManifest(source, key, opts) {
   if (baseUrl.protocol !== 'https:' && !localHost) throw new Error('更新源必须使用 https 地址（防中间人替换代码）');
   const isGithubRaw = baseUrl.hostname === 'raw.githubusercontent.com';
   const headers = isGithubRaw ? { ...NO_CACHE_HEADERS } : { 'x-update-key': key || '' };
-  const fetchImpl = (opts && opts.fetchImpl) || fetch;
+  const fetchImpl = (opts && opts.fetchImpl) || proxyFetch; // 走统一代理设置
   const manifestUrl = base + (isGithubRaw ? '/update-manifest.json' : '/api/update/manifest');
-  let resp;
-  try {
-    resp = await fetchImpl(isGithubRaw ? cacheBust(manifestUrl) : manifestUrl,
-      { headers, redirect: isGithubRaw ? 'follow' : 'manual', signal: AbortSignal.timeout(60000) });
-  } catch (e) {
-    const cause = e.cause && (e.cause.code || e.cause.message) || e.message;
-    throw new Error('连不上更新源 ' + base + '（' + cause + '）');
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const resp = await fetchImpl(isGithubRaw ? cacheBust(manifestUrl) : manifestUrl,
+        { headers, redirect: isGithubRaw ? 'follow' : 'manual', signal: AbortSignal.timeout(60000), maxBytes: MAX_MANIFEST_BYTES });
+      if (!resp.ok) throw new Error('更新源连接失败 HTTP ' + resp.status);
+      // 正文读取纳入重试：读一半断流/超时可重试
+      const buf = await readResponseCapped(resp, MAX_MANIFEST_BYTES, '更新清单');
+      let data;
+      try { data = JSON.parse(buf.toString('utf8')); } catch { throw new Error('更新清单格式不正确'); }
+      if (!data || !Array.isArray(data.files)) throw new Error('更新清单格式不正确');
+      return data;
+    } catch (e) {
+      lastErr = e;
+      if (/^更新清单格式不正确$/.test(e.message) || attempt >= 2) break;
+      await new Promise(r => setTimeout(r, (opts && opts.retryDelayMs) != null ? opts.retryDelayMs : 2000));
+    }
   }
-  if (!resp.ok) throw new Error('更新源连接失败 HTTP ' + resp.status);
-  const data = await resp.json();
-  if (!data || !Array.isArray(data.files)) throw new Error('更新清单格式不正确');
-  return data;
+  if (/^更新源连接失败|^更新清单/.test(lastErr.message)) throw lastErr;
+  const cause = lastErr.cause && (lastErr.cause.code || lastErr.cause.message) || lastErr.message;
+  throw new Error('连不上更新源 ' + base + '（' + cause + '）');
 }
 /** 只检查不下载：比对版本与文件哈希 */
 async function checkUpdate(source, key, opts) {
@@ -162,44 +212,43 @@ function readFile(name) {
   return fs.existsSync(abs) ? fs.readFileSync(abs) : null;
 }
 
-/** 从更新源拉取与本地哈希不同的文件覆盖，旧版备份到 update-backup/时间戳/ */
+/** 从更新源拉取与本地哈希不同的文件覆盖，旧版备份到 update-backup/时间戳/；写入中途失败回滚已写文件 */
 async function pullUpdate(source, key, opts) {
   const progress = patch => { try { if (opts && opts.onProgress) opts.onProgress(patch); } catch { /* 进度回调不影响更新 */ } };
+  const rootDir = (opts && opts.rootDir) || ROOT; // 自检注入临时目录
+  const retryDelayMs = (opts && opts.retryDelayMs) != null ? opts.retryDelayMs : 3000;
   progress({ phase: 'checking', message: '正在检查更新…', percent: 5, current: 0, total: 0, file: '' });
   const base = String(source || '').replace(/\/+$/, '');
   let baseUrl;
   try { baseUrl = new URL(base); } catch { throw new Error('请先在设置里填写更新源地址（云端访问链接）'); }
-  const localHost = ['127.0.0.1', 'localhost'].includes(baseUrl.hostname);
-  if (baseUrl.protocol !== 'https:' && !localHost) throw new Error('更新源必须使用 https 地址（防中间人替换代码）');
   const isGithubRaw = baseUrl.hostname === 'raw.githubusercontent.com';
   // GitHub raw 走 CDN 缓存：清单与文件拉取都带时间戳 + no-cache 头，每次更新都拉最新
   const headers = isGithubRaw ? { ...NO_CACHE_HEADERS } : { 'x-update-key': key || '' };
-  const fetchImpl = (opts && opts.fetchImpl) || fetch;
-  let mResp;
+  const fetchImpl = (opts && opts.fetchImpl) || proxyFetch; // 走统一代理设置
+  let manifestJson;
   try {
-    const manifestUrl = base + (isGithubRaw ? '/update-manifest.json' : '/api/update/manifest');
-    mResp = await fetchImpl(isGithubRaw ? cacheBust(manifestUrl) : manifestUrl,
-      { headers, redirect: isGithubRaw ? 'follow' : 'manual', signal: AbortSignal.timeout(60000) });
+    manifestJson = await fetchManifest(source, key, opts);
   } catch (e) {
-    const cause = e.cause && (e.cause.code || e.cause.message) || e.message;
-    throw new Error('连不上更新源 ' + base + '（' + cause + '），请确认地址填的是云端最新链接、本地网络能打开它');
+    if (/连不上更新源/.test(e.message)) throw new Error(e.message + '，请确认地址填的是云端最新链接、本地网络能打开它');
+    if (/更新源连接失败/.test(e.message)) throw new Error(e.message + '（链接可能已失效或密钥不一致）');
+    throw new Error('更新源返回的清单格式不对');
   }
-  if (!mResp.ok) throw new Error('更新源连接失败 HTTP ' + mResp.status + '（链接可能已失效或密钥不一致）');
-  const manifestJson = await mResp.json().catch(() => null);
-  const remote = manifestJson && Array.isArray(manifestJson.files) ? manifestJson.files.filter(f => f && typeof f.name === 'string') : null;
-  if (!remote) throw new Error('更新源返回的清单格式不对');
+  const remote = manifestJson.files.filter(f => f && typeof f.name === 'string');
   progress({ phase: 'comparing', message: '正在比对文件清单…', percent: 10 });
-  const local = new Map(manifest().map(f => [f.name, f.sha256]));
-  // 接受清单内全部安全路径（新模块不在本地旧清单里也要能拉，避免 server.js 先更新后缺模块）
-  const safeName = n => /^[A-Za-z0-9._-]+\.js$/.test(n) || n === 'PLUGIN.md' || /^public\/[A-Za-z0-9._/-]+$/.test(n) && !n.includes('..'); // 用户已安装插件永不覆盖（在线插件走插件中心安装）
-  const changed = remote.filter(f => safeName(f.name) && local.get(f.name) !== f.sha256);
+  const local = new Map();
+  for (const f of FILES) {
+    const abs = path.join(rootDir, f);
+    if (fs.existsSync(abs) && fs.statSync(abs).isFile()) local.set(f, sha256(fs.readFileSync(abs)));
+  }
+  // 接受清单内全部安全路径（新模块不在本地旧清单里也要能拉，避免 server.js 先更新后缺模块）；用户已安装插件永不覆盖
+  const changed = remote.filter(f => isSafeUpdateName(f.name) && local.get(f.name) !== f.sha256);
   if (!changed.length) {
     progress({ phase: 'done', message: '已是最新代码，无需更新', percent: 100, current: 0, total: 0 });
     return { updated: [], message: '已是最新代码，无需更新' };
   }
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const backupDir = path.join(ROOT, 'update-backup', stamp);
-  // 先全部下载校验，全部成功才落盘，避免新旧混合版本
+  const backupDir = path.join(rootDir, 'update-backup', stamp);
+  // 先全部下载校验，全部成功才落盘，避免新旧混合版本；正文读取与校验都在重试内
   const downloads = [];
   let downloadIndex = 0;
   for (const f of changed) {
@@ -209,14 +258,21 @@ async function pullUpdate(source, key, opts) {
       percent: Math.round(10 + (downloadIndex - 1) / changed.length * 70),
       message: '正在下载第 ' + downloadIndex + '/' + changed.length + ' 个文件：' + f.name
     });
-    let resp = null, lastErr = null;
-    for (let attempt = 0; attempt < 3 && !resp; attempt++) {
+    let buf = null, lastErr = null;
+    for (let attempt = 0; attempt < 3 && !buf; attempt++) {
       try {
         const fileUrl = isGithubRaw ? base + '/' + f.name : base + '/api/update/file?name=' + encodeURIComponent(f.name);
         const r = await fetchImpl(isGithubRaw ? cacheBust(fileUrl) : fileUrl,
-          { headers, redirect: isGithubRaw ? 'follow' : 'manual', signal: AbortSignal.timeout(120000) });
+          { headers, redirect: isGithubRaw ? 'follow' : 'manual', signal: AbortSignal.timeout(120000), maxBytes: MAX_FILE_BYTES });
         if (!r.ok) throw new Error('下载 ' + f.name + ' 失败 HTTP ' + r.status);
-        resp = r;
+        progress({
+          phase: 'verifying', current: downloadIndex, total: changed.length, file: f.name,
+          percent: Math.round(10 + downloadIndex / changed.length * 70),
+          message: '正在校验第 ' + downloadIndex + '/' + changed.length + ' 个文件：' + f.name
+        });
+        const body = await readResponseCapped(r, MAX_FILE_BYTES, f.name);
+        if (sha256(body) !== f.sha256) throw new Error(f.name + ' 校验失败，已中止（未改动任何文件）');
+        buf = body;
       } catch (e) {
         lastErr = e;
         if (attempt < 2) {
@@ -224,45 +280,69 @@ async function pullUpdate(source, key, opts) {
             phase: 'downloading', current: downloadIndex, total: changed.length, file: f.name,
             message: '下载 ' + f.name + ' 失败，正在重试（第 ' + (attempt + 2) + '/3 次）…'
           });
-          await new Promise(r => setTimeout(r, 3000));
+          await new Promise(r => setTimeout(r, retryDelayMs));
         }
       }
     }
-    if (!resp) throw new Error('下载 ' + f.name + ' 失败：' + (lastErr && lastErr.message) + '（可再点一次一键更新，已更新文件不会重复下载）');
-    progress({
-      phase: 'verifying', current: downloadIndex, total: changed.length, file: f.name,
-      percent: Math.round(10 + downloadIndex / changed.length * 70),
-      message: '正在校验第 ' + downloadIndex + '/' + changed.length + ' 个文件：' + f.name
-    });
-    if (Number(resp.headers.get('content-length')) > 2 * 1024 * 1024) throw new Error(f.name + ' 文件过大，已拒绝');
-    const buf = Buffer.from(await resp.arrayBuffer());
-    if (buf.length > 2 * 1024 * 1024) throw new Error(f.name + ' 文件过大，已拒绝');
-    if (sha256(buf) !== f.sha256) throw new Error(f.name + ' 校验失败，已中止（未改动任何文件）');
+    if (!buf) {
+      if (/校验失败|文件过大/.test(lastErr && lastErr.message || '')) throw lastErr;
+      throw new Error('下载 ' + f.name + ' 失败：' + (lastErr && lastErr.message) + '（可再点一次一键更新，已更新文件不会重复下载）');
+    }
     downloads.push({ name: f.name, buf });
   }
-  const updated = [];
+  // 逐文件覆盖：先备份旧版；中途失败把已写文件逐个回滚（新文件删除、旧文件从备份恢复）并报告
+  const written = []; // {name, abs, existed, bak}
   let writeIndex = 0;
-  for (const { name, buf } of downloads) {
-    writeIndex++;
-    progress({
-      phase: 'writing', current: writeIndex, total: downloads.length, file: name,
-      percent: Math.round(85 + writeIndex / downloads.length * 13),
-      message: '正在写入第 ' + writeIndex + '/' + downloads.length + ' 个文件：' + name
-    });
-    const f = { name };
-    const abs = path.join(ROOT, f.name);
-    if (fs.existsSync(abs)) {
-      const bak = path.join(backupDir, f.name);
-      fs.mkdirSync(path.dirname(bak), { recursive: true });
-      fs.copyFileSync(abs, bak);
+  try {
+    for (const { name, buf } of downloads) {
+      writeIndex++;
+      progress({
+        phase: 'writing', current: writeIndex, total: downloads.length, file: name,
+        percent: Math.round(85 + writeIndex / downloads.length * 13),
+        message: '正在写入第 ' + writeIndex + '/' + downloads.length + ' 个文件：' + name
+      });
+      const abs = path.join(rootDir, name);
+      const existed = fs.existsSync(abs) && fs.statSync(abs).isFile();
+      const bak = path.join(backupDir, name);
+      if (existed) {
+        fs.mkdirSync(path.dirname(bak), { recursive: true });
+        fs.copyFileSync(abs, bak);
+      }
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      const tmp = abs + '.update-tmp-' + process.pid;
+      try {
+        fs.writeFileSync(tmp, buf);
+        fs.renameSync(tmp, abs);
+      } catch (e) {
+        try { fs.unlinkSync(tmp); } catch { /* 忽略 */ }
+        throw e;
+      }
+      written.push({ name, abs, existed, bak });
+      logger.info('update', '代码已更新：' + name);
     }
-    fs.mkdirSync(path.dirname(abs), { recursive: true });
-    const tmp = abs + '.update-tmp';
-    fs.writeFileSync(tmp, buf);
-    fs.renameSync(tmp, abs);
-    updated.push(f.name);
-    logger.info('update', '代码已更新：' + f.name);
+  } catch (e) {
+    const rollbackErrors = [];
+    for (const w of [...written].reverse()) {
+      try {
+        if (w.existed) {
+          const tmp = w.abs + '.rollback-tmp-' + process.pid;
+          fs.copyFileSync(w.bak, tmp);
+          fs.renameSync(tmp, w.abs);
+        } else {
+          fs.rmSync(w.abs, { force: true });
+        }
+      } catch (re) { rollbackErrors.push(w.name + '：' + re.message); }
+    }
+    const rolled = written.length - rollbackErrors.length;
+    const msg = '写入更新文件失败：' + e.message + '；已回滚 ' + rolled + '/' + written.length + ' 个已写文件'
+      + (rollbackErrors.length
+        ? '，回滚失败 ' + rollbackErrors.length + ' 个（' + rollbackErrors.join('；') + '），请从 update-backup/' + stamp + ' 手动恢复'
+        : '，代码保持更新前版本');
+    logger.error('update', msg);
+    progress({ phase: 'error', message: msg, file: '' });
+    throw new Error(msg);
   }
+  const updated = written.map(w => w.name);
   progress({ phase: 'done', message: '更新完成，正在自动重启…', percent: 100, current: updated.length, total: updated.length, file: '' });
   logger.info('update', '一键更新完成，共 ' + updated.length + ' 个文件，旧版备份在 update-backup/' + stamp);
   return { updated, message: '已更新 ' + updated.length + ' 个文件，正在自动重启…' };
@@ -325,6 +405,7 @@ function scheduleRestart(updated, opts) {
     : decision.mode === 'systemd' ? 'systemd 拉起' : '本地拉起新进程';
   log.info('update', '更新完成，' + Math.round(delayMs / 100) / 10 + ' 秒后自动重启（' + modeLabel + '）');
   setTimeout(() => {
+    try { if (typeof logger.flush === 'function') logger.flush(true); } catch { /* 忽略 */ }
     if (decision.mode === 'supervised') {
       log.info('update', '自动重启：以退出码 ' + RESTART_EXIT_CODE + ' 退出，等待飞牛托管循环拉起');
       exitFn(RESTART_EXIT_CODE);
@@ -364,9 +445,9 @@ function scheduleRestart(updated, opts) {
       log.error('update', '自动重启失败（拉起新进程出错），请手动重启：' + e.message);
       return;
     }
-    setTimeout(() => exitFn(0), o.exitDelayMs == null ? 200 : o.exitDelayMs);
+    setTimeout(() => { try { logger.flush(true); } catch { /* 忽略 */ } exitFn(0); }, o.exitDelayMs == null ? 200 : o.exitDelayMs);
   }, delayMs);
   return decision;
 }
 
-module.exports = { manifest, manifestObject, parseChangelog, changelog, compareVersion, checkUpdate, fetchManifest, readFile, pullUpdate, startUpdate, getUpdateStatus, resetUpdateStatus, FILES, decideRestart, scheduleRestart, RESTART_EXIT_CODE, derivePidFile, cacheBust };
+module.exports = { manifest, manifestObject, parseChangelog, changelog, compareVersion, checkUpdate, fetchManifest, readFile, pullUpdate, startUpdate, getUpdateStatus, resetUpdateStatus, FILES, decideRestart, scheduleRestart, RESTART_EXIT_CODE, derivePidFile, cacheBust, isSafeUpdateName, readResponseCapped };
