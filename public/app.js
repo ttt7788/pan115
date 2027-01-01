@@ -640,7 +640,6 @@ async function renderDetail(mediaType, tmdbId) {
               ${r.qualityScore != null ? `<span class="q-score" title="${esc(r.qualitySummary || '')}">综合分 ${r.qualityScore} · ${esc(r.qualityGrade || '')}</span>` : ''}
               ${(r.qualityTags || []).map(tag => `<span class="q-tag ${r.cam && tag === '枪版' ? 'cam' : ''}">${esc(tag)}</span>`).join('')}
               ${r.sizeText ? `<span>${esc(r.sizeText)}</span>` : ''}
-              <span>来源 ${esc(r.source)}</span>
               ${r.dead ? `<span title="${esc(r.deadReason || '')}">坏链${r.deadReason ? '：' + esc(r.deadReason) : ''}</span>` : ''}
             </div>
           </div>
@@ -664,7 +663,6 @@ async function renderDetail(mediaType, tmdbId) {
                 <span class="group-eps">${esc(g.label)}：${esc(g.episodesText)}</span>
                 ${g.missing && g.missing.length ? `<span class="group-missing">缺 ${esc(g.missingText)}</span>` : ''}
                 ${g.sizeText ? `<span>共 ${esc(g.sizeText)}</span>` : ''}
-                <span>来源 ${esc(g.source)}</span>
               </div>
             </div>
             <div class="res-actions">
@@ -684,7 +682,6 @@ async function renderDetail(mediaType, tmdbId) {
               ${m.qualityScore != null ? `<span class="q-score" title="${esc(m.qualitySummary || '')}">综合分 ${m.qualityScore} · ${esc(m.qualityGrade || '')}</span>` : ''}
               ${(m.qualityTags || []).map(tag => `<span class="q-tag ${m.cam && tag === '枪版' ? 'cam' : ''}">${esc(tag)}</span>`).join('')}
               ${m.sizeText ? `<span>${esc(m.sizeText)}</span>` : ''}
-              <span>来源 ${esc(m.source)}</span>
             </div>
           </div>
           <div class="res-actions">
