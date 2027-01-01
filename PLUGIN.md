@@ -135,7 +135,7 @@ function activate(ctx) {
 module.exports = { activate };
 ```
 
-随包示例插件在 `plugins/example/`（插件中心默认禁用），照着改 id 与站点逻辑即可。
+照着上面的示例改 id 与站点逻辑，打包成 zip 后在插件中心上传安装；也可以发布到在线插件索引（仓库 `plugins-index.json` + `plugins-dist/<id>.zip`），用户在插件中心「在线插件」里一键安装。
 
 ## 注意
 
