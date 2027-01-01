@@ -58,7 +58,7 @@ function validateManifest(raw, dirName) {
   const configSchema = Array.isArray(raw.config) ? raw.config.filter(f => f && typeof f.key === 'string' && ID_RE.test(f.key) || (f && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(f.key || '')))
     .map(f => ({
       key: String(f.key), label: String(f.label || f.key),
-      type: ['text', 'password', 'number', 'boolean', 'select'].includes(f.type) ? f.type : 'text',
+      type: ['text', 'textarea', 'password', 'number', 'boolean', 'select'].includes(f.type) ? f.type : 'text',
       default: f.default === undefined ? '' : f.default,
       options: Array.isArray(f.options) ? f.options.map(String).slice(0, 50) : [],
       help: String(f.help || '')
@@ -335,6 +335,22 @@ function unzipPlugin(buf) {
   });
 }
 
+/** 旧内置 TG 频道配置（config.tgChannels 启用项 + 盘搜频道）→ 频道名列表，供 telegram 插件首次安装迁移 */
+function migrateLegacyTgChannels() {
+  try {
+    const cfg = require('./config').get();
+    const names = [];
+    const seen = new Set();
+    const add = n => {
+      const name = String(n || '').trim().replace(/^@/, '');
+      if (/^[A-Za-z0-9_]{3,64}$/.test(name) && !seen.has(name)) { seen.add(name); names.push(name); }
+    };
+    for (const c of cfg.tgChannels || []) if (c && c.enabled !== false) add(c.name || c);
+    if (cfg.pansouEnabled !== false) for (const n of cfg.pansouChannels || []) add(n);
+    return names.slice(0, 30);
+  } catch { return []; }
+}
+
 /**
  * 从 zip Buffer 安装插件。zip 结构：根目录 plugin.json，或单层文件夹内 plugin.json。
  * 同 id 已存在 = 升级覆盖（保留启用状态与配置，覆盖前先停用）。
@@ -375,8 +391,18 @@ async function installFromZip(buf) {
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
-  const state = db.getPluginState(manifest.id);
-  if (!state) db.setPluginState(manifest.id, { enabled: false, config: {} });
+  let state = db.getPluginState(manifest.id);
+  if (!state) {
+    // TG 频道搜索原为内置功能：首次安装时把旧设置里的频道自动迁移进插件配置并启用，避免用户重填
+    const migrated = manifest.id === 'telegram' ? migrateLegacyTgChannels() : [];
+    if (migrated.length) {
+      state = { enabled: true, config: { channels: migrated.join('\n') } };
+      db.setPluginState(manifest.id, state);
+      logger.info('plugin', '已把旧设置里的 TG 频道迁移到插件配置（' + migrated.length + ' 个：' + migrated.join('、') + '）并自动启用');
+    } else {
+      db.setPluginState(manifest.id, { enabled: false, config: {} });
+    }
+  }
   logger.info('plugin', '插件已' + (existed ? '升级' : '安装') + '：「' + manifest.name + '」v' + manifest.version + '（' + (state && state.enabled ? '保持启用' : '默认禁用，去插件中心启用') + '）');
   // 升级前是启用状态的，重新加载新代码；加载失败隔离并关掉启用
   if (state && state.enabled) {
@@ -494,5 +520,6 @@ module.exports = {
   init, list, setEnabled, saveConfig, uninstall,
   installFromZip, installFromUrl, onlineList, installOnline, compareVersion, normalizeOnlineEntry, ONLINE_INDEX_URL,
   searchPluginResources,
-  validateManifest, unzipPlugin, _loaded: loaded, _unloadOne: unloadOne, _scan: scan
+  validateManifest, unzipPlugin, _loaded: loaded, _unloadOne: unloadOne, _scan: scan,
+  _migrateLegacyTgChannels: migrateLegacyTgChannels
 };
