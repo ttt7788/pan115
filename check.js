@@ -1819,6 +1819,40 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(appSrcU.includes('正在检查更新…') && appSrcU.includes('pollUpdateStatus'));
   });
 
+  await okAsync('一键更新 GitHub raw 拉取防缓存（mock）', async () => {
+    const upd = require('./update');
+    const crypto2 = require('crypto');
+    const fs3 = require('fs'); const path3 = require('path');
+    assert.ok(/[?&]t=\d+$/.test(upd.cacheBust('https://raw.githubusercontent.com/ttt7788/pan115/main/update-manifest.json')));
+    assert.ok(/[?&]t=\d+$/.test(upd.cacheBust('https://example.com/x?a=1')) && upd.cacheBust('https://example.com/x?a=1').includes('?a=1&t='));
+    // 清单 + 文件下载都带时间戳与 no-cache 头（防 CDN/代理缓存旧清单提示无更新）
+    const content = Buffer.from('// cache-bust test\n');
+    const sha = crypto2.createHash('sha256').update(content).digest('hex');
+    const fetched = [];
+    const mockFetch = async (url, opts) => {
+      fetched.push({ url: String(url), headers: (opts && opts.headers) || {} });
+      if (String(url).includes('update-manifest.json')) {
+        return { ok: true, status: 200, headers: { get: () => null },
+          json: async () => ({ files: [{ name: 'cache-bust-test.js', size: content.length, sha256: sha }] }) };
+      }
+      return { ok: true, status: 200, headers: { get: () => String(content.length) },
+        arrayBuffer: async () => content.buffer.slice(content.byteOffset, content.byteOffset + content.byteLength) };
+    };
+    try {
+      const r = await upd.pullUpdate('https://raw.githubusercontent.com/ttt7788/pan115/main', '', { fetchImpl: mockFetch });
+      assert.deepStrictEqual(r.updated, ['cache-bust-test.js']);
+    } finally {
+      fs3.rmSync(path3.join(__dirname, 'cache-bust-test.js'), { force: true });
+    }
+    assert.strictEqual(fetched.length, 2);
+    assert.ok(fetched[0].url.includes('/update-manifest.json?t='), '清单拉取带时间戳防缓存');
+    assert.ok(fetched[1].url.includes('/cache-bust-test.js?t='), '文件下载带时间戳防缓存');
+    for (const f of fetched) {
+      assert.strictEqual(f.headers['Cache-Control'], 'no-cache');
+      assert.strictEqual(f.headers.Pragma, 'no-cache');
+    }
+  });
+
   await okAsync('单独测代理：端口/协议/隧道/通畅 + SOCKS5 分阶段与 IPv4 回退（mock）', async () => {
     const pf = require('./proxy-fetch');
     const httpMod = require('http');
