@@ -130,7 +130,26 @@ async function fetchManifest(source, key, opts) {
   const cause = lastErr.cause && (lastErr.cause.code || lastErr.cause.message) || lastErr.message;
   throw new Error('连不上更新源 ' + base + '（' + cause + '）');
 }
-/** 只检查不下载：比对版本与文件哈希 */
+/* 最近一次检查更新结果：必须先检查到新版本才能一键更新，后端 pull 据此校验防绕过 */
+let lastCheck = null; // {at, source, hasUpdate, latestVersion, currentVersion}
+const CHECK_VALID_MS = 30 * 60 * 1000; // 检查结果 30 分钟内有效，过期需重新检查
+function getLastCheck() { return lastCheck ? { ...lastCheck } : null; }
+function resetLastCheck() { lastCheck = null; }
+/**
+ * 一键更新前置校验：未检查 / 检查已过期 / 更新源变了 / 已是最新，一律拒绝并说明。
+ * 返回 {ok:true} 或 {ok:false, error}。
+ */
+function assertCanUpdate(source, nowMs) {
+  const now = nowMs == null ? Date.now() : nowMs;
+  const src = String(source || '').replace(/\/+$/, '');
+  if (!lastCheck) return { ok: false, error: '请先点「检查更新」，确认有新版本后再一键更新' };
+  if (lastCheck.source !== src) return { ok: false, error: '更新源已变更，请重新检查更新，确认有新版本后再一键更新' };
+  if (now - lastCheck.at > CHECK_VALID_MS) return { ok: false, error: '上次检查已过期，请重新检查更新，确认有新版本后再一键更新' };
+  if (!lastCheck.hasUpdate) return { ok: false, error: '已是最新版本 v' + APP_VERSION + '，无需更新' };
+  return { ok: true, latestVersion: lastCheck.latestVersion };
+}
+
+/** 只检查不下载：比对版本与文件哈希；结果记入 lastCheck 供 pull 校验 */
 async function checkUpdate(source, key, opts) {
   const data = await fetchManifest(source, key, opts);
   const latestVersion = data.version || '';
@@ -138,6 +157,10 @@ async function checkUpdate(source, key, opts) {
   const changed = data.files.filter(f => local[f.name] !== f.sha256).map(f => f.name);
   const hasUpdate = latestVersion ? compareVersion(latestVersion, APP_VERSION) > 0 : changed.length > 0;
   const log = Array.isArray(data.changelog) ? data.changelog : [];
+  lastCheck = {
+    at: Date.now(), source: String(source || '').replace(/\/+$/, ''),
+    hasUpdate, latestVersion: latestVersion || APP_VERSION, currentVersion: APP_VERSION
+  };
   return {
     currentVersion: APP_VERSION, latestVersion: latestVersion || APP_VERSION,
     hasUpdate, changedFiles: changed,
@@ -233,6 +256,11 @@ async function pullUpdate(source, key, opts) {
     if (/更新源连接失败/.test(e.message)) throw new Error(e.message + '（链接可能已失效或密钥不一致）');
     throw new Error('更新源返回的清单格式不对');
   }
+  // 严谨校验：清单带版本号时，必须是比当前更高的新版本才允许更新（防绕过检查直接 pull）
+  const remoteVersion = manifestJson.version || '';
+  if (remoteVersion && compareVersion(remoteVersion, APP_VERSION) <= 0) {
+    throw new Error('已是最新版本 v' + APP_VERSION + '（更新源版本 v' + remoteVersion + '），无需更新');
+  }
   const remote = manifestJson.files.filter(f => f && typeof f.name === 'string');
   progress({ phase: 'comparing', message: '正在比对文件清单…', percent: 10 });
   const local = new Map();
@@ -243,6 +271,7 @@ async function pullUpdate(source, key, opts) {
   // 接受清单内全部安全路径（新模块不在本地旧清单里也要能拉，避免 server.js 先更新后缺模块）；用户已安装插件永不覆盖
   const changed = remote.filter(f => isSafeUpdateName(f.name) && local.get(f.name) !== f.sha256);
   if (!changed.length) {
+    resetLastCheck(); // 本次检查结果已消费，下次更新需重新检查
     progress({ phase: 'done', message: '已是最新代码，无需更新', percent: 100, current: 0, total: 0 });
     return { updated: [], message: '已是最新代码，无需更新' };
   }
@@ -343,6 +372,7 @@ async function pullUpdate(source, key, opts) {
     throw new Error(msg);
   }
   const updated = written.map(w => w.name);
+  resetLastCheck(); // 本次检查结果已消费，下次更新需重新检查
   progress({ phase: 'done', message: '更新完成，正在自动重启…', percent: 100, current: updated.length, total: updated.length, file: '' });
   logger.info('update', '一键更新完成，共 ' + updated.length + ' 个文件，旧版备份在 update-backup/' + stamp);
   return { updated, message: '已更新 ' + updated.length + ' 个文件，正在自动重启…' };
@@ -450,4 +480,4 @@ function scheduleRestart(updated, opts) {
   return decision;
 }
 
-module.exports = { manifest, manifestObject, parseChangelog, changelog, compareVersion, checkUpdate, fetchManifest, readFile, pullUpdate, startUpdate, getUpdateStatus, resetUpdateStatus, FILES, decideRestart, scheduleRestart, RESTART_EXIT_CODE, derivePidFile, cacheBust, isSafeUpdateName, readResponseCapped };
+module.exports = { manifest, manifestObject, parseChangelog, changelog, compareVersion, checkUpdate, fetchManifest, readFile, pullUpdate, startUpdate, getUpdateStatus, resetUpdateStatus, FILES, decideRestart, scheduleRestart, RESTART_EXIT_CODE, derivePidFile, cacheBust, isSafeUpdateName, readResponseCapped, assertCanUpdate, getLastCheck, resetLastCheck, CHECK_VALID_MS };
