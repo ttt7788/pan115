@@ -7,6 +7,14 @@
       "author": "115影库",
       "description": "搜索 Gying 站点的 115 网盘与磁力资源（移植自 PanSou gying 插件）。需填 Gying 账号密码或 Cookie。",
       "downloadUrl": "https://raw.githubusercontent.com/ttt7788/pan115/main/plugins-dist/gying.zip"
+    },
+    {
+      "id": "telegram",
+      "name": "TG 频道搜索",
+      "version": "1.0.0",
+      "author": "115影库",
+      "description": "搜索 Telegram 公开频道里的 115 网盘与磁力资源（原内置 TG 频道搜索）。旧设置里的频道首次安装自动迁移并启用。",
+      "downloadUrl": "https://raw.githubusercontent.com/ttt7788/pan115/main/plugins-dist/telegram.zip"
     }
   ]
 }
