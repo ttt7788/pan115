@@ -1,0 +1,145 @@
+# 115影库资源搜索插件开发说明
+
+插件只做一件事：**给本站补充资源搜索来源**。用户在详情页搜资源、或订阅自动
+查找资源时，系统并发调用全部已启用插件的搜索源（与 TG 频道、盘搜同时跑），
+返回的 115 分享链接与磁力会合并去重、按画质打分、剧集单集合并分组；
+115 资源入库参与订阅自动转存，磁力单独展示可推送 115 离线下载。
+某个插件搜索失败或超时（30 秒）不影响其他来源，日志页会记录每个插件的结果数。
+
+插件中心在后台「插件」菜单：列表、启用/禁用、配置、上传 zip 安装、
+从 https URL 安装、卸载。请只安装可信来源的插件（插件与主程序同进程运行）。
+
+## 插件结构
+
+每个插件一个文件夹，放在数据目录 `plugins/` 下（飞牛版在应用数据目录里，
+一键更新和升级都不会覆盖已安装插件与插件状态）：
+
+```
+plugins/
+  my-search/
+    plugin.json   # 插件声明（必填）
+    index.js      # 入口（plugin.json 的 entry 指定）
+```
+
+打成 zip 即可在插件中心上传安装：zip 根目录直接放 `plugin.json`，
+或单层文件夹里放 `plugin.json`。安装包上限 10MB，解压后上限 32MB / 500 个文件，
+含 `../` 等不安全路径整包拒绝。同 id 再次安装 = 升级，保留启用状态与配置。
+
+## plugin.json
+
+```json
+{
+  "id": "my-search",
+  "name": "我的资源站",
+  "version": "1.0.0",
+  "author": "作者名",
+  "description": "搜索 xxx 站的 115 资源",
+  "homepage": "https://example.com/my-search",
+  "entry": "index.js",
+  "apiVersion": 1,
+  "permissions": ["resource", "network", "config"],
+  "config": [
+    { "key": "siteUrl", "label": "站点地址", "type": "text", "default": "https://example.com" },
+    { "key": "apiKey", "label": "API Key", "type": "password", "default": "", "help": "在站点后台申请" },
+    { "key": "limit", "label": "最多返回条数", "type": "number", "default": 30 }
+  ]
+}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `id` | 必填，小写字母/数字/`-`/`_`，2–64 位，必须与文件夹名一致 |
+| `name` / `version` / `author` / `description` | 插件中心展示用 |
+| `entry` | 入口 JS，默认 `index.js`，不能跳出插件目录 |
+| `apiVersion` | 接口版本，当前为 `1`，不匹配拒绝加载 |
+| `permissions` | 权限声明：`resource` 注册搜索源（必填）、`network` 用 `ctx.fetch` 请求外部站点、`config` 读写插件配置。未声明的能力调用时会抛错 |
+| `config` | 配置 schema，插件中心按它生成配置表单；`type` 可为 `text`/`password`/`number`/`boolean`/`select`（select 需带 `options` 数组），`password` 回显脱敏、留空不修改 |
+
+## 搜索接口
+
+入口导出 `activate(ctx)`（可以是 async），可选导出 `deactivate()`。
+在 `activate` 里用 `ctx.registerResourceSource(源名, 搜索函数)` 注册搜索源，
+一个插件可以注册多个源。
+
+### 入参
+
+```js
+{
+  title: '雪中悍刀行',      // 片名（TMDB 中文名）
+  keyword: '雪中悍刀行',    // 搜索关键词（目前与 title 相同）
+  year: 2026,              // 年份，可能为 null
+  mediaType: 'tv',         // 'movie' 电影 / 'tv' 剧集
+  tmdbId: 297921,          // TMDB 编号
+  titleId: 'tv:297921',    // 本站复合身份
+  season: null,            // 季（整片搜索时为 null，插件可自行按季搜索）
+  episode: null            // 集（同上）
+}
+```
+
+### 返回
+
+返回数组，每条一个资源；没有结果返回 `[]`。只收 115 分享链接与磁力，
+其他网盘链接会被忽略。单次最多取前 100 条，超时 30 秒按失败处理（不影响其他来源）。
+
+```js
+[
+  {
+    url: 'https://115.com/s/swabc123',   // 115 分享链接
+    name: '雪中悍刀行 (2026) S01E01-E06 2160p WEB-DL H.265 DDP', // 资源名，带画质/季集信息更好
+    sizeText: '27.7GB',                  // 可选，体积文本
+    receiveCode: 'a1b2'                  // 可选，提取码（链接里带 ?password= 也能自动识别）
+  },
+  {
+    url: 'magnet:?xt=urn:btih:0123456789abcdef...&dn=...',  // 磁力
+    name: '雪中悍刀行 2026 2160p WEB-DL',
+    sizeText: '18.5GB'
+  }
+]
+```
+
+资源名建议带齐画质信息（分辨率/HDR/片源/编码/音频）与季集（`S01E02`、整包写
+`全38集` 或 `E01-E38`），本站的画质打分、洗版判定、剧集合并分组都靠它。
+
+### ctx 工具
+
+| 方法 | 说明 |
+|---|---|
+| `ctx.fetch(url, opts)` | 网络请求（权限 `network`），与全局 fetch 同签名，走后台「设置 → 网络通知」统一代理，局域网地址自动直连；只允许 http/https |
+| `ctx.config.get(key)` / `get()` | 读插件配置（权限 `config`），未保存时返回 schema 的 `default` |
+| `ctx.config.set(key, value)` | 写插件配置，存数据库，重启保留 |
+| `ctx.log.info/warn/error(msg)` | 写后台日志（模块「插件」），凭据自动打码 |
+| `ctx.plugin` | `{ id, name, version, dir }` |
+| `ctx.apiVersion` | 当前接口版本 `1` |
+
+## 完整示例
+
+```js
+'use strict';
+function activate(ctx) {
+  ctx.registerResourceSource('我的资源站', async ({ title, year, mediaType, season }) => {
+    const site = String(ctx.config.get('siteUrl') || '').replace(/\/+$/, '');
+    const keyword = title + (mediaType === 'tv' && season ? ' S' + String(season).padStart(2, '0') : '');
+    const resp = await ctx.fetch(site + '/api/search?q=' + encodeURIComponent(keyword), {
+      headers: { Authorization: 'Bearer ' + ctx.config.get('apiKey') }
+    });
+    if (!resp.ok) throw new Error('站点请求失败 HTTP ' + resp.status);
+    const data = await resp.json();
+    return (data.items || []).slice(0, ctx.config.get('limit') || 30).map(x => ({
+      url: x.link,
+      name: x.name,
+      sizeText: x.size || '',
+      receiveCode: x.code || ''
+    }));
+  });
+}
+module.exports = { activate };
+```
+
+随包示例插件在 `plugins/example/`（插件中心默认禁用），照着改 id 与站点逻辑即可。
+
+## 注意
+
+- 搜索函数抛错或超时只记日志，不影响 TG/盘搜/其他插件的结果。
+- 不要在搜索函数里做转存、整理等写操作，插件只负责找资源，
+  转存与订阅流程由本站统一处理。
+- 启用/禁用/升级插件不需要重启服务；卸载会删除插件文件夹与它的配置。
