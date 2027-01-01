@@ -1199,6 +1199,25 @@ async function renderPlugins() {
     <div id="plugin-modal" class="modal hidden">
       <div class="modal-card plugin-modal-card">
         <div id="plugin-modal-body"></div>
+      <section class="panel stab-panel hidden" data-panel="update">
+        <h3>更新</h3>
+        <div class="form-grid">
+          <div class="field"><label>当前版本号</label><div class="version-num">v${esc(appVersion || '-')}</div></div>
+          <div class="field"><label>最新版本号</label><div class="version-num" id="update-latest">未检查</div></div>
+        </div>
+        <div id="update-changelog" class="update-changelog"><p class="muted">点「检查更新」查看最新版本与更新内容。</p></div>
+        <div class="form-grid" style="margin-top:8px">
+          ${F.text('set-update-source', '代码更新源地址', s.updateSource || '', '默认从 GitHub 更新，一般不用改')}
+        </div>
+        <button class="ghost-btn" id="code-check" type="button">检查更新</button>
+        <button class="primary-btn" id="code-update" type="button">一键更新</button>
+        <span class="muted" id="code-update-result"></span>
+        <div class="update-progress hidden" id="code-update-progress" aria-live="polite">
+          <div class="update-progress-track"><div class="update-progress-bar" id="code-update-bar"></div></div>
+          <div class="update-progress-text" id="code-update-text">正在检查更新…</div>
+        </div>
+      </section>
+
       </div>
     </div>`;
   const cardsBox = document.getElementById('plugin-cards');
@@ -1410,7 +1429,7 @@ async function renderPlugins() {
       const needUpdateBtn = card.querySelector('[data-plugin-need-update]');
       if (needUpdateBtn) needUpdateBtn.addEventListener('click', () => {
         toast('请先一键更新主程序，再安装/更新插件');
-        location.hash = '#/settings';
+        location.hash = '#/settings/update';
       });
       const installBtn = card.querySelector('[data-plugin-install]');
       if (installBtn) installBtn.addEventListener('click', async () => {
@@ -1626,9 +1645,9 @@ async function renderLogs() {
 /* ---------------- 设置（后台）：分组 Tab 配置 ---------------- */
 const SETTING_TABS = [
   ['basic', '基本'], ['tmdb', 'TMDB'], ['search', '资源搜索'], ['pan115', '115 网盘'], ['dirs', '网盘目录'],
-  ['organize', '整理分类'], ['wash', '洗版'], ['strm', 'STRM 播放'], ['subtitle', '字幕'], ['network', '网络通知']
+  ['organize', '整理分类'], ['wash', '洗版'], ['strm', 'STRM 播放'], ['subtitle', '字幕'], ['network', '网络通知'], ['update', '更新']
 ];
-async function renderSettings() {
+async function renderSettings(initialTab) {
   const seq = routeSeq;
   clearInterval(heroTimer);
   if (!authed) { app.innerHTML = '<div class="empty locked">🔒 设置属于后台功能，请先登录。</div>'; openLogin(); return; }
@@ -1699,17 +1718,8 @@ async function renderSettings() {
           ${F.pass('set-cur-password', '当前管理员密码（改密码时填）')}
           ${F.pass('set-password', '新管理员密码（至少 8 位）')}
         </div>
-        <div class="form-grid" style="margin-top:8px">
-          ${F.text('set-update-source', '代码更新源地址', s.updateSource || '', '默认从 GitHub 更新，一般不用改')}
-        </div>
         <button class="primary-btn save-tab" data-save="basic">保存基本设置</button>
-        <button class="ghost-btn" id="code-update" type="button">一键更新代码</button>
-        <span class="muted">主程序版本 v${esc(appVersion || '-')}</span>
-        <span class="muted" id="code-update-result"></span>
-        <div class="update-progress hidden" id="code-update-progress" aria-live="polite">
-          <div class="update-progress-track"><div class="update-progress-bar" id="code-update-bar"></div></div>
-          <div class="update-progress-text" id="code-update-text">正在检查更新…</div>
-        </div>
+        <span class="muted">主程序版本 v${esc(appVersion || '-')}，更新在「更新」页</span>
       </section>
       <section class="panel stab-panel hidden" data-panel="tmdb">
         <h3>TMDB</h3>
@@ -2104,6 +2114,26 @@ async function renderSettings() {
       } catch (e) { out.textContent = e.message; }
       btn.disabled = false;
     });
+    if (initialTab && SETTING_TABS.some(([k]) => k === initialTab)) {
+      document.querySelectorAll('.stab[data-tab]').forEach(b => b.classList.toggle('active', b.dataset.tab === initialTab));
+      document.querySelectorAll('.stab-panel').forEach(p => p.classList.toggle('hidden', p.dataset.panel !== initialTab));
+    }
+    const checkBtn = document.getElementById('code-check');
+    checkBtn.addEventListener('click', async () => {
+      checkBtn.disabled = true; checkBtn.textContent = '检查中…';
+      try {
+        await api('/api/settings', postJson({ updateSource: val('set-update-source') }));
+        const r = await api('/api/update/check');
+        document.getElementById('update-latest').textContent = 'v' + r.latestVersion + (r.hasUpdate ? '（有新版本）' : '（已是最新）');
+        document.getElementById('update-changelog').innerHTML =
+          '<h4>更新内容</h4>' + ((r.changelog || []).map(e =>
+            '<div class="changelog-entry"><strong>v' + esc(e.version) + '</strong><ul>' +
+            (e.items || []).map(i => '<li>' + esc(i) + '</li>').join('') + '</ul></div>').join('')
+            || '<p class="muted">暂无更新说明。</p>');
+        toast(r.message);
+      } catch (e) { toast(e.message); }
+      checkBtn.disabled = false; checkBtn.textContent = '检查更新';
+    });
     const updateBtn = document.getElementById('code-update');
     const updateOut = document.getElementById('code-update-result');
     const updateProgress = document.getElementById('code-update-progress');
@@ -2362,7 +2392,7 @@ function route() {
   else if (parts[0] === 'title') rendered = renderDetail(parts[1], parts[2]);
   else if (parts[0] === 'subs') rendered = renderSubs();
   else if (parts[0] === 'organize') rendered = renderOrganize();
-  else if (parts[0] === 'settings') rendered = renderSettings();
+  else if (parts[0] === 'settings') rendered = renderSettings(parts[1]);
   else if (parts[0] === 'logs') rendered = renderLogs();
   else if (parts[0] === 'catalog') rendered = renderCatalog();
   else if (parts[0] === 'plugins') rendered = renderPlugins();
