@@ -1,134 +1,134 @@
 {
- "files": [
-  {
-   "name": "server.js",
-   "size": 45335,
-   "sha256": "3650298cd5bf662a695b5c74cf773a81e5324cba3ab1a0c7c62db7bcf78071f8"
-  },
-  {
-   "name": "config.js",
-   "size": 29870,
-   "sha256": "9922b42c578bb269f3921918d3a36048ae93a32e1a35aecb4a07caa61a8f11cb"
-  },
-  {
-   "name": "db.js",
-   "size": 14308,
-   "sha256": "6fbea3f648c03f2c655d41557de4cdfe5acb4fb8f5e538b9c199ec064eaf9541"
-  },
-  {
-   "name": "logger.js",
-   "size": 9097,
-   "sha256": "091d8f5caefbbf9bbef9b3486e6d40d6a5e9ea649616ab8f5f2431e184c3b09b"
-  },
-  {
-   "name": "metadata.js",
-   "size": 13552,
-   "sha256": "8b8a244278c6b15d45d46d284031b62962b8d6660d33b837b4ac5b36e10d7b0b"
-  },
-  {
-   "name": "notify.js",
-   "size": 1001,
-   "sha256": "8219bde1df39177b79103b9453d83b2e5a2c52a688a0c5f144ead431e6e73ec4"
-  },
-  {
-   "name": "organize.js",
-   "size": 10577,
-   "sha256": "abe47d63c96458d2cd747d2051cc32e57a77f7bb09dc4de860371eb14bce48b8"
-  },
-  {
-   "name": "pan115.js",
-   "size": 23353,
-   "sha256": "6a0a0ef20b6fe4dd3c54de2633e790aa71b0d0438e564a78ed34e182e23ac51c"
-  },
-  {
-   "name": "pipeline.js",
-   "size": 57416,
-   "sha256": "eb4a791c28811c6390bd38cf1b5754f770162e52ddf3713801b2aef7eb880037"
-  },
-  {
-   "name": "quality.js",
-   "size": 12963,
-   "sha256": "6815d90410388ea827bb5f0e6c81323a0dfc986bb46e575d70ab6434b6e8c2d7"
-  },
-  {
-   "name": "resource-group.js",
-   "size": 7270,
-   "sha256": "cc906dc699569ea8678a904eae563523a1de9e489d990e51f48686cf49acb9b6"
-  },
-  {
-   "name": "search.js",
-   "size": 13571,
-   "sha256": "3cfe2688d6242413bc9ffa2c95edd09cca118178654e2231d35d04b9e801dafc"
-  },
-  {
-   "name": "strm.js",
-   "size": 13479,
-   "sha256": "14935613785ad8b84e33aa908fb3364b84a8d49fd970c21c5663e0dee8c1216b"
-  },
-  {
-   "name": "play-proxy.js",
-   "size": 3200,
-   "sha256": "755124794b3bed4434e34079d3201a1e6625e1b414830d0b4c70bba8c8f94783"
-  },
-  {
-   "name": "proxy-fetch.js",
-   "size": 39275,
-   "sha256": "5d29f674300cb2677f29b7ac6e5ea60a4c70c6e20eabb995818186db622dc5b9"
-  },
-  {
-   "name": "offline.js",
-   "size": 4238,
-   "sha256": "d92c3cd197a06c02547433f525679b7dabd2ff0ec26a04f8ffb5a06e8ded436f"
-  },
-  {
-   "name": "manual-organize.js",
-   "size": 15042,
-   "sha256": "0d80d08374352e4d8c056618cff76803af25ae932cb9a9f29424d89faadb3767"
-  },
-  {
-   "name": "paths.js",
-   "size": 2653,
-   "sha256": "0a4bb593fa7e52d20ea0b3463b5367b5148b5342193309a1ebf03cb126552eba"
-  },
-  {
-   "name": "subtitle.js",
-   "size": 62475,
-   "sha256": "98284fc79a2dbedda7705637b29476f2a3b394ccd0407ae238f19b3230dfcb5a"
-  },
-  {
-   "name": "tmdb.js",
-   "size": 6811,
-   "sha256": "41399c7ce80009955299edb8a1abb4a6a7c45fc88b9670c2b0d47d4d83c8b343"
-  },
-  {
-   "name": "update.js",
-   "size": 12307,
-   "sha256": "19660b634e55b731b71a3c41dcf5de4d5aef792090be148874e98d880324aa6f"
-  },
-  {
-   "name": "public/app.js",
-   "size": 102906,
-   "sha256": "e6ec220aff209bd55b0f813b94afa9acae02806b6d94c2a4361c6b11ac5ec8f5"
-  },
-  {
-   "name": "public/style.css",
-   "size": 41879,
-   "sha256": "529c1779fd4984c1ca55c073e1ea095b4828bb9aeacf8c20175188c3054e5265"
-  },
-  {
-   "name": "public/index.html",
-   "size": 6027,
-   "sha256": "9379ee4363960cf06a32ff4ae704d53536de7ed7de46c2058c8b3c372330d31f"
-  },
-  {
-   "name": "public/vendor/artplayer.js",
-   "size": 134037,
-   "sha256": "f1db1fa3406aa6d41baa7c554749429a8e79f99d56a794bde23345eb9c07573f"
-  },
-  {
-   "name": "public/vendor/LICENSE",
-   "size": 1068,
-   "sha256": "fd4827cb17ddd9ad15d2344b37221ad5e9c21f6cf35598cadaec5aed42115d5a"
-  }
- ]
+  "files": [
+    {
+      "name": "server.js",
+      "size": 45430,
+      "sha256": "f7af26c25e5f5cfad845467f9d6f287d54e395af6b44a8753aa062ca4cf59326"
+    },
+    {
+      "name": "config.js",
+      "size": 29870,
+      "sha256": "9922b42c578bb269f3921918d3a36048ae93a32e1a35aecb4a07caa61a8f11cb"
+    },
+    {
+      "name": "db.js",
+      "size": 14308,
+      "sha256": "6fbea3f648c03f2c655d41557de4cdfe5acb4fb8f5e538b9c199ec064eaf9541"
+    },
+    {
+      "name": "logger.js",
+      "size": 9097,
+      "sha256": "091d8f5caefbbf9bbef9b3486e6d40d6a5e9ea649616ab8f5f2431e184c3b09b"
+    },
+    {
+      "name": "metadata.js",
+      "size": 13552,
+      "sha256": "8b8a244278c6b15d45d46d284031b62962b8d6660d33b837b4ac5b36e10d7b0b"
+    },
+    {
+      "name": "notify.js",
+      "size": 1001,
+      "sha256": "8219bde1df39177b79103b9453d83b2e5a2c52a688a0c5f144ead431e6e73ec4"
+    },
+    {
+      "name": "organize.js",
+      "size": 10577,
+      "sha256": "abe47d63c96458d2cd747d2051cc32e57a77f7bb09dc4de860371eb14bce48b8"
+    },
+    {
+      "name": "pan115.js",
+      "size": 23353,
+      "sha256": "6a0a0ef20b6fe4dd3c54de2633e790aa71b0d0438e564a78ed34e182e23ac51c"
+    },
+    {
+      "name": "pipeline.js",
+      "size": 57416,
+      "sha256": "eb4a791c28811c6390bd38cf1b5754f770162e52ddf3713801b2aef7eb880037"
+    },
+    {
+      "name": "quality.js",
+      "size": 12963,
+      "sha256": "6815d90410388ea827bb5f0e6c81323a0dfc986bb46e575d70ab6434b6e8c2d7"
+    },
+    {
+      "name": "resource-group.js",
+      "size": 7270,
+      "sha256": "cc906dc699569ea8678a904eae563523a1de9e489d990e51f48686cf49acb9b6"
+    },
+    {
+      "name": "search.js",
+      "size": 13571,
+      "sha256": "3cfe2688d6242413bc9ffa2c95edd09cca118178654e2231d35d04b9e801dafc"
+    },
+    {
+      "name": "strm.js",
+      "size": 13479,
+      "sha256": "14935613785ad8b84e33aa908fb3364b84a8d49fd970c21c5663e0dee8c1216b"
+    },
+    {
+      "name": "play-proxy.js",
+      "size": 3200,
+      "sha256": "755124794b3bed4434e34079d3201a1e6625e1b414830d0b4c70bba8c8f94783"
+    },
+    {
+      "name": "proxy-fetch.js",
+      "size": 39275,
+      "sha256": "5d29f674300cb2677f29b7ac6e5ea60a4c70c6e20eabb995818186db622dc5b9"
+    },
+    {
+      "name": "offline.js",
+      "size": 4238,
+      "sha256": "d92c3cd197a06c02547433f525679b7dabd2ff0ec26a04f8ffb5a06e8ded436f"
+    },
+    {
+      "name": "manual-organize.js",
+      "size": 15042,
+      "sha256": "0d80d08374352e4d8c056618cff76803af25ae932cb9a9f29424d89faadb3767"
+    },
+    {
+      "name": "paths.js",
+      "size": 2653,
+      "sha256": "0a4bb593fa7e52d20ea0b3463b5367b5148b5342193309a1ebf03cb126552eba"
+    },
+    {
+      "name": "subtitle.js",
+      "size": 62475,
+      "sha256": "98284fc79a2dbedda7705637b29476f2a3b394ccd0407ae238f19b3230dfcb5a"
+    },
+    {
+      "name": "tmdb.js",
+      "size": 6811,
+      "sha256": "41399c7ce80009955299edb8a1abb4a6a7c45fc88b9670c2b0d47d4d83c8b343"
+    },
+    {
+      "name": "update.js",
+      "size": 12307,
+      "sha256": "19660b634e55b731b71a3c41dcf5de4d5aef792090be148874e98d880324aa6f"
+    },
+    {
+      "name": "public/app.js",
+      "size": 102906,
+      "sha256": "e6ec220aff209bd55b0f813b94afa9acae02806b6d94c2a4361c6b11ac5ec8f5"
+    },
+    {
+      "name": "public/style.css",
+      "size": 41879,
+      "sha256": "529c1779fd4984c1ca55c073e1ea095b4828bb9aeacf8c20175188c3054e5265"
+    },
+    {
+      "name": "public/index.html",
+      "size": 6027,
+      "sha256": "9379ee4363960cf06a32ff4ae704d53536de7ed7de46c2058c8b3c372330d31f"
+    },
+    {
+      "name": "public/vendor/artplayer.js",
+      "size": 134037,
+      "sha256": "f1db1fa3406aa6d41baa7c554749429a8e79f99d56a794bde23345eb9c07573f"
+    },
+    {
+      "name": "public/vendor/LICENSE",
+      "size": 1068,
+      "sha256": "fd4827cb17ddd9ad15d2344b37221ad5e9c21f6cf35598cadaec5aed42115d5a"
+    }
+  ]
 }
