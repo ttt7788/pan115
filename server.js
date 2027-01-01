@@ -23,6 +23,7 @@ const metadata = require('./metadata');
 const offline = require('./offline');
 const manualOrganize = require('./manual-organize');
 const strmLib = require('./strm');
+const collector = require('./collector');
 const playProxy = require('./play-proxy');
 const { proxyFetch, parseProxy, resolveProxy, testProxy } = require('./proxy-fetch');
 
@@ -385,8 +386,28 @@ const server = http.createServer(async (req, res) => {
     const needAuth = pathname.startsWith('/api/subscribe') || pathname.startsWith('/api/subscriptions')
       || pathname.startsWith('/api/settings') || pathname.startsWith('/api/organize')
       || pathname.startsWith('/api/pan115') || pathname.startsWith('/api/logs')
-      || pathname.startsWith('/api/offline') || pathname === '/api/strm-subtitle';
+      || pathname.startsWith('/api/offline') || pathname.startsWith('/api/catalog')
+      || pathname === '/api/strm-subtitle';
     if (needAuth && !authed) return sendJson(res, 401, { error: '后台功能，请先登录' });
+
+    /* 资源采集库：TMDB 采集数据海报墙 + 手动采集 */
+    if (pathname === '/api/catalog' && req.method === 'GET') {
+      const p = u.searchParams;
+      const r = db.listCatalog({
+        type: p.get('type') || '', genre: p.get('genre') || '', year: p.get('year') || '',
+        q: (p.get('q') || '').trim().slice(0, 60), sort: p.get('sort') || 'popularity',
+        limit: p.get('limit'), offset: p.get('offset')
+      });
+      return sendJson(res, 200, { ...r, status: collector.status() });
+    }
+    if (pathname === '/api/catalog/status' && req.method === 'GET') {
+      return sendJson(res, 200, collector.status());
+    }
+    if (pathname === '/api/catalog/collect' && req.method === 'POST') {
+      if (collector.status().running) return sendJson(res, 200, { ok: true, running: true });
+      collector.collectNow({ manual: true }).catch(e => logger.error('catalog', '手动采集失败：' + e.message, e));
+      return sendJson(res, 200, { ok: true, running: true });
+    }
 
     if (pathname === '/api/offline' && req.method === 'POST') {
       const body = await readBody(req);
@@ -828,6 +849,7 @@ if (require.main === module) {
       const resumed = pipeline.resumeOnStartup(config.get().publicBaseUrl || ('http://127.0.0.1:' + port));
       if (resumed) logger.info('system', '重启恢复：' + resumed + ' 个订阅自动续跑');
     } catch (e) { logger.error('system', '重启恢复失败：' + e.message, e); }
+    try { collector.startScheduler(); } catch (e) { logger.error('catalog', '采集调度启动失败：' + e.message, e); }
     });
   };
   startListening();
