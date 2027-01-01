@@ -831,10 +831,12 @@ async function processSubscription(titleId, origin, opts = {}) {
       logEvent(detail, '本地库暂无可用资源，正在自动查找资源…');
       setStatus(sub, detail.usedResourceId ? 'done' : 'waiting', detail);
       let found115 = [];
+      let foundMagnets = [];
       try {
-        const found = await search.searchResources(title.title, title.year, { mediaType: title.mediaType, tmdbId: title.tmdbId, titleId: title.id });
+        const found = await search.searchResources(title.title, title.year, { mediaType: title.mediaType, tmdbId: title.tmdbId, titleId: title.id, force: true });
         found115 = (Array.isArray(found) ? found : (found && found.resources) || [])
           .filter(r => r && r.panType === '115' && r.shareCode);
+        foundMagnets = (found && found.magnets) || [];
       } catch (e) {
         // 搜索失败不误标坏链：置 waiting，长间隔后自动再找（已入库但缺集同样安排再找补集）
         detail.lastError = '自动查找资源失败：' + e.message + '，已安排' + humanDelay(searchAgainMs()) + '后自动再找';
@@ -845,6 +847,12 @@ async function processSubscription(titleId, origin, opts = {}) {
         return;
       }
       if (found115.length) db.upsertResources(titleId, found115);
+      // 同步详情页资源缓存：订阅自动查找的结果下次打开详情直接显示
+      try {
+        const channels = {};
+        for (const r of found115) channels[r.source || '其他渠道'] = (channels[r.source || '其他渠道'] || 0) + 1;
+        db.setResourceSearchCache(titleId, channels, foundMagnets);
+      } catch { /* 缓存写入失败不影响流水线 */ }
       candidates = loadCandidates();
       if (!candidates.length) {
         detail.lastError = '自动查找后暂无可用 115 资源（可能尚未上映或资源还没出），已安排' + humanDelay(searchAgainMs()) + '后自动再找';
