@@ -1859,6 +1859,85 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     }
   });
 
+  await okAsync('资源采集库：mock TMDB 采集入库/筛选/订阅状态/不污染已有数据', async () => {
+    const collector = require('./collector');
+    const savedMeta = db.getMeta('catalogLastRun');
+    const savedCatalogCfg = config.get().catalog;
+    const mk = (id, type, title, year, pop, rating, genres) => ({
+      id: type + ':' + id, tmdbId: id, mediaType: type, title, originalTitle: title, year,
+      poster: 'https://image.tmdb.org/t/p/w500/x.jpg', backdrop: null, overview: '简介' + title,
+      rating, genres: genres.map((name, i) => ({ id: i + 1, name })),
+      extra: { popularity: pop, releaseDate: year + '-01-02', genreIds: [] }
+    });
+    // 已有订阅条目带详情数据，采集刷新不能覆盖演职/季信息
+    const exist = mk(999801, 'tv', '采集已有剧', 2026, 10, 8.0, ['剧情']);
+    exist.extra.cast = [{ name: '演员甲', role: '主角' }];
+    exist.seasons = [{ season: 1, episodes: 10, name: '第 1 季' }];
+    db.upsertTitle(exist);
+    const existSub = db.createSubscription(exist.id);
+    const pages = {
+      '热门电影': [mk(999802, 'movie', '采集热门片', 2026, 99, 7.5, ['动作']), mk(999803, 'movie', '采集旧片', 2020, 5, 9.1, ['剧情'])],
+      '热门剧集': [mk(999801, 'tv', '采集已有剧', 2026, 88, 8.2, ['剧情'])],
+      '正在热映': [mk(999802, 'movie', '采集热门片', 2026, 99, 7.5, ['动作'])]
+    };
+    try {
+      const r = await collector.collectNow({
+        manual: true, pages: 1, delayMs: 0,
+        sources: Object.keys(pages).map(label => ({ key: label, label, path: '/x', mediaType: 'movie' })),
+        fetchPage: async source => pages[source.label] || []
+      });
+      assert.strictEqual(r.total, 3, '去重后 3 部');
+      assert.strictEqual(r.added, 3);
+      assert.strictEqual(r.sources['热门电影'], 2);
+      const again = await collector.collectNow({
+        manual: true, pages: 1, delayMs: 0,
+        sources: [{ key: '热门电影', label: '热门电影', path: '/x', mediaType: 'movie' }],
+        fetchPage: async () => pages['热门电影']
+      });
+      assert.strictEqual(again.added, 0, '重复采集不新增');
+      assert.strictEqual(again.updated, 2);
+      const kept = db.getTitle('tv:999801');
+      assert.strictEqual(kept.extra.cast[0].name, '演员甲', '采集不覆盖详情演职');
+      assert.strictEqual(kept.seasons[0].episodes, 10, '采集不覆盖季信息');
+      // 筛选：类型/genre/年份/搜索/排序
+      const movies = db.listCatalog({ type: 'movie', q: '采集' });
+      assert.strictEqual(movies.total, 2);
+      assert.strictEqual(movies.list[0].title, '采集热门片', '默认按热度');
+      assert.ok(movies.list[0].sources.includes('正在热映'), '多来源合并');
+      assert.strictEqual(db.listCatalog({ genre: '动作', q: '采集' }).total, 1);
+      assert.strictEqual(db.listCatalog({ year: '2020', q: '采集' }).total, 1);
+      assert.strictEqual(db.listCatalog({ sort: 'rating', q: '采集' }).list[0].title, '采集旧片', '按评分');
+      const tvs = db.listCatalog({ type: 'tv', q: '采集已有' });
+      assert.strictEqual(tvs.list[0].subscribed, true, '已订阅状态显示');
+      assert.ok(tvs.genres.includes('剧情') && tvs.years.includes(2026), '筛选面');
+      assert.ok(db.catalogStats().total >= 3);
+      // 到点判断：开关关不采；开且过点未采则采
+      config.save({ catalog: { enabled: false, hour: 0, pages: 1 } });
+      assert.strictEqual(collector.dueNow(), false);
+      config.save({ catalog: { enabled: true, hour: 0, pages: 1 } });
+      db.setMeta('catalogLastRun', { at: Date.now() - 25 * 3600 * 1000 });
+      assert.strictEqual(collector.dueNow(), true, '昨天采过、今天到点应补采');
+    } finally {
+      db.db.prepare("DELETE FROM catalog WHERE title_id IN ('movie:999802','movie:999803','tv:999801')").run();
+      db.db.prepare("DELETE FROM subscriptions WHERE title_id='tv:999801'").run();
+      db.db.prepare("DELETE FROM titles WHERE id IN ('movie:999802','movie:999803','tv:999801')").run();
+      if (savedMeta) db.setMeta('catalogLastRun', savedMeta);
+      else db.db.prepare("DELETE FROM meta WHERE key='catalogLastRun'").run();
+      config.save({ catalog: savedCatalogCfg });
+      void existSub;
+    }
+  });
+
+  ok('菜单：找片子 + 资源采集库，旧路由兼容', () => {
+    const html = require('fs').readFileSync(require('path').join(__dirname, 'public/index.html'), 'utf8');
+    const appJs = require('fs').readFileSync(require('path').join(__dirname, 'public/app.js'), 'utf8');
+    assert.ok(html.includes('找片子') && html.includes('href="#/catalog"'));
+    assert.ok(appJs.includes('renderCatalog') && appJs.includes('/api/catalog/collect'));
+    assert.ok(appJs.includes("['find', 'resources', 'search', 'title']"), '旧 #/resources 仍进找片子');
+    const upd = require('./update');
+    assert.ok(upd.FILES.includes('collector.js'), '新模块在更新清单');
+  });
+
   // 清理自检数据，恢复配置
   db.db.prepare("DELETE FROM organize_records WHERE title_id LIKE '%:99900%'").run();
   strm.removeStrmFiles(testTitle.id);
