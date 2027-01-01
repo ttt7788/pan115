@@ -601,7 +601,7 @@ async function processSubscription(titleId, origin, opts = {}) {
     };
     let candidates = loadCandidates();
     if (!candidates.length && !preferredId && !preferredIds.length) {
-      // 卡片直接订阅（没打开过详情页）本地库还没有资源：先自动查找（TG+盘搜，只把 115 入库，磁力不进自动转存）再继续流水线。
+      // 卡片直接订阅（没打开过详情页）本地库还没有资源：先自动查找（插件+盘搜，只把 115 入库，磁力不进自动转存）再继续流水线。
       // 已有候选时不重复搜索，避免详情页订阅双搜；手动指定资源时不搜索，尊重指定。
       logger.info('search', '《' + title.title + '》本地库暂无可用 115 资源，正在自动查找资源');
       logEvent(detail, '本地库暂无可用资源，正在自动查找资源…');
