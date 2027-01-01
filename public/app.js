@@ -674,6 +674,33 @@ async function renderDetail(mediaType, tmdbId) {
         </div>`;
     };
     const groups = data.groups && data.groups.length ? data.groups : null;
+    /* 按来源渠道分区：插件渠道 / 盘搜 / 历史 TG 频道统一成渠道名，行内不再显示来源 */
+    const channelName = source => {
+      const raw = String(source || '').trim();
+      if (!raw) return '其他渠道';
+      if (raw === '盘搜') return '盘搜';
+      if (/^TG[·・]/i.test(raw)) return 'TG 频道搜索';
+      const name = raw.replace(/^插件[·・]/, '').trim();
+      const known = { Gying: 'Gying 搜索', 'TG 频道': 'TG 频道搜索', '腾讯文档资源': '腾讯文档资源' };
+      return known[name] || name || '其他渠道';
+    };
+    /* 分区：保持分区内原有排序（综合分/剧集分组），渠道按区内最高分排序 */
+    const byChannel = entries => {
+      const map = new Map();
+      for (const e of entries) {
+        const name = channelName(e.source);
+        if (!map.has(name)) map.set(name, { name, entries: [], count: 0, best: -Infinity });
+        const ch = map.get(name);
+        ch.entries.push(e); ch.count += e.count || 1;
+        ch.best = Math.max(ch.best, e.score != null ? e.score : -Infinity);
+      }
+      return [...map.values()].sort((a, b) => b.best - a.best);
+    };
+    const channelSection = (ch, renderEntry) => `
+      <section class="res-channel">
+        <h3 class="res-channel-title">${esc(ch.name)}<span class="res-channel-count">${ch.count} 条</span></h3>
+        <div class="res-list">${ch.entries.map(renderEntry).join('')}</div>
+      </section>`;
     const magnetRow = (m, i) => `
         <div class="res-item">
           <div class="res-main">
@@ -689,11 +716,15 @@ async function renderDetail(mediaType, tmdbId) {
             <button class="copy-magnet" data-i="${i}">复制磁力</button>
           </div>
         </div>`;
+    const resEntries = groups
+      ? groups.map(g => ({ source: g.source, count: (g.items || []).length || 1, score: g.displayScore, html: () => groupCard(g) }))
+      : data.items.map(r => ({ source: r.source, count: 1, score: r.qualityScore, html: () => itemRow(r) }));
+    const magnetEntries = magnets.map((m, i) => ({ source: m.source, count: 1, score: m.qualityScore, html: () => magnetRow(m, i) }));
     box.innerHTML = (data.total
-      ? '<div class="res-list">' + (groups ? groups.map(groupCard).join('') : data.items.map(r => itemRow(r)).join('')) + '</div>'
+      ? byChannel(resEntries).map(ch => channelSection(ch, e => e.html())).join('')
       : '<div class="empty">暂时没搜到网盘资源，下面有磁力可以推送离线下载。</div>')
       + (magnets.length
-        ? '<h2 class="section-title">磁力资源</h2><div class="res-list">' + magnets.map(magnetRow).join('') + '</div>'
+        ? '<h2 class="section-title">磁力资源</h2>' + byChannel(magnetEntries).map(ch => channelSection(ch, e => e.html())).join('')
         : '');
     box.querySelectorAll('.offline-btn').forEach(b => b.addEventListener('click', async () => {
       const m = magnets[Number(b.dataset.i)];
