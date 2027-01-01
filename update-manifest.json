@@ -112,18 +112,18 @@
     },
     {
       "name": "public/app.js",
-      "size": 112778,
-      "sha256": "e7022334473c12084a3fceca0eb4b3904865347bf3a7ef8294b741559ad262a3"
+      "size": 114572,
+      "sha256": "28a87ee4fa2c2de31df68ff8849c0d1b3b3f3ff6c550771012bef6b1c232c579"
     },
     {
       "name": "public/style.css",
-      "size": 43430,
-      "sha256": "d73109abc70cd8648e898b05ed1f657d607d77fbac2ca0963c0d6aac01a43503"
+      "size": 43797,
+      "sha256": "07ac42ba8e1bccfdfda525ed4915919a50be0140adc48224c7b3bddb21d0256b"
     },
     {
       "name": "public/index.html",
       "size": 6351,
-      "sha256": "211640204e7480f71553c6a811602e9ca9f47cf4c81398e799a8487f1598eb02"
+      "sha256": "b0aa23ab858aae590d064553f317192b2785ec14cd84574b0ab7e376edeb51da"
     },
     {
       "name": "public/vendor/artplayer.js",
