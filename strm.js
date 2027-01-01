@@ -92,6 +92,39 @@ function playNameOf(relPath, fileName) {
   return base ? base + '.' + extOf(fileName) : fileName;
 }
 
+/**
+ * STRM 根目录内安全路径：词法穿越（../、绝对路径）与符号链接目录逃逸都拒绝。
+ * 返回绝对路径或 null。删除/写入/查找字幕统一走这里。
+ */
+function safeAbs(relPath, rootIn) {
+  const root = path.resolve(rootIn || strmRoot());
+  const rel = String(relPath || '');
+  if (!rel || rel.includes('\0')) return null;
+  const abs = path.resolve(root, rel);
+  if (!(abs === root || abs.startsWith(root + path.sep))) return null;
+  // 已存在的祖先目录若是符号链接指向根外，拒绝（文件本身是链接时 unlink/rename 只动链接本身）
+  let ancestor = path.dirname(abs);
+  while (ancestor !== root && ancestor.startsWith(root + path.sep) && !fs.existsSync(ancestor)) {
+    ancestor = path.dirname(ancestor);
+  }
+  try {
+    const realRoot = fs.existsSync(root) ? fs.realpathSync(root) : root;
+    const realAncestor = fs.existsSync(ancestor) ? fs.realpathSync(ancestor) : ancestor;
+    if (!(realAncestor === realRoot || realAncestor.startsWith(realRoot + path.sep))) return null;
+  } catch { return null; }
+  return abs;
+}
+/** 原子写小文件：临时文件 + rename，不跟随已有符号链接、不留半截文件 */
+function writeFileAtomic(abs, content) {
+  const tmp = abs + '.tmp-' + process.pid + '-' + crypto.randomBytes(4).toString('hex');
+  try {
+    fs.writeFileSync(tmp, content);
+    fs.renameSync(tmp, abs);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch { /* 已不存在 */ }
+    throw e;
+  }
+}
 function isLocalBase(base) { return /\/\/(localhost|127\.0\.0\.1)(:|$)/.test(base || ''); }
 function warnIfLocalBase(base) {
   if (!config.get().publicBaseUrl && isLocalBase(base)) {
@@ -107,37 +140,110 @@ function warnIfLocalBase(base) {
 function generateStrm(title, subscriptionId, actions, origin) {
   const base = (config.get().publicBaseUrl || origin || 'http://127.0.0.1:3200').replace(/\/$/, '');
   warnIfLocalBase(base);
+  const root = path.resolve(strmRoot());
+  const todo = (actions || []).filter(a => a && !a.subtitle);
+  if (!todo.length) return [];
+  const existingAll = db.listAllStrmFiles();
+  const byPath = new Map();
+  for (const row of existingAll) {
+    if (!byPath.has(row.relPath)) byPath.set(row.relPath, []);
+    byPath.get(row.relPath).push(row);
+  }
+  /* 预检阶段：算好全部目标路径并校验冲突/穿越/目录，任何一项不过整批不写 */
+  const taken = new Set();
+  const plan = [];
+  for (const a of todo) {
+    const relDir = String(a.relDir || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!relDir || relDir.split('/').some(seg => seg === '..' || seg === '.')) {
+      throw new Error('STRM 输出路径不合法：' + (a.relDir || ''));
+    }
+    const fileName = strmFileName(title, a);
+    if (!fileName || fileName.includes('/') || fileName.includes('\\')) {
+      throw new Error('STRM 文件名不合法：' + fileName);
+    }
+    let relPath = relDir + '/' + fileName;
+    for (let n = 2; ; n++) {
+      const rows = byPath.get(relPath) || [];
+      const ownRow = rows.find(r => r.titleId === title.id) || null;
+      const otherRow = rows.some(r => r.titleId !== title.id);
+      const abs = safeAbs(relPath, root);
+      if (!abs) throw new Error('STRM 输出路径不在输出目录内：' + relPath);
+      const onDisk = fs.existsSync(abs);
+      const isDirOnDisk = onDisk && fs.statSync(abs).isDirectory();
+      // 同片同路径复用（upsert）；他人记录/无主存量文件/目录一律换名不覆盖
+      if (!taken.has(relPath) && !otherRow && !isDirOnDisk && (!onDisk || ownRow)) {
+        taken.add(relPath);
+        plan.push({ a, relPath, abs, ownRow });
+        break;
+      }
+      relPath = relDir + '/' + fileName.replace(/\.strm$/i, '-' + n + '.strm');
+    }
+  }
+  for (const p of plan) {
+    fs.mkdirSync(path.dirname(p.abs), { recursive: true });
+    if (!safeAbs(p.relPath, root)) throw new Error('STRM 输出路径不在输出目录内：' + p.relPath);
+  }
+  /* 执行阶段：任一写失败整批回滚（删新行/恢复旧行与旧文件内容），不留孤儿 */
+  const journal = [];
   const made = [];
-  const seenPath = new Set();
-  for (const a of actions) {
-    if (a.subtitle) continue;
-    const key = config.get().playKey || playKey();
-    const relPath = uniqueRelPath(a.relDir, strmFileName(title, a), seenPath);
-    const id = db.addStrmFile({
-      titleId: title.id, subscriptionId, fileId: a.fileId, pickcode: a.pickcode || '',
-      fileName: a.toName, relPath, playKey: key, season: a.season, episode: a.episode
-    });
-    const abs = path.join(strmRoot(), relPath);
-    fs.mkdirSync(path.dirname(abs), { recursive: true });
-    fs.writeFileSync(abs, base + playPath(id, playNameOf(relPath, a.toName), key) + '\n');
-    made.push({ id, relPath, fileName: a.toName, season: a.season, episode: a.episode });
+  try {
+    for (const p of plan) {
+      // 同路径复用保留原播放密钥，已发出的 STRM 地址不失效
+      const key = config.get().playKey || (p.ownRow && p.ownRow.playKey) || playKey();
+      const prevContent = fs.existsSync(p.abs) && !fs.statSync(p.abs).isDirectory()
+        ? fs.readFileSync(p.abs) : null;
+      const id = db.addStrmFile({
+        titleId: title.id, subscriptionId, fileId: p.a.fileId, pickcode: p.a.pickcode || '',
+        fileName: p.a.toName, relPath: p.relPath, playKey: key, season: p.a.season, episode: p.a.episode
+      });
+      journal.push({ ...p, id, prevContent });
+      writeFileAtomic(p.abs, base + playPath(id, playNameOf(p.relPath, p.a.toName), key) + '\n');
+      made.push({ id, relPath: p.relPath, fileName: p.a.toName, season: p.a.season, episode: p.a.episode });
+    }
+  } catch (e) {
+    for (const j of journal.reverse()) {
+      try {
+        if (j.prevContent) writeFileAtomic(j.abs, j.prevContent);
+        else fs.unlinkSync(j.abs);
+      } catch { /* 回滚尽力而为 */ }
+      try {
+        if (j.ownRow) {
+          db.addStrmFile({ titleId: title.id, subscriptionId: j.ownRow.subscriptionId,
+            fileId: j.ownRow.fileId, pickcode: j.ownRow.pickcode, fileName: j.ownRow.fileName,
+            relPath: j.relPath, playKey: j.ownRow.playKey, season: j.ownRow.season, episode: j.ownRow.episode });
+        } else db.deleteStrmFile(j.id);
+      } catch { /* 回滚尽力而为 */ }
+    }
+    throw e;
+  }
+  // 存量同片同路径重复行（历史数据）清理到只剩本次 upsert 的一行
+  for (const p of plan) {
+    const rows = (byPath.get(p.relPath) || []).filter(r => r.titleId === title.id);
+    const keepId = made.find(m => m.relPath === p.relPath).id;
+    for (const r of rows) if (r.id !== keepId) db.deleteStrmFile(r.id);
   }
   if (made.length) logger.info('strm', '生成 ' + made.length + ' 个 STRM：《' + title.title + '》', made.map(m => m.relPath));
   return made;
 }
 
-/** 删除指定的旧 STRM 记录；若路径已被新 STRM 复用则保留文件本体 */
+/** 删除指定的旧 STRM 记录；若路径已被新 STRM 复用则保留文件本体；穿越路径只删记录不删文件 */
 function removeStrmRecords(records, keepPaths) {
   const keep = keepPaths || new Set();
   for (const f of records || []) {
-    if (!keep.has(f.relPath)) { try { fs.unlinkSync(path.join(strmRoot(), f.relPath)); } catch { /* 已不存在 */ } }
+    if (!keep.has(f.relPath)) {
+      const abs = safeAbs(f.relPath);
+      if (abs) { try { fs.unlinkSync(abs); } catch { /* 已不存在 */ } }
+      else logger.warn('strm', 'STRM 路径不在输出目录内，已跳过删文件：' + f.relPath);
+    }
     db.deleteStrmFile(f.id);
   }
 }
 
 function removeStrmFiles(titleId) {
   for (const f of db.listStrmFiles(titleId)) {
-    try { fs.unlinkSync(path.join(strmRoot(), f.relPath)); } catch { /* 已不存在 */ }
+    const abs = safeAbs(f.relPath);
+    if (abs) { try { fs.unlinkSync(abs); } catch { /* 已不存在 */ } }
+    else logger.warn('strm', 'STRM 路径不在输出目录内，已跳过删文件：' + f.relPath);
   }
   db.deleteStrmFiles(titleId);
 }
@@ -175,8 +281,8 @@ function removeLocalFilesForRecords(records, keepRecords) {
   const deleted = [], missing = [], failed = [];
   const dirs = new Set();
   for (const rel of targets) {
-    const abs = path.resolve(root, rel);
-    if (!(abs.startsWith(root + path.sep))) { failed.push({ path: rel, error: '路径不在 STRM 目录内' }); continue; }
+    const abs = safeAbs(rel, root);
+    if (!abs || abs === root) { failed.push({ path: rel, error: '路径不在 STRM 目录内' }); continue; }
     dirs.add(path.dirname(abs));
     try { fs.unlinkSync(abs); deleted.push(rel); }
     catch (e) {
@@ -195,22 +301,37 @@ function removeLocalFilesForRecords(records, keepRecords) {
   return { deleted, missing, failed };
 }
 
-const SUBTITLE_EXTS = ['srt', 'ass', 'vtt'];
-/** STRM 同目录全部同名字幕（base.chs.srt / base.cht.ass 等）；路径穿越防护：结果必须在 STRM 根目录内 */
+const SUBTITLE_EXTS = ['srt', 'ass', 'ssa', 'vtt'];
+/* 同名字幕后缀白名单（与 subtitle.js isSameNameSubtitle 同规则）：
+ * base.chs.srt / base.zh-cn.ssa / base.default.srt 算同名，base.backup.srt 不算 */
+const SUB_SUFFIX_TOKENS = new Set(['chs', 'cht', 'zh', 'cn', 'tw', 'hk', 'hans', 'hant', 'chi', 'zho',
+  'eng', 'en', 'gb', 'big5', 'bilingual', 'default', 'forced', 'sdh', 'cc', '简体', '繁体', '简中', '繁中', '中文', '双语']);
+function isSameNameSubtitle(fileName, baseName) {
+  const name = String(fileName || '');
+  if (!name.startsWith(baseName + '.')) return false;
+  const ext = path.extname(name).slice(1).toLowerCase();
+  if (!SUBTITLE_EXTS.includes(ext)) return false;
+  const middle = name.slice(baseName.length + 1, name.length - ext.length - 1);
+  if (!middle) return true;
+  return middle.toLowerCase().split(/[.\-_]/).filter(Boolean)
+    .every(t => SUB_SUFFIX_TOKENS.has(t));
+}
+/** STRM 同目录全部同名字幕（base.chs.srt / base.cht.ass 等）；路径穿越防护统一走 safeAbs */
 function findSubtitleFiles(relPath) {
   const root = path.resolve(strmRoot());
-  const abs = path.resolve(root, String(relPath || ''));
-  if (!(abs === root || abs.startsWith(root + path.sep))) return [];
+  const abs = safeAbs(relPath, root);
+  if (!abs || abs === root) return [];
   const dir = path.dirname(abs);
   const base = path.basename(abs).replace(/\.strm$/i, '');
   let names;
   try { names = fs.readdirSync(dir); } catch { return []; }
   return names
-    .filter(n => n.startsWith(base + '.') && SUBTITLE_EXTS.includes(path.extname(n).slice(1).toLowerCase()))
+    .filter(n => isSameNameSubtitle(n, base))
     .sort((a, b) => SUBTITLE_EXTS.indexOf(path.extname(a).slice(1).toLowerCase()) - SUBTITLE_EXTS.indexOf(path.extname(b).slice(1).toLowerCase()) || a.localeCompare(b))
     .map(hit => {
-      const subAbs = path.resolve(dir, hit);
-      if (!subAbs.startsWith(root + path.sep)) return null;
+      const rel = path.relative(root, path.join(dir, hit)).split(path.sep).join('/');
+      const subAbs = safeAbs(rel, root);
+      if (!subAbs) return null;
       return { abs: subAbs, name: hit, ext: path.extname(hit).slice(1).toLowerCase() };
     }).filter(Boolean);
 }
@@ -228,46 +349,87 @@ function publicStrmFile(f) {
   };
 }
 
-/** 按当前对外地址批量重写全部存量 .strm，并按画质命名重命名（字幕/NFO 同步改名）；返回 {total, ok, failed, renamed, base} */
+/** 按当前对外地址批量重写全部存量 .strm，并按画质命名重命名（字幕/NFO 同步改名）；
+ * 目标冲突预检：不覆盖已有文件（他人记录/无主文件/同名 NFO 字幕占位时自动换名）；
+ * 单个失败回滚其改名并继续其余。返回 {total, ok, failed, renamed, base} */
 function rewriteAllStrm(origin) {
   const base = (config.get().publicBaseUrl || origin || 'http://127.0.0.1:3200').replace(/\/$/, '');
   warnIfLocalBase(base);
   const root = path.resolve(strmRoot());
   const files = db.listAllStrmFiles();
-  const taken = new Set();
-  let ok = 0, failed = 0, renamed = 0;
+  const dbPaths = new Set(files.map(f => f.relPath));
+  const assigned = new Set();
+  /* 预检：为每条记录定好目标路径，冲突换序号，绝不覆盖已有文件 */
+  const plan = [];
   for (const f of files) {
+    const oldAbs = safeAbs(f.relPath, root);
+    if (!oldAbs || oldAbs === root) { plan.push({ f, error: '路径不在 STRM 目录内' }); continue; }
+    const relDir = String(f.relPath).split('/').slice(0, -1).join('/');
+    const title = db.getTitle ? db.getTitle(f.titleId) : null;
+    const wanted = strmFileName(title || { title: String(f.fileName || '').replace(/\.[^.]+$/, '') },
+      { fromName: f.fileName, toName: f.fileName, season: f.season, episode: f.episode });
+    const ownSidecars = [String(f.relPath).replace(/\.strm$/i, '.nfo'),
+      ...findSubtitleFiles(f.relPath).map(sub => relDir + '/' + sub.name)];
+    let relPath = relDir ? relDir + '/' + wanted : wanted;
+    for (let n = 2; ; n++) {
+      const abs = safeAbs(relPath, root);
+      const newBase = relPath.replace(/\.strm$/i, '');
+      const oldBase = String(f.relPath).replace(/\.strm$/i, '');
+      const sidecarConflict = ownSidecars.some(side => {
+        const targetRel = newBase + side.slice(oldBase.length);
+        if (targetRel === side) return false;
+        const targetAbs = safeAbs(targetRel, root);
+        return !targetAbs || fs.existsSync(targetAbs);
+      });
+      const conflict = !abs || assigned.has(relPath) || sidecarConflict
+        || (relPath !== f.relPath && (dbPaths.has(relPath) || fs.existsSync(abs)));
+      if (!conflict) break;
+      relPath = (relDir ? relDir + '/' : '') + wanted.replace(/\.strm$/i, '-' + n + '.strm');
+    }
+    assigned.add(relPath);
+    plan.push({ f, oldAbs, relPath, abs: safeAbs(relPath, root), ownSidecars });
+  }
+  let ok = 0, failed = 0, renamed = 0;
+  for (const p of plan) {
+    const f = p.f;
+    if (p.error) {
+      failed++;
+      logger.warn('strm', '重写 STRM 失败（' + f.relPath + '）：' + p.error);
+      continue;
+    }
+    const moved = []; // [fromAbs, toAbs]，失败回滚
     try {
-      const oldAbs = path.resolve(root, String(f.relPath || ''));
-      if (!oldAbs.startsWith(root + path.sep)) throw new Error('路径不在 STRM 目录内');
-      const relDir = String(f.relPath).split('/').slice(0, -1).join('/');
-      const title = db.getTitle ? db.getTitle(f.titleId) : null;
-      const wanted = strmFileName(title || { title: String(f.fileName || '').replace(/\.[^.]+$/, '') },
-        { fromName: f.fileName, toName: f.fileName, season: f.season, episode: f.episode });
-      const relPath = uniqueRelPath(relDir, wanted, taken);
-      const abs = path.resolve(root, relPath);
-      fs.mkdirSync(path.dirname(abs), { recursive: true });
-      if (relPath !== f.relPath) {
-        // 同名 .nfo 与字幕先改名，再改 .strm 本体，最后更新数据库
-        const oldBase = f.relPath.replace(/\.strm$/i, '');
-        const newBase = relPath.replace(/\.strm$/i, '');
-        const sidecars = [oldBase + '.nfo',
-          ...findSubtitleFiles(f.relPath).map(sub => relDir + '/' + sub.name)];
-        for (const side of sidecars) {
-          const sideAbs = path.resolve(root, side);
-          if (!fs.existsSync(sideAbs)) continue;
-          const target = path.resolve(root, newBase + side.slice(oldBase.length));
-          if (!fs.existsSync(target)) fs.renameSync(sideAbs, target);
+      fs.mkdirSync(path.dirname(p.abs), { recursive: true });
+      if (!safeAbs(p.relPath, root)) throw new Error('路径不在 STRM 目录内');
+      if (p.relPath !== f.relPath) {
+        const oldBase = String(f.relPath).replace(/\.strm$/i, '');
+        const newBase = p.relPath.replace(/\.strm$/i, '');
+        for (const side of p.ownSidecars) {
+          const sideAbs = safeAbs(side, root);
+          if (!sideAbs || !fs.existsSync(sideAbs)) continue;
+          const targetAbs = safeAbs(newBase + side.slice(oldBase.length), root);
+          if (!targetAbs) throw new Error('附属文件路径不在 STRM 目录内');
+          if (fs.existsSync(targetAbs)) throw new Error('附属文件目标已存在，未覆盖：' + targetAbs);
+          fs.renameSync(sideAbs, targetAbs);
+          moved.push([sideAbs, targetAbs]);
         }
-        if (fs.existsSync(oldAbs)) fs.renameSync(oldAbs, abs);
-        db.updateStrmRelPath(f.id, relPath);
-        renamed++;
+        if (fs.existsSync(p.oldAbs)) {
+          if (fs.existsSync(p.abs)) throw new Error('目标 STRM 已存在，未覆盖：' + p.relPath);
+          fs.renameSync(p.oldAbs, p.abs);
+          moved.push([p.oldAbs, p.abs]);
+        }
+        db.updateStrmRelPath(f.id, p.relPath);
       }
       const key = f.playKey || config.get().playKey || '';
-      fs.writeFileSync(abs, base + playPath(f.id, playNameOf(relPath, f.fileName), key) + '\n');
+      writeFileAtomic(p.abs, base + playPath(f.id, playNameOf(p.relPath, f.fileName), key) + '\n');
+      if (p.relPath !== f.relPath) renamed++;
       ok++;
     } catch (e) {
       failed++;
+      for (const [from, to] of moved.reverse()) {
+        try { if (fs.existsSync(to) && !fs.existsSync(from)) fs.renameSync(to, from); } catch { /* 尽力回滚 */ }
+      }
+      try { db.updateStrmRelPath(f.id, f.relPath); } catch { /* 尽力回滚 */ }
       logger.warn('strm', '重写 STRM 失败（' + f.relPath + '）：' + e.message);
     }
   }
@@ -275,4 +437,4 @@ function rewriteAllStrm(origin) {
   return { total: files.length, ok, failed, renamed, base };
 }
 
-module.exports = { assertWritable, generateStrm, removeStrmFiles, removeStrmRecords, removeLocalFilesForRecords, STRM_ROOT, strmRoot, playKey, findSubtitleFile, findSubtitleFiles, publicStrmFile, extOf, playPath, parsePlaySegment, rewriteAllStrm, strmFileName, qualityTags };
+module.exports = { assertWritable, generateStrm, removeStrmFiles, removeStrmRecords, removeLocalFilesForRecords, STRM_ROOT, strmRoot, playKey, findSubtitleFile, findSubtitleFiles, publicStrmFile, extOf, playPath, parsePlaySegment, rewriteAllStrm, strmFileName, qualityTags, safeAbs, isSameNameSubtitle };
