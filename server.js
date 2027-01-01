@@ -25,6 +25,7 @@ const manualOrganize = require('./manual-organize');
 const strmLib = require('./strm');
 const collector = require('./collector');
 const plugins = require('./plugin');
+const { APP_VERSION } = require('./version');
 const playProxy = require('./play-proxy');
 const { proxyFetch, parseProxy, resolveProxy, testProxy } = require('./proxy-fetch');
 
@@ -308,7 +309,7 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/me') return sendJson(res, 200, { authed });
     if (pathname === '/api/site') {
       const c = config.get();
-      return sendJson(res, 200, { siteName: c.siteName || '115影库', homeSections: c.homeSections });
+      return sendJson(res, 200, { siteName: c.siteName || '115影库', homeSections: c.homeSections, appVersion: APP_VERSION });
     }
     if (pathname === '/api/login' && req.method === 'POST') {
       const ip = req.socket.remoteAddress || '';
@@ -428,7 +429,7 @@ const server = http.createServer(async (req, res) => {
 
     /* 插件中心：列表/启停/配置/卸载/zip 与 URL 安装（全部后台登录） */
     if (pathname === '/api/plugins' && req.method === 'GET') {
-      return sendJson(res, 200, { list: plugins.list(), apiVersion: plugins.API_VERSION });
+      return sendJson(res, 200, { list: plugins.list(), apiVersion: plugins.API_VERSION, appVersion: APP_VERSION });
     }
     if (pathname === '/api/plugins/doc' && req.method === 'GET') {
       // 开发文档单一来源：直接读项目 PLUGIN.md，前端渲染，随一键更新同步
@@ -670,7 +671,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, accounts: config.masked().pan115Accounts });
     }
     if (pathname === '/api/settings' && req.method === 'GET') {
-      return sendJson(res, 200, { settings: config.masked() });
+      return sendJson(res, 200, { settings: config.masked(), appVersion: APP_VERSION });
     }
     if (pathname === '/api/settings/reset' && req.method === 'POST') {
       config.resetDefaults();
@@ -915,7 +916,7 @@ if (require.main === module) {
     server.listen(port, process.env.HOST || '127.0.0.1', () => {
       server.removeListener('error', onError);
     console.log('115影库 listening on http://127.0.0.1:' + port);
-    logger.info('system', '115影库已启动，监听 http://127.0.0.1:' + port
+    logger.info('system', '115影库 v' + APP_VERSION + ' 已启动，监听 http://127.0.0.1:' + port
       + '（日志级别 ' + config.get().log.level + '，保留 ' + config.get().log.retentionDays + ' 天）');
     try {
       const resumed = pipeline.resumeOnStartup(config.get().publicBaseUrl || ('http://127.0.0.1:' + port));
