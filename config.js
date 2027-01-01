@@ -56,6 +56,8 @@ const DEFAULTS = {
   tmdbRegion: '',
   tmdbImageBase: 'https://image.tmdb.org/t/p',
   tmdbTimeoutSec: 15,
+  // 资源采集库：每天自动采集 TMDB 最新榜单入库
+  catalog: { enabled: true, hour: 4, pages: 2 }, // hour=每天几点采集（0-23），pages=每榜单采几页
   // 资源搜索
   tgChannels: [], // [{name, enabled}]
   pansouChannels: ['tgsearchers7'],
@@ -188,6 +190,13 @@ function mergeDefaults(raw) {
   const merged = {
     ...d, ...raw,
     homeSections: { ...d.homeSections, ...(raw.homeSections || {}) },
+    catalog: (() => {
+      const c = { ...d.catalog, ...(raw.catalog || {}) };
+      c.enabled = c.enabled !== false;
+      c.hour = Math.min(23, Math.max(0, Math.floor(Number(c.hour)) || 0));
+      c.pages = Math.min(5, Math.max(1, Math.floor(Number(c.pages)) || 2));
+      return c;
+    })(),
     dirs: { ...d.dirs, ...(raw.dirs || {}) },
     dirCids: sanitizeCids(raw.dirCids),
     categoryCids: sanitizeCids(raw.categoryCids),
@@ -352,6 +361,11 @@ function validatePatch(p) {
   if (p.tmdbLanguage !== undefined && !/^[a-z]{2}(-[A-Z]{2})?$/.test(p.tmdbLanguage)) return 'TMDB 语言格式如 zh-CN / en-US';
   if (p.tmdbRegion !== undefined && p.tmdbRegion && !/^[A-Z]{2}$/.test(p.tmdbRegion)) return 'TMDB 地区格式如 CN / US（两位大写）';
   if (p.tmdbTimeoutSec !== undefined && !numIn(p.tmdbTimeoutSec, 3, 120)) return 'TMDB 请求超时需在 3–120 秒';
+  if (p.catalog) {
+    if (p.catalog.enabled !== undefined && typeof p.catalog.enabled !== 'boolean') return '自动采集开关必须是布尔值';
+    if (p.catalog.hour !== undefined && !numIn(p.catalog.hour, 0, 23)) return '采集时间需在 0–23 点';
+    if (p.catalog.pages !== undefined && !numIn(p.catalog.pages, 1, 5)) return '每榜单采集页数需在 1–5';
+  }
   if (p.searchTimeoutSec !== undefined && !numIn(p.searchTimeoutSec, 3, 120)) return '搜索超时需在 3–120 秒';
   if (p.searchMinSizeMB !== undefined && !numIn(p.searchMinSizeMB, 0, 102400)) return '最小体积过滤需在 0–102400 MB';
   if (p.searchPerSourceLimit !== undefined && !numIn(p.searchPerSourceLimit, 1, 200)) return '每源结果上限需在 1–200';
@@ -531,6 +545,7 @@ function masked() {
     tmdbAuthMode: c.tmdbAuthMode, tmdbApiBase: c.tmdbApiBase,
     tmdbLanguage: c.tmdbLanguage, tmdbRegion: c.tmdbRegion,
     tmdbImageBase: c.tmdbImageBase, tmdbTimeoutSec: c.tmdbTimeoutSec,
+    catalog: c.catalog,
     tgChannels: c.tgChannels,
     pansouChannels: c.pansouChannels, pansouEnabled: c.pansouEnabled, pansouApiUrl: c.pansouApiUrl,
     searchTimeoutSec: c.searchTimeoutSec, searchQualityPreference: c.searchQualityPreference,
