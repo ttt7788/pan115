@@ -37,6 +37,7 @@ plugins/
   "homepage": "https://example.com/my-search",
   "entry": "index.js",
   "apiVersion": 1,
+  "minAppVersion": "1.0.0",
   "permissions": ["resource", "network", "config"],
   "config": [
     { "key": "siteUrl", "label": "站点地址", "type": "text", "default": "https://example.com" },
@@ -52,6 +53,7 @@ plugins/
 | `name` / `version` / `author` / `description` | 插件中心展示用 |
 | `entry` | 入口 JS，默认 `index.js`，不能跳出插件目录 |
 | `apiVersion` | 接口版本，当前为 `1`，不匹配拒绝加载 |
+| `minAppVersion` | 要求的最低主程序版本（如工具插件 `action`/`pan115` 权限需 `1.1.0`）。主程序版本不足时，安装/启用会被拦截并提示先一键更新主程序（日志页同步记录）；在线插件索引条目也可声明同名字段，下载前先检查。当前主程序版本见设置 → 基本 |
 | `permissions` | 权限声明：`resource` 注册搜索源、`action` 注册工具动作、`pan115` 访问本站已登录的 115 网盘账号、`network` 用 `ctx.fetch` 请求外部站点、`config` 读写插件配置。未声明的能力调用时会抛错，插件中心卡片会展示权限标签 |
 | `config` | 配置 schema，插件中心按它生成配置表单；`type` 可为 `text`/`textarea`（多行文本）/`password`/`number`/`boolean`/`select`（select 需带 `options` 数组），`password` 回显脱敏、留空不修改 |
 
