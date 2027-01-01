@@ -1,6 +1,6 @@
-# 115影库资源搜索插件开发说明
+# 115影库插件开发说明
 
-插件只做一件事：**给本站补充资源搜索来源**。用户在详情页搜资源、或订阅自动
+插件分两类：**资源搜索插件**给本站补充资源搜索来源；**工具插件**在设置弹窗里提供动作按钮（如「115 回收站清空」）。用户在详情页搜资源、或订阅自动
 查找资源时，系统并发调用全部已启用插件的搜索源（与盘搜同时跑；TG 频道搜索本身就是官方插件），
 返回的 115 分享链接与磁力会合并去重、按画质打分、剧集单集合并分组；
 115 资源入库参与订阅自动转存，磁力单独展示可推送 115 离线下载。
@@ -52,7 +52,7 @@ plugins/
 | `name` / `version` / `author` / `description` | 插件中心展示用 |
 | `entry` | 入口 JS，默认 `index.js`，不能跳出插件目录 |
 | `apiVersion` | 接口版本，当前为 `1`，不匹配拒绝加载 |
-| `permissions` | 权限声明：`resource` 注册搜索源（必填）、`network` 用 `ctx.fetch` 请求外部站点、`config` 读写插件配置。未声明的能力调用时会抛错 |
+| `permissions` | 权限声明：`resource` 注册搜索源、`action` 注册工具动作、`pan115` 访问本站已登录的 115 网盘账号、`network` 用 `ctx.fetch` 请求外部站点、`config` 读写插件配置。未声明的能力调用时会抛错，插件中心卡片会展示权限标签 |
 | `config` | 配置 schema，插件中心按它生成配置表单；`type` 可为 `text`/`textarea`（多行文本）/`password`/`number`/`boolean`/`select`（select 需带 `options` 数组），`password` 回显脱敏、留空不修改 |
 
 ## 搜索接口
@@ -108,10 +108,43 @@ plugins/
 | `ctx.config.get(key)` / `get()` | 读插件配置（权限 `config`），未保存时返回 schema 的 `default` |
 | `ctx.config.set(key, value)` | 写插件配置，存数据库，重启保留 |
 | `ctx.log.info/warn/error(msg)` | 写后台日志（模块「插件」），凭据自动打码 |
+| `ctx.registerAction(nameOrOpts, fn)` | 注册工具动作（权限 `action`），见下 |
+| `ctx.pan115` | 访问本站已登录的 115 账号（权限 `pan115`），见下 |
 | `ctx.plugin` | `{ id, name, version, dir }` |
 | `ctx.apiVersion` | 当前接口版本 `1` |
 
-## 完整示例
+## 工具插件（动作按钮）
+
+工具插件在 `activate` 里用 `ctx.registerAction` 注册动作，插件设置弹窗会显示按钮，
+点击执行并回显结果。适合回收站清理这类手动触发的操作。
+
+```js
+ctx.registerAction({
+  id: 'clear',                 // 动作 id（不含空格/斜杠）
+  label: '清空回收站',          // 按钮文字
+  description: '彻底删除，不可恢复',
+  confirm: '确定要清空吗？',    // 可选：true 或确认文案，前端二次确认
+  danger: true                 // 可选：红色按钮
+}, async (params) => {
+  // 返回字符串或 { message }，前端回显；抛错显示错误信息
+  return { message: '执行完成' };
+});
+// 也可以简写：ctx.registerAction('查看回收站', async () => '共 12 条');
+```
+
+### ctx.pan115（权限 `pan115`）
+
+复用本站已登录的 115 账号（多端任意在线端，失效自动换端），插件不用再填 Cookie。
+只暴露受限方法：
+
+| 方法 | 说明 |
+|---|---|
+| `ctx.pan115.listDir(cid)` | 列目录，返回 `{ count, list: [{ id, name, isDir, size }] }` |
+| `ctx.pan115.recycleList({ offset, limit })` | 回收站列表一页，返回 `{ count, list: [{ id, name, size, isDir, parentId, parentName, deletedAt }] }` |
+| `ctx.pan115.recycleListAll(maxItems)` | 拉全部回收站条目（分页，有界） |
+| `ctx.pan115.recycleClean(ids, password)` | 彻底删除回收站条目：`ids` 为回收站条目 id 数组，只删这些；传空数组 = 清空全部。`password` 是 115 安全密钥（6 位数字，已关闭安全密钥校验的账号可留空）。**不可恢复**，动作务必带 `confirm` 二次确认 |
+
+## 完整示例（资源搜索插件）
 
 ```js
 'use strict';
@@ -140,6 +173,6 @@ module.exports = { activate };
 ## 注意
 
 - 搜索函数抛错或超时只记日志，不影响盘搜/其他插件的结果。
-- 不要在搜索函数里做转存、整理等写操作，插件只负责找资源，
-  转存与订阅流程由本站统一处理。
+- 不要在搜索函数里做转存、整理等写操作，搜索插件只负责找资源，
+  转存与订阅流程由本站统一处理；写操作放工具动作里，并带二次确认。
 - 启用/禁用/升级插件不需要重启服务；卸载会删除插件文件夹与它的配置。
