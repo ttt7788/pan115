@@ -1,9 +1,38 @@
 {
+  "version": "1.3.0",
+  "changelog": [
+    {
+      "version": "1.3.0",
+      "items": [
+        "设置新增独立「更新」页：显示当前版本、最新版本与更新内容，可先检查更新再一键更新",
+        "更新清单带版本号与更新日志，检查更新只比对版本、不下载文件",
+        "插件版本不足提示改为跳转更新页"
+      ]
+    },
+    {
+      "version": "1.2.0",
+      "items": [
+        "插件定时任务支持，回收站清空插件可定时执行"
+      ]
+    },
+    {
+      "version": "1.1.0",
+      "items": [
+        "工具类插件与主程序版本检查"
+      ]
+    },
+    {
+      "version": "1.0.0",
+      "items": [
+        "115影库首个正式版本"
+      ]
+    }
+  ],
   "files": [
     {
       "name": "server.js",
-      "size": 50545,
-      "sha256": "dba44287e705ea756b4d3fbc39ee6ccfcdc32ef385788e1f33726955940d391b"
+      "size": 50867,
+      "sha256": "381ac74a1bd72fc2dd23cb810c69405a36de6a0e4b1e59f23cf44cf8c868b553"
     },
     {
       "name": "config.js",
@@ -66,6 +95,11 @@
       "sha256": "14935613785ad8b84e33aa908fb3364b84a8d49fd970c21c5663e0dee8c1216b"
     },
     {
+      "name": "CHANGELOG.md",
+      "size": 454,
+      "sha256": "1dd8b9fa8e4b4da34568bab3f4f5435d8bf78bca0cd87ea56003d4061e5dd6f4"
+    },
+    {
       "name": "play-proxy.js",
       "size": 3200,
       "sha256": "755124794b3bed4434e34079d3201a1e6625e1b414830d0b4c70bba8c8f94783"
@@ -112,13 +146,13 @@
     },
     {
       "name": "update.js",
-      "size": 15614,
-      "sha256": "b4d4acd4050bbc8a9242327e31d95cffcc105ff46993a7e29b850357e82d353f"
+      "size": 19084,
+      "sha256": "81b578475b63c29a803b948fe12cda0ac0b896780665e38c591ac8c5c555192a"
     },
     {
       "name": "version.js",
       "size": 387,
-      "sha256": "0edf2120543f49f4f09025b023107cec2f488fc4b1990c4a088dbee3477fd569"
+      "sha256": "37901e1f41bf31d31131bde5695e1b2d4249689dbe2149cc4a2512933214c870"
     },
     {
       "name": "PLUGIN.md",
@@ -127,18 +161,18 @@
     },
     {
       "name": "public/app.js",
-      "size": 136875,
-      "sha256": "0dd66d75407198fe5ca6413e8d753dcd5595aff233c89d764ec009d62dc4d609"
+      "size": 138916,
+      "sha256": "088c6f560567f42f8f65589e71a0ced3a0df36399afb6d9431e28544aa1951bb"
     },
     {
       "name": "public/style.css",
-      "size": 51223,
-      "sha256": "af24b7d92fa558f7449d46ce82edabc57e4c93caa297ae767ed77ef0166e0986"
+      "size": 51389,
+      "sha256": "1a6f3ac0693b57454ba63abe4eccf433495397f2ef8688dcf1433b702d7e27d8"
     },
     {
       "name": "public/index.html",
       "size": 6676,
-      "sha256": "ba8631ed18d39a9101fa13fb20fd10126eca47c320748ec61a5ac9556249c40a"
+      "sha256": "9f68b9756c4b92f68885bb38d24ec5817b87e4311074c69653509b0bcb672b92"
     },
     {
       "name": "public/vendor/artplayer.js",
