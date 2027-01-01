@@ -5,6 +5,8 @@
  * - 查看回收站：数量/总大小，指定文件夹时同时报匹配数量。
  * - 清空回收站：留空指定文件夹 = 全部清空；填文件夹名/cid = 只彻底删除匹配条目。
  *   需要 115 安全密钥（6 位数字），在插件设置里填（脱敏保存）。
+ * - 定时清空：设置里开启并填每天执行时间，主程序统一调度（ctx.scheduleDaily），
+ *   指定文件夹与安全密钥复用同一配置；结果写日志，失败当天只试一次。
  * 接口：GET webapi.115.com/rb（aid=7）列表；POST /rb/secret_del（tid + password）彻底删除，
  * 不传 tid 即清空全部。参考 p115client recyclebin_list / recyclebin_clean。
  */
@@ -79,34 +81,60 @@ function activate(ctx) {
     return { message: lines.join('\n'), count, matched: matched.length, size: all.size };
   });
 
-  ctx.registerAction({
-    id: 'clear', label: '清空回收站', danger: true,
-    description: '彻底删除回收站条目（指定文件夹时只删匹配条目），不可恢复',
-    confirm: '确定要彻底清空回收站吗？删除后不可恢复。\n\n如果设置了指定文件夹，只清该文件夹相关条目；留空则清空全部回收站。'
-  }, async () => {
+  /** 清空回收站（手动动作与定时任务共用）：prefix 进日志区分来源 */
+  async function clearRecycle(prefix) {
     const folder = folderOf();
     const password = passwordOf();
     const { count, list, matched } = await loadMatched();
     if (!count || !list.length) {
-      ctx.log.info('清空回收站：回收站已经是空的');
-      return { message: '回收站已经是空的，不用清理。', deleted: 0 };
+      ctx.log.info(prefix + '回收站已经是空的');
+      return { message: '回收站已经是空的，不用清理。', deleted: 0, size: 0 };
     }
     if (folder && !matched.length) {
-      ctx.log.info('清空回收站：指定文件夹「' + folder + '」在回收站中没有匹配条目，未删除任何内容');
-      return { message: '指定文件夹「' + folder + '」在回收站中没有匹配条目，未删除任何内容。回收站共 ' + count + ' 条。', deleted: 0 };
+      ctx.log.info(prefix + '指定文件夹「' + folder + '」在回收站中没有匹配条目，未删除任何内容');
+      return { message: '指定文件夹「' + folder + '」在回收站中没有匹配条目，未删除任何内容。回收站共 ' + count + ' 条。', deleted: 0, size: 0 };
     }
     const target = folder ? matched : list;
     const sum = summarize(target);
     // 指定文件夹：按 tid 逐批彻底删除匹配条目；留空：不传 tid 一次清空全部
     const r = await ctx.pan115.recycleClean(folder ? target.map(x => x.id) : [], password);
     const scope = folder ? '指定文件夹「' + folder + '」的 ' + sum.count + ' 条' : '全部 ' + count + ' 条';
-    ctx.log.info('清空回收站完成：彻底删除' + scope + '，释放 ' + formatSize(sum.size));
+    const deleted = folder ? sum.count : count;
+    ctx.log.info(prefix + '完成：彻底删除' + scope + '，释放 ' + formatSize(sum.size));
     return {
       message: '已彻底删除' + scope + '，释放 ' + formatSize(sum.size) + '。删除后不可恢复。',
-      deleted: folder ? sum.count : count,
+      deleted,
       size: sum.size,
       cleared: r.cleared
     };
+  }
+
+  ctx.registerAction({
+    id: 'clear', label: '清空回收站', danger: true,
+    description: '彻底删除回收站条目（指定文件夹时只删匹配条目），不可恢复',
+    confirm: '确定要彻底清空回收站吗？删除后不可恢复。\n\n如果设置了指定文件夹，只清该文件夹相关条目；留空则清空全部回收站。'
+  }, async () => clearRecycle('清空回收站：'));
+
+  // 定时清空：主程序统一调度，每天到设定时间执行；开关/时间每次检查读最新配置，
+  // 指定文件夹与安全密钥复用上面的配置。失败（含密码错误）由调度器保证当天只试一次。
+  ctx.scheduleDaily({
+    id: 'daily-clear',
+    label: '定时清空回收站',
+    enabled: () => {
+      const v = ctx.config.get('scheduleEnabled');
+      return v === true || v === 'true' || v === 1;
+    },
+    time: () => String(ctx.config.get('scheduleTime') || '04:30').trim() || '04:30'
+  }, async () => {
+    ctx.log.info('定时清空回收站：开始（指定文件夹「' + (folderOf() || '全部') + '」）');
+    try {
+      const r = await clearRecycle('定时清空回收站：');
+      ctx.log.info('定时清空回收站：结束，删除 ' + (r.deleted || 0) + ' 条，释放 ' + formatSize(r.size || 0));
+      return r;
+    } catch (e) {
+      ctx.log.error('定时清空回收站：失败（当天不再重试）：' + e.message);
+      throw e;
+    }
   });
 }
 
