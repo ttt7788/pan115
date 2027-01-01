@@ -253,7 +253,27 @@ return String(s || '').toLowerCase().replace(/[\s·・:：\-—_.,，。!！?？
 * 只保留文本与片名相关的消息，避免频道搜索的噪音。
 */
 function sizeToMB(text) { return quality.sizeToMB(text); }
-async function searchResources(title, year) {
+/** 插件资源源条目规范化：只收 115 链接与磁力，补齐画质打分字段 */
+function pluginResource(x) {
+  const url = String((x && x.url) || '').trim();
+  const c = classifyUrl(url);
+  if (!c || (c.panType !== '115' && c.panType !== 'magnet')) return null;
+  const name = String(x.name || magnetName(url) || url).slice(0, 200);
+  const sizeText = String(x.sizeText || sizeOf(name) || '');
+  const q = qualityOf(name, sizeText);
+  return {
+    panType: c.panType,
+    url: c.panType === 'magnet' ? url : url.split('#')[0],
+    shareCode: c.panType === 'magnet' ? magnetHash(url) : c.shareCode,
+    receiveCode: c.panType === 'magnet' ? '' : String(x.receiveCode || extractReceiveCode(url, name) || ''),
+    name, sizeText,
+    quality: q.quality, score: q.score, displayScore: q.displayScore,
+    grade: q.grade, tags: q.tags, summary: q.summary, cam: q.cam,
+    source: x.source || '插件'
+  };
+}
+
+async function searchResources(title, year, meta) {
 const cfg = config.get();
 const keyword = title;
 const tgNames = (cfg.tgChannels || []).filter(c => c && c.enabled !== false).map(c => c.name || c);
@@ -270,6 +290,13 @@ out.push(...resourcesFromMessage(msg, 'TG·' + ch));
 return out;
 });
 jobs.push(fetchPansou(keyword));
+// 插件资源源（插件中心启用后参与搜索，失败隔离在 plugin.js 内）
+jobs.push(require('./plugin').searchPluginResources({
+  title, keyword: title, year: year || null,
+  mediaType: (meta && meta.mediaType) || '', tmdbId: (meta && meta.tmdbId) || null,
+  titleId: (meta && meta.titleId) || '',
+  season: (meta && meta.season) || null, episode: (meta && meta.episode) || null
+}).then(list => list.map(pluginResource).filter(Boolean)));
 logger.info('search', '搜索 115 资源：《' + title + '》频道 ' + channels.length + ' 个' + (cfg.pansouApiUrl ? ' + PanSou API' : ''));
 const settled = await Promise.allSettled(jobs);
 settled.forEach((r, i) => {
@@ -296,5 +323,5 @@ return { resources: result, magnets };
 
 module.exports = {
 parseChannelHtml, classifyUrl, extractReceiveCode, qualityOf, sizeOf,
-resourcesFromMessage, dedupeAndSort, only115, searchResources, sizeToMB, magnetHash, magnetName, isMagnet, PAN_LABEL, PAN_PRIORITY, fetchChannelSearch, TG_CHANNEL_TIMEOUT_MS
+resourcesFromMessage, dedupeAndSort, only115, searchResources, pluginResource, sizeToMB, magnetHash, magnetName, isMagnet, PAN_LABEL, PAN_PRIORITY, fetchChannelSearch, TG_CHANNEL_TIMEOUT_MS
 };
