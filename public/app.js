@@ -480,7 +480,7 @@ async function renderCatalog() {
       yearSel.innerHTML = '<option value="">全部年份</option>'
         + (data.years || []).map(y => `<option value="${y}" ${String(st.year) === String(y) ? 'selected' : ''}>${y}</option>`).join('');
       if (countrySel) countrySel.innerHTML = '<option value="">全部国家</option>'
-        + (data.countries || []).map(c => `<option value="${esc(c.code)}" ${st.country === c.code ? 'selected' : ''}>${esc(c.name)}（${c.count}）</option>`).join('');
+        + (data.countries || []).map(c => `<option value="${esc(c.code)}" ${st.country === c.code ? 'selected' : ''}>${esc(c.name)}${c.count ? '（' + c.count + '）' : ''}</option>`).join('');
     }
     const s = data.status || {};
     const stats = s.stats || {};
