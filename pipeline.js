@@ -21,6 +21,58 @@ const running = new Set();
 const rerunQueue = new Map(); // titleId -> {origin, opts} 运行中再次触发时排队，结束后重跑一次
 const retryTimers = new Map(); // titleId -> 定时器（临时失败重试 / 无资源定时再找共用，同一订阅只保留一个，取消订阅时统一清掉）
 
+/* 并发互斥（审计修复）：
+ * - 整理全局锁：finishOrganize / organizePending / 手动整理 / 离线回调统一串行，
+ *   避免两处同时落位同一批文件、重复生成 STRM 或互相移走旧版。AsyncLocalStorage 做可重入，
+ *   organizePending 持锁时内部调 finishOrganize 不自死锁。
+ * - 建目录串行锁：ensureDirs / 分类目录创建全局串行，防并发建同名目录产生重复目录/cid 互相覆盖。
+ * - title 级占用复用 running 集合：流水线、待确认确认、手动整理待整理、手动整理（非系统转存）
+ *   都先占用 title，skipReview/cancelSubscription 同样检查，避免整理中途跳过/取消。 */
+const { AsyncLocalStorage } = require('async_hooks');
+const lockContext = new AsyncLocalStorage();
+let organizeChain = Promise.resolve();
+function withOrganizeLock(fn) {
+  const store = lockContext.getStore() || {};
+  if (store.organize) return fn();
+  const run = organizeChain.then(() => lockContext.run({ ...store, organize: true }, fn));
+  organizeChain = run.then(() => {}, () => {});
+  return run;
+}
+let dirsChain = Promise.resolve();
+function withDirsLock(fn) {
+  const store = lockContext.getStore() || {};
+  if (store.dirs) return fn();
+  const run = dirsChain.then(() => lockContext.run({ ...store, dirs: true }, fn));
+  dirsChain = run.then(() => {}, () => {});
+  return run;
+}
+function isTitleRunning(titleId) { return running.has(titleId); }
+function tryAcquireTitle(titleId) {
+  if (running.has(titleId)) return false;
+  running.add(titleId);
+  return true;
+}
+function releaseTitle(titleId) {
+  running.delete(titleId);
+  const again = rerunQueue.get(titleId);
+  if (again) {
+    rerunQueue.delete(titleId);
+    setImmediate(() => processSubscription(titleId, again.origin, again.opts).catch(() => {}));
+  }
+}
+
+/** 清理手动指定残留：成功/终局出口统一调用，避免下一次自动运行误用旧指定 */
+function clearPreferred(detail) {
+  if (!detail) return;
+  delete detail.preferredResourceId;
+  delete detail.preferredResourceIds;
+}
+/** 临时失败自动重试上限：超过后改走长间隔再找新资源，不无限 10 分钟重试同一批候选 */
+function maxTempRetries() {
+  const v = Number(process.env.PAN115_MAX_TEMP_RETRIES);
+  return Number.isFinite(v) && v >= 0 ? v : 12;
+}
+
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 /** 临时失败重试退避（毫秒）：默认 5s/15s，共试 3 次；测试可用环境变量缩短，如 PAN115_RETRY_DELAYS_MS=1,1 */
@@ -66,6 +118,8 @@ const CERTAIN_DEAD_ERRNOS = new Set([4100010, 4100026, 50038]);
  * 返回 { dead, reason }，reason 为可读说明（标坏链或不标的原因）。
  */
 async function verifyDead(cand, err) {
+  // 确定性不可用（已转存核对分享内无视频等）：重试同一条不会变好，标记不可用换下一条/再找新资源，不走临时重试
+  if (err && err.unusable) return { dead: true, unusable: true, reason: err.message };
   const errno = Number(err && err.errno) || 0;
   if (CERTAIN_DEAD_ERRNOS.has(errno)) return { dead: true, reason: err.message };
   const suspect = errno === 4100008 || !!(err && err.dead) || pan.DEAD_ERRNOS.has(errno);
@@ -115,7 +169,10 @@ function scheduleTimer(titleId, origin, delay, label) {
   const timer = setTimeout(() => {
     retryTimers.delete(titleId);
     const sub = db.getSubscription(titleId);
-    if (!sub || (sub.status !== 'waiting' && sub.status !== 'failed')) return;
+    // done 但缺集（部分集已入库、缺集待补）同样要能被定时器唤醒补集，不能卡死在 done
+    const doneWithMissing = sub && sub.status === 'done'
+      && sub.detail && Array.isArray(sub.detail.missingEpisodes) && sub.detail.missingEpisodes.length > 0;
+    if (!sub || (sub.status !== 'waiting' && sub.status !== 'failed' && !doneWithMissing)) return;
     logger.info('transfer', label + '（' + titleId + '）');
     processSubscription(titleId, origin).catch(() => {});
   }, delay);
@@ -123,8 +180,14 @@ function scheduleTimer(titleId, origin, delay, label) {
   retryTimers.set(titleId, timer);
   return Date.now() + delay;
 }
-/** 全部候选临时失败：置 waiting 并安排定时自动再试 */
+/** 全部候选临时失败：置 waiting 并安排定时自动再试；连续临时失败有上限，超限改长间隔再找新资源 */
 function scheduleRetry(titleId, origin, detail) {
+  detail.tempRetryCount = (detail.tempRetryCount || 0) + 1;
+  if (detail.tempRetryCount > maxTempRetries()) {
+    detail.retryCapped = true;
+    return scheduleSearchAgain(titleId, origin, detail);
+  }
+  delete detail.retryCapped;
   delete detail.nextSearchAt;
   detail.nextRetryAt = scheduleTimer(titleId, origin, retryLaterMs(), '定时自动重试订阅');
   return detail.nextRetryAt;
@@ -166,10 +229,12 @@ function qualityInfo(resource) {
  * manual=true（用户点某条转存）→ 人工指定，允许替换；
  * 自动 → 必须开启自动洗版且候选严格更优。
  */
-function washDecision({ currentScore, candidateScore, enabled, manual, sameResource, keepEarlierOnTie = true }) {
+function washDecision({ currentScore, candidateScore, enabled, manual, sameResource, keepEarlierOnTie = true, existingUnknown = false }) {
   if (sameResource) return { wash: false, reason: '已是当前入库版本' };
-  if (currentScore == null) return { wash: true, reason: '首次入库' };
   if (manual) return { wash: true, reason: '手动指定资源转存（人工洗版）' };
+  // 已有入库文件但画质分未知（如手动整理入库）：不能按首次入库自动洗版，保留现有（补缺集走 merge，不受此限）
+  if (existingUnknown) return { wash: false, reason: '已有入库版本但画质未知，保留现有' };
+  if (currentScore == null) return { wash: true, reason: '首次入库' };
   if (!enabled) return { wash: false, reason: '自动洗版已关闭' };
   if (candidateScore > currentScore) return { wash: true, reason: '新资源严格更优，自动洗版' };
   if (candidateScore === currentScore && !keepEarlierOnTie) return { wash: true, reason: '同级且未开启保留先到，自动洗版' };
@@ -181,7 +246,8 @@ function washDecision({ currentScore, candidateScore, enabled, manual, sameResou
  * cid 缓存进 config.categoryCids 复用；每次调用仍逐级 ensureDir 核对，
  * 用户在网盘删了目录也能自动重建。创建失败抛明确错误，不静默。
  */
-async function ensureCategoryPath(libraryCid, relPath) {
+function ensureCategoryPath(libraryCid, relPath) { return withDirsLock(() => ensureCategoryPathInner(libraryCid, relPath)); }
+async function ensureCategoryPathInner(libraryCid, relPath) {
   const parts = String(relPath || '').split('/').map(x => x.trim()).filter(Boolean);
   if (!parts.length) throw new Error('创建分类目录失败：分类路径为空');
   let pid = String(libraryCid);
@@ -211,7 +277,8 @@ let categoryVerifiedKey = '';
  * 返回 { cids: {分类路径: cid}, created: [本次新建的路径] }。
  * 任一目录创建失败：其余继续尝试，最后抛汇总错误（明确事件，不静默失败）。
  */
-async function ensureAllCategoryDirs(libraryCid) {
+function ensureAllCategoryDirs(libraryCid) { return withDirsLock(() => ensureAllCategoryDirsInner(libraryCid)); }
+async function ensureAllCategoryDirsInner(libraryCid) {
   const paths = organize.categoryPaths();
   const key = String(libraryCid) + '|' + paths.join('|');
   const cached = config.get().categoryCids || {};
@@ -249,7 +316,8 @@ async function existingCategoryPaths(libraryCid) {
 }
 
 /** 确保 115 目录结构：<root>/待整理、<root>/媒体库、<root>/冗余数据 + 媒体库下二级分类目录，cid 缓存进 config */
-async function ensureDirs() {
+function ensureDirs() { return withDirsLock(() => ensureDirsInner()); }
+async function ensureDirsInner() {
   const cfg = config.get();
   const cached = cfg.dirCids || {};
   let dirCids = cached;
@@ -283,10 +351,15 @@ async function transferCandidate(resource, pendingCid, subId) {
   await pan.shareReceive(resource.shareCode, resource.receiveCode, top.list.map(x => x.id), workDir.id);
   files = await pan.listRecursive(workDir.id);
   if (!files.some(f => organize.isVideo(f.name))) {
-    // 转存可能异步落盘：等数秒再列一次，仍无视频由调用方走坏链复核（不直接判 dead）
+    // 转存可能异步落盘：等数秒再列一次
     await sleep(settleMs());
     files = await pan.listRecursive(workDir.id);
   }
+  if (files.length && !files.some(f => organize.isVideo(f.name))) {
+    // 已转存落盘且核对无视频：确定性不可用，重试同一条不会变好，标记不可用换下一条/再找新资源
+    throw Object.assign(new Error('分享内无视频文件（已转存核对 ' + files.length + ' 个文件），标记不可用'), { unusable: true });
+  }
+  // files 为空：可能仍在异步落盘，按临时失败重试（有上限），不误标
   return { workDirId: workDir.id, files, shareTitle: info.title };
 }
 
@@ -327,27 +400,40 @@ async function applyPlan(plan, libraryCid) {
   }
 }
 
-/** 落位完成收尾：洗版旧版移冗余、生成 STRM、记当前版本与洗版历史、写整理记录 */
-async function finishOrganize(title, sub, detail, plan, cand, origin, washReason, opts = {}) {
+/** 落位完成收尾（全局整理锁内执行）：洗版旧版移冗余、生成 STRM、记当前版本与洗版历史、写整理记录。
+ * opts: merge=补集/补新季合并落位（不洗旧版、不虚高 usedScore）；washReplace=明确洗版；
+ * washScopeKeys=['季:集',...] 洗版范围（缺省按 plan 季集推导，电影为全部）；
+ * usedScore=本次落位版本分（单集组传各集最低分，防代表集虚高）；preserveScore=仍有范围外旧集保留时 usedScore 取低者；
+ * seasonScores={季:分} 更新分季画质分（merge 时取低者，洗版时以新分为准）。 */
+function finishOrganize(title, sub, detail, plan, cand, origin, washReason, opts = {}) {
+  return withOrganizeLock(() => finishOrganizeInner(title, sub, detail, plan, cand, origin, washReason, opts));
+}
+async function finishOrganizeInner(title, sub, detail, plan, cand, origin, washReason, opts = {}) {
   const dirs = await ensureDirs();
   if (dirs.createdCategoryDirs && dirs.createdCategoryDirs.length) {
     logEvent(detail, '已按二级分类规则自动创建目录：' + dirs.createdCategoryDirs.map(p => '媒体库/' + p).join('、'));
     logger.info('organize', '按二级分类规则自动创建目录：' + dirs.createdCategoryDirs.map(p => '媒体库/' + p).join('、'));
   }
-  const isWash = !opts.merge && !!detail.usedResourceId && detail.usedResourceId !== cand.id && !(detail.usedResourceIds || []).includes(cand.id);
-  const oldStrm = isWash ? db.listStrmFiles(title.id) : [];
-  if (isWash) {
-    detail.washHistory = detail.washHistory || [];
-    detail.washHistory.push({
-      at: Date.now(), from: detail.currentVersion || null,
-      to: { resourceId: cand.id, name: cand.name, quality: qualityInfo(cand).quality, score: effectiveScore(cand), displayScore: qualityInfo(cand).displayScore, grade: qualityInfo(cand).grade },
-      reason: washReason
-    });
-    db.addOrganizeRecord({ subscriptionId: sub.id, titleId: title.id, kind: 'wash', detail: { reason: washReason, to: cand.name } });
-  }
+  const candScore = opts.usedScore != null ? opts.usedScore : effectiveScore(cand);
+  // 洗版范围限定目标季/集：plan 含季集时旧版只处理同季同集，绝不误洗其他季；电影（无季集）处理全部旧版
+  const planEpKeys = new Set(plan.actions.filter(a => a.episode > 0).map(a => a.season + ':' + a.episode));
+  const scopeKeys = opts.washScopeKeys ? new Set(opts.washScopeKeys) : planEpKeys;
+  const allOldStrm = db.listStrmFiles(title.id);
+  const oldStrm = scopeKeys.size
+    ? allOldStrm.filter(f => scopeKeys.has(f.season + ':' + f.episode))
+    : (planEpKeys.size ? [] : allOldStrm);
+  const inferredWash = !!detail.usedResourceId && detail.usedResourceId !== cand.id
+    && !(detail.usedResourceIds || []).includes(cand.id);
+  // plan 季集与已入库集无重叠（补新季/补缺集/洗版集全部失败只补到缺集）：按 merge 处理，不虚高版本分
+  const effectiveMerge = !!opts.merge || (planEpKeys.size > 0 && allOldStrm.length > 0 && oldStrm.length === 0);
+  // 无旧版可替换（如补新季/补缺集）不算洗版，不写洗版历史、不移旧文件
+  const isWash = !effectiveMerge && oldStrm.length > 0
+    && (opts.washReplace != null ? !!opts.washReplace : inferredWash);
+  const prevVersion = detail.currentVersion || null;
   await applyPlan(plan, dirs.library);
   const made = strm.generateStrm(title, sub.id, plan.actions, origin);
-  if (isWash && oldStrm.length) {
+  let washedOldCount = 0;
+  if (isWash) {
     // 新版已落位并生成 STRM 后才处理旧版：旧文件移冗余、旧 STRM 记录删除（同路径已被新版复用的保留）
     const newIds = new Set(made.map(m => m.id));
     const stale = oldStrm.filter(f => !newIds.has(f.id));
@@ -355,13 +441,45 @@ async function finishOrganize(title, sub, detail, plan, cand, origin, washReason
     const oldFileIds = [...new Set(stale.map(f => String(f.fileId)).filter(id => !newFileIds.has(id)))];
     if (oldFileIds.length) await pan.move(dirs.redundant, oldFileIds);
     strm.removeStrmRecords(stale, new Set(made.map(m => m.relPath)));
+    washedOldCount = oldFileIds.length;
     logEvent(detail, '洗版：旧版 ' + oldFileIds.length + ' 个文件移入冗余数据（' + washReason + '）');
     logger.info('wash', '洗版替换：《' + title.title + '》旧版 ' + oldFileIds.length + ' 个文件移入冗余数据（' + washReason + '）');
   }
-  detail.usedResourceId = cand.id;
+  // 落位/STRM/旧版处理全部成功后才写洗版历史与版本信息，整理中途失败不留假历史
+  if (isWash) {
+    detail.washHistory = detail.washHistory || [];
+    detail.washHistory.push({
+      at: Date.now(), from: prevVersion,
+      to: { resourceId: cand.id, name: opts.versionName || cand.name, quality: qualityInfo(cand).quality, score: candScore, displayScore: qualityInfo(cand).displayScore, grade: qualityInfo(cand).grade },
+      reason: washReason, scope: [...scopeKeys]
+    });
+    if (detail.washHistory.length > 50) detail.washHistory = detail.washHistory.slice(-50);
+    db.addOrganizeRecord({ subscriptionId: sub.id, titleId: title.id, kind: 'wash', detail: { reason: washReason, to: cand.name, scope: [...scopeKeys], oldFiles: washedOldCount } });
+  }
   if (opts.usedResourceIds) detail.usedResourceIds = opts.usedResourceIds;
-  detail.usedScore = effectiveScore(cand);
-  detail.currentVersion = { resourceId: cand.id, name: opts.versionName || cand.name, quality: qualityInfo(cand).quality, score: effectiveScore(cand), displayScore: qualityInfo(cand).displayScore, grade: qualityInfo(cand).grade, summary: qualityInfo(cand).summary, at: Date.now() };
+  else if (cand.id) detail.usedResourceIds = [...new Set([...(detail.usedResourceIds || []), cand.id])];
+  // merge 补集/补新季：保留原 usedResourceId/currentVersion，usedScore 取低者防虚高（旧集仍是低画质）
+  if (!effectiveMerge && cand.id) detail.usedResourceId = cand.id;
+  else if (!detail.usedResourceId && cand.id) detail.usedResourceId = cand.id;
+  const hasOutsideOld = allOldStrm.some(f => !scopeKeys.has(f.season + ':' + f.episode));
+  if ((effectiveMerge || (opts.preserveScore && hasOutsideOld) || (isWash && planEpKeys.size > 0 && hasOutsideOld)) && detail.usedScore != null) {
+    detail.usedScore = Math.min(detail.usedScore, candScore);
+  } else {
+    detail.usedScore = candScore;
+  }
+  if (!effectiveMerge || !detail.currentVersion) {
+    detail.currentVersion = { resourceId: cand.id, name: opts.versionName || cand.name, quality: qualityInfo(cand).quality, score: detail.usedScore, displayScore: qualityInfo(cand).displayScore, grade: qualityInfo(cand).grade, summary: qualityInfo(cand).summary, at: Date.now() };
+  }
+  if (opts.seasonScores) {
+    detail.usedScoreBySeason = detail.usedScoreBySeason || {};
+    for (const [season, score] of Object.entries(opts.seasonScores)) {
+      const old = detail.usedScoreBySeason[season];
+      const seasonHasOutsideOld = allOldStrm.some(f => String(f.season) === String(season) && !scopeKeys.has(f.season + ':' + f.episode));
+      detail.usedScoreBySeason[season] = (old != null && (effectiveMerge || seasonHasOutsideOld)) ? Math.min(old, score) : score;
+    }
+  }
+  detail.tempRetryCount = 0;
+  delete detail.retryCapped;
   detail.strmCount = db.listStrmFiles(title.id).length;
   detail.skipped = plan.skipped;
   delete detail.pendingPlan;
@@ -403,7 +521,8 @@ function releaseTransferSlot() {
 /**
  * 一键全部转存一组单集资源：逐集转存（坏链换同集其他候选、单集失败不阻塞其他集）
  * → 合并整理落位同一 Season 目录 → 生成全部 STRM → 补齐海报/NFO/字幕。
- * 幂等：已入库的集直接跳过，不重复转存。
+ * washReplace=true 时已入库集也进 todo 真正替换（范围只限目标季/集）；
+ * 否则只补缺集/补新季 merge 落位，不动已入库集，usedScore 不虚高。
  */
 async function processGroupResources({ title, sub, detail, candidates, targetIds, origin, manual, washReplace }) {
   const wash = config.get().wash;
@@ -415,18 +534,28 @@ async function processGroupResources({ title, sub, detail, candidates, targetIds
   if (!targets.length) return false;
   const season = targets[0].info.season;
   const existingEps = new Set(db.listStrmFiles(title.id).filter(f => f.episode > 0).map(f => f.season + ':' + f.episode));
-  const already = targets.filter(x => existingEps.has(x.info.season + ':' + x.info.episode));
-  const todo = targets.filter(x => !existingEps.has(x.info.season + ':' + x.info.episode));
+  const usedIds = new Set((detail.usedResourceIds || []).map(Number));
+  const keyOf = x => x.info.season + ':' + x.info.episode;
+  const already = targets.filter(x => existingEps.has(keyOf(x)));
+  // 洗版：已入库集也要转存替换，但目标资源本身就是已用资源时跳过（防同资源反复洗版）
+  const todo = washReplace
+    ? targets.filter(x => !existingEps.has(keyOf(x)) || !usedIds.has(Number(x.r.id)))
+    : targets.filter(x => !existingEps.has(keyOf(x)));
   const targetEps = targets.map(x => x.info.episode);
+  const targetKeys = targets.map(keyOf);
   detail.groupProgress = {
-    season, total: targets.length, episodes: targetEps,
+    season, seasons: [...new Set(targets.map(x => x.info.season))],
+    total: targets.length, episodes: targetEps,
     already: already.map(x => x.info.episode), done: [], failed: [], missing: []
   };
-  if (already.length) {
+  if (already.length && !washReplace) {
     logEvent(detail, '一键全部转存：' + already.length + ' 集已入库跳过（' + already.map(x => resourceGroup.epLabel(x.info.episode)).join('、') + '）');
     logger.info('transfer', '《' + title.title + '》一键全部转存：' + already.length + ' 集已入库，跳过不重复转存');
   }
   if (!todo.length) {
+    detail.missingEpisodes = [];
+    detail.groupProgress.missing = [];
+    delete detail.lastError;
     logEvent(detail, '一键全部转存：所选 ' + targets.length + ' 集全部已入库，无需重复转存');
     setStatus(sub, 'done', detail);
     return true;
@@ -450,21 +579,48 @@ async function processGroupResources({ title, sub, detail, candidates, targetIds
   for (const list of alternatives.values()) list.sort((a, b) => effectiveScore(b) - effectiveScore(a));
 
   logEvent(detail, (manual ? '一键全部转存' : '订阅自动转存单集组') + '：S' + String(season).padStart(2, '0')
-    + ' 共 ' + targets.length + ' 集（' + targetEps.map(resourceGroup.epLabel).join('、') + '），待转存 ' + todo.length + ' 集');
+    + ' 共 ' + targets.length + ' 集（' + targetEps.map(resourceGroup.epLabel).join('、') + '），待转存 ' + todo.length + ' 集'
+    + (washReplace ? '（含洗版替换已入库集）' : ''));
   logger.info('transfer', '《' + title.title + '》' + (manual ? '一键全部转存' : '自动转存单集组') + '：S'
     + String(season).padStart(2, '0') + ' 待转存 ' + todo.length + '/' + targets.length + ' 集');
 
-  const collected = []; // {cand, files, episode}
+  const seasonScoreOf = s => {
+    const bySeason = detail.usedScoreBySeason || {};
+    if (bySeason[s] != null) return bySeason[s];
+    return detail.usedScore != null ? detail.usedScore : null;
+  };
+  const collected = []; // {cand, files, episode, season}
   const failed = [];
-  let deadCount = 0;
-  let tempFailure = false; // 有临时失败（非坏链）：全部失败时安排定时自动再试
+  let tempFailure = false; // 有临时失败（非坏链）：安排定时自动再试
   for (const { r, info } of todo) {
-    const label = resourceGroup.epLabel(info.episode);
+    const label = 'S' + String(info.season).padStart(2, '0') + resourceGroup.epLabel(info.episode);
+    const epKey = info.season + ':' + info.episode;
+    const replacing = existingEps.has(epKey); // 本集是洗版替换而非补集
     setStatus(sub, 'transferring', detail);
-    const attempts = [r, ...(alternatives.get(info.season + ':' + info.episode) || [])].slice(0, 4);
+    const attempts = [r, ...(alternatives.get(epKey) || [])].slice(0, 4);
     let ok = false, lastErr = null;
     for (const cand of attempts) {
       if (ok) break;
+      // 候选逐条重判洗版：替换已入库集时，手动指定目标本身可人工洗版；
+      // 备选候选（含手动组失败后的备选）必须严格更优于该季现有版本，不自动用更差资源洗版。
+      // 补缺集不做洗版判定，任何可用候选都能补（与洗版解耦）。
+      if (replacing && !(manual && Number(cand.id) === Number(r.id))) {
+        const decision = washDecision({
+          currentScore: seasonScoreOf(info.season),
+          candidateScore: effectiveScore(cand),
+          enabled: !!(wash && wash.enabled),
+          manual: false,
+          sameResource: usedIds.has(Number(cand.id)),
+          keepEarlierOnTie: !wash || wash.keepEarlierOnTie !== false,
+          existingUnknown: seasonScoreOf(info.season) == null
+        });
+        if (!decision.wash) {
+          lastErr = new Error(label + ' 备选资源未严格更优，保留现有版本（' + decision.reason + '）');
+          logEvent(detail, lastErr.message);
+          logger.info('wash', '《' + title.title + '》' + lastErr.message);
+          continue;
+        }
+      }
       const delays = retryDelays();
       for (let attempt = 0; attempt <= delays.length; attempt++) {
         try {
@@ -473,7 +629,7 @@ async function processGroupResources({ title, sub, detail, candidates, targetIds
           try { ({ files } = await transferCandidate(cand, dirs.pending, sub.id)); }
           finally { releaseTransferSlot(); }
           const videos = files.filter(f => organize.isVideo(f.name));
-          if (!videos.length) throw Object.assign(new Error('分享内无视频文件'), { dead: true });
+          if (!videos.length) throw Object.assign(new Error('分享内无视频文件（已转存核对），标记不可用'), { unusable: true });
           collected.push({ cand, files, episode: info.episode, season: info.season });
           detail.groupProgress.done.push(info.episode);
           logEvent(detail, label + ' 转存完成（' + collected.length + '/' + todo.length + '）');
@@ -482,12 +638,12 @@ async function processGroupResources({ title, sub, detail, candidates, targetIds
           break;
         } catch (e) {
           lastErr = e;
+          if (isLocalFsError(e)) { failLocalFs(title, sub, detail, e); return true; }
           const verdict = await verifyDead(cand, e);
           if (verdict.dead) {
-            deadCount++;
             db.markResourceDead(cand.id, verdict.reason);
-            logger.warn('transfer', '《' + title.title + '》' + label + ' 坏链已确认并标记，换同集下一条：' + verdict.reason);
-            logEvent(detail, label + ' 坏链已确认，换同集下一条：' + verdict.reason);
+            logger.warn('transfer', '《' + title.title + '》' + label + ' ' + (verdict.unusable ? '资源不可用已标记' : '坏链已确认并标记') + '，换同集下一条：' + verdict.reason);
+            logEvent(detail, label + ' ' + (verdict.unusable ? '资源不可用，换同集下一条：' : '坏链已确认，换同集下一条：') + verdict.reason);
             break; // 换同集下一条候选
           }
           tempFailure = true;
@@ -504,23 +660,32 @@ async function processGroupResources({ title, sub, detail, candidates, targetIds
       }
     }
     if (!ok) {
-      failed.push({ episode: info.episode, error: lastErr ? lastErr.message : '未知错误' });
-      detail.groupProgress.failed.push({ episode: info.episode, error: lastErr ? lastErr.message : '未知错误' });
+      failed.push({ episode: info.episode, season: info.season, error: lastErr ? lastErr.message : '未知错误' });
+      detail.groupProgress.failed.push({ episode: info.episode, season: info.season, error: lastErr ? lastErr.message : '未知错误' });
     }
     setStatus(sub, 'transferring', detail);
   }
 
   if (!collected.length) {
+    // 洗版集全部失败但旧版仍在：不算缺集，保留旧版完成；补集失败才是缺集
+    const missingTodo = todo.filter(x => !existingEps.has(keyOf(x)));
     detail.lastError = '一键全部转存：' + todo.length + ' 集全部失败' + (failed.length ? '（' + failed.map(f => resourceGroup.epLabel(f.episode)).join('、') + '）' : '');
-    detail.missingEpisodes = todo.map(x => x.info.episode);
+    detail.missingEpisodes = missingTodo.map(x => x.info.episode);
     detail.groupProgress.missing = detail.missingEpisodes;
     logEvent(detail, detail.lastError);
     if (tempFailure) {
       scheduleRetry(title.id, origin, detail);
-      detail.lastError += '；已安排自动重试';
-      logEvent(detail, '临时失败，已安排 ' + Math.round(retryLaterMs() / 60000) + ' 分钟后自动再试');
+      detail.lastError += detail.retryCapped
+        ? '；临时失败重试已达上限，已安排' + humanDelay(searchAgainMs()) + '后自动再找新资源'
+        : '；已安排自动重试';
+      logEvent(detail, detail.lastError);
+    } else if (missingTodo.length) {
+      // 全部坏链/不可用：长间隔自动再找新资源补集，不卡死等待
+      scheduleSearchAgain(title.id, origin, detail);
+      detail.lastError += '；已安排' + humanDelay(searchAgainMs()) + '后自动再找新资源';
+      logEvent(detail, detail.lastError);
     }
-    setStatus(sub, 'waiting', detail);
+    setStatus(sub, missingTodo.length ? 'waiting' : 'done', detail);
     notify('failed', '处理失败：《' + title.title + '》' + detail.lastError);
     return true;
   }
@@ -528,12 +693,28 @@ async function processGroupResources({ title, sub, detail, candidates, targetIds
   setStatus(sub, 'organizing', detail);
   const allFiles = collected.flatMap(c => c.files);
   const plan = organize.planOrganize(title, allFiles);
-  const representative = [...collected].sort((a, b) => effectiveScore(b.cand) - effectiveScore(a.cand))[0].cand;
+  const representative = [...collected].sort((a, b) => effectiveScore(a.cand) - effectiveScore(b.cand))[0].cand;
+  const collectedMinScore = Math.min(...collected.map(c => effectiveScore(c.cand)));
+  const merge = existingEps.size > 0 && !washReplace;
+  // 洗版范围：本次实际收集到的已入库集；范围外仍有旧集保留时 usedScore 取低者防虚高
+  const washScopeKeys = collected.filter(c => existingEps.has(c.season + ':' + c.episode))
+    .map(c => c.season + ':' + c.episode);
+  const hasOutsideExisting = [...existingEps].some(k => !washScopeKeys.includes(k));
+  const seasonScores = {};
+  for (const c of collected) {
+    const sc = effectiveScore(c.cand);
+    seasonScores[c.season] = seasonScores[c.season] == null ? sc : Math.min(seasonScores[c.season], sc);
+  }
+  const pendingExtra = {
+    merge, washReplace: !!washReplace && washScopeKeys.length > 0, washScopeKeys,
+    usedScore: collectedMinScore, preserveScore: hasOutsideExisting, seasonScores,
+    usedResourceIds: [...new Set([...(detail.usedResourceIds || []), ...collected.map(c => c.cand.id)])]
+  };
   if (!plan.actions.length) {
     detail.pendingPlan = {
       actions: plan.actions, skipped: plan.skipped, reason: plan.reason,
       category: plan.category, categoryReason: plan.categoryReason,
-      workDirId: null, candidateId: representative.id, at: Date.now()
+      workDirId: null, candidateId: representative.id, at: Date.now(), ...pendingExtra
     };
     logEvent(detail, '一键全部转存整理低置信，进待确认：' + plan.reason);
     setStatus(sub, 'needs_review', detail);
@@ -543,7 +724,7 @@ async function processGroupResources({ title, sub, detail, candidates, targetIds
     detail.pendingPlan = {
       actions: plan.actions, skipped: plan.skipped, reason: '自动整理已关闭，等待手动整理',
       category: plan.category, categoryReason: plan.categoryReason,
-      workDirId: null, candidateId: representative.id, at: Date.now()
+      workDirId: null, candidateId: representative.id, at: Date.now(), ...pendingExtra
     };
     logEvent(detail, '自动整理已关闭，' + collected.length + ' 集文件保留在待整理，进待确认');
     setStatus(sub, 'needs_review', detail);
@@ -552,23 +733,44 @@ async function processGroupResources({ title, sub, detail, candidates, targetIds
   if (plan.skipped.length) {
     logEvent(detail, '整理跳过 ' + plan.skipped.length + ' 个文件：' + plan.skipped.map(s => s.name + '（' + s.reason + '）').join('；'));
   }
-  const merge = existingEps.size > 0 && !washReplace;
   const versionName = title.title + ' S' + String(season).padStart(2, '0') + ' 共' + targets.length + '集'
     + (qualityInfo(representative).quality ? ' ' + qualityInfo(representative).quality : '');
-  await finishOrganize(title, sub, detail, plan, representative, origin,
-    washReplace ? (detail._washReason || '一键全部转存（人工洗版）') : (merge ? '一键全部转存补集' : '首次入库'),
-    { merge, usedResourceIds: [...new Set([...(detail.usedResourceIds || []), ...collected.map(c => c.cand.id)])], versionName });
-  const nowEps = new Set(db.listStrmFiles(title.id).filter(f => f.season === season && f.episode > 0).map(f => f.episode));
-  const missing = targetEps.filter(e => !nowEps.has(e));
+  try {
+    await finishOrganize(title, sub, detail, plan, representative, origin,
+      washReplace ? (detail._washReason || '一键全部转存（人工洗版）') : (merge ? '一键全部转存补集' : '首次入库'),
+      { ...pendingExtra, versionName });
+  } catch (e) {
+    if (isLocalFsError(e)) { failLocalFs(title, sub, detail, e); return true; }
+    // 整理阶段失败：已转存集不标坏链，安排重试（复用待整理文件），重试有上限
+    scheduleRetry(title.id, origin, detail);
+    detail.missingEpisodes = todo.filter(x => !existingEps.has(keyOf(x))).map(x => x.info.episode);
+    detail.lastError = '整理失败（资源未标坏链）：' + e.message + '，已安排'
+      + (detail.retryCapped ? humanDelay(searchAgainMs()) + '后自动再找新资源' : Math.round(retryLaterMs() / 60000) + ' 分钟后自动重试整理');
+    logger.error('organize', '《' + title.title + '》' + detail.lastError, e);
+    logEvent(detail, detail.lastError);
+    db.addOrganizeRecord({ subscriptionId: sub.id, titleId: title.id, kind: 'organize_failed', detail: { reason: e.message } });
+    setStatus(sub, 'waiting', detail);
+    notify('failed', '处理失败：《' + title.title + '》' + detail.lastError);
+    return true;
+  }
+  const nowEps = new Set(db.listStrmFiles(title.id).filter(f => f.episode > 0).map(f => f.season + ':' + f.episode));
+  const missingKeys = targetKeys.filter(k => !nowEps.has(k));
+  const missing = missingKeys.map(k => Number(k.split(':')[1]));
   detail.missingEpisodes = missing;
   detail.groupProgress.missing = missing;
   detail.groupProgress.done = [...new Set([...detail.groupProgress.already, ...collected.map(c => c.episode)])].sort((a, b) => a - b);
   if (missing.length) {
-    detail.lastError = '缺集：' + missing.map(resourceGroup.epLabel).join('、') + ' 未入库（坏链或转存失败，可重试或等新资源）';
-    logEvent(detail, '一键全部转存完成但缺集：' + missing.map(resourceGroup.epLabel).join('、'));
+    // 缺集不卡死 done：临时失败短间隔重试，坏链/无备选长间隔再找新资源补集
+    if (tempFailure) scheduleRetry(title.id, origin, detail);
+    else scheduleSearchAgain(title.id, origin, detail);
+    detail.lastError = '缺集：' + missing.map(resourceGroup.epLabel).join('、') + ' 未入库，已安排'
+      + (tempFailure && !detail.retryCapped ? Math.round(retryLaterMs() / 60000) + ' 分钟后自动重试补集' : humanDelay(searchAgainMs()) + '后自动再找新资源补集');
+    logEvent(detail, '一键全部转存完成但缺集：' + missing.map(resourceGroup.epLabel).join('、') + '，' + detail.lastError);
     logger.warn('transfer', '《' + title.title + '》一键全部转存完成但缺集：' + missing.map(resourceGroup.epLabel).join('、'));
   } else {
     delete detail.lastError;
+    delete detail.nextRetryAt;
+    delete detail.nextSearchAt;
     logEvent(detail, '一键全部转存完成：S' + String(season).padStart(2, '0') + ' ' + targets.length + ' 集全部入库');
     logger.info('transfer', '《' + title.title + '》一键全部转存完成：' + targets.length + ' 集全部入库');
   }
@@ -584,8 +786,11 @@ async function processSubscription(titleId, origin, opts = {}) {
     const sub = db.getSubscription(titleId);
     if (!title || !sub) return;
     const detail = sub.detail || {};
-    const preferredId = opts.preferredResourceId || detail.preferredResourceId || null;
     const preferredIds = (opts.preferredResourceIds || detail.preferredResourceIds || []).map(Number).filter(Boolean);
+    // 单条指定也可能是 preferredResourceIds 只有一个元素，统一按指定资源处理，不自动改选
+    const preferredId = opts.preferredResourceId || detail.preferredResourceId
+      || (preferredIds.length === 1 ? preferredIds[0] : null);
+    if (preferredId || preferredIds.length) detail.tempRetryCount = 0; // 用户手动触发，重置临时重试计数
     const loadCandidates = () => {
       let list = db.listResources(titleId).filter(r => r.panType === '115' && !r.dead && r.shareCode);
       if (quality.washConfig(config.get().wash).excludeCam) {
@@ -600,6 +805,25 @@ async function processSubscription(titleId, origin, opts = {}) {
       return list;
     };
     let candidates = loadCandidates();
+    // 指定资源在开始前就不可用（已标坏链/已删除/不在库）：明确停住，不自动改选其他资源
+    if ((preferredId && !candidates.some(r => Number(r.id) === Number(preferredId)))
+      || (preferredIds.length > 1 && !candidates.some(r => preferredIds.includes(Number(r.id))))) {
+      clearPreferred(detail);
+      delete detail._washReason;
+      detail.lastError = '指定资源已不可用（坏链或已删除），已停止处理，未自动改选其他资源，请重新选择资源转存';
+      logger.warn('transfer', '《' + title.title + '》' + detail.lastError);
+      logEvent(detail, detail.lastError);
+      setStatus(sub, detail.usedResourceId ? 'done' : 'waiting', detail);
+      notify('failed', '处理停止：《' + title.title + '》' + detail.lastError);
+      return;
+    }
+    if (preferredIds.length > 1) {
+      const missingSpecified = preferredIds.filter(id => !candidates.some(r => Number(r.id) === id));
+      if (missingSpecified.length) {
+        logEvent(detail, '指定组有 ' + missingSpecified.length + ' 条资源已不可用，将尝试同集备选补齐，补不齐的集会列为缺集');
+        logger.warn('transfer', '《' + title.title + '》指定组有 ' + missingSpecified.length + ' 条资源已不可用，尝试同集备选补齐');
+      }
+    }
     if (!candidates.length && !preferredId && !preferredIds.length) {
       // 卡片直接订阅（没打开过详情页）本地库还没有资源：先自动查找（插件+盘搜，只把 115 入库，磁力不进自动转存）再继续流水线。
       // 已有候选时不重复搜索，避免详情页订阅双搜；手动指定资源时不搜索，尊重指定。
@@ -612,11 +836,11 @@ async function processSubscription(titleId, origin, opts = {}) {
         found115 = (Array.isArray(found) ? found : (found && found.resources) || [])
           .filter(r => r && r.panType === '115' && r.shareCode);
       } catch (e) {
-        // 搜索失败不误标坏链：置 waiting，长间隔后自动再找
+        // 搜索失败不误标坏链：置 waiting，长间隔后自动再找（已入库但缺集同样安排再找补集）
         detail.lastError = '自动查找资源失败：' + e.message + '，已安排' + humanDelay(searchAgainMs()) + '后自动再找';
         logger.warn('search', '《' + title.title + '》' + detail.lastError);
         logEvent(detail, detail.lastError);
-        if (!detail.usedResourceId) scheduleSearchAgain(titleId, origin, detail);
+        if (!detail.usedResourceId || (detail.missingEpisodes || []).length) scheduleSearchAgain(titleId, origin, detail);
         setStatus(sub, detail.usedResourceId ? 'done' : 'waiting', detail);
         return;
       }
@@ -626,7 +850,7 @@ async function processSubscription(titleId, origin, opts = {}) {
         detail.lastError = '自动查找后暂无可用 115 资源（可能尚未上映或资源还没出），已安排' + humanDelay(searchAgainMs()) + '后自动再找';
         logger.info('search', '《' + title.title + '》' + detail.lastError);
         logEvent(detail, detail.lastError);
-        if (!detail.usedResourceId) scheduleSearchAgain(titleId, origin, detail);
+        if (!detail.usedResourceId || (detail.missingEpisodes || []).length) scheduleSearchAgain(titleId, origin, detail);
         setStatus(sub, detail.usedResourceId ? 'done' : 'waiting', detail);
         return;
       }
@@ -639,7 +863,8 @@ async function processSubscription(titleId, origin, opts = {}) {
     if (!candidates.length) {
       logger.info('transfer', '《' + title.title + '》本地库暂无可用 115 资源，等待补充');
       logEvent(detail, '本地库暂无可用 115 资源，等待补充');
-      setStatus(sub, 'waiting', detail);
+      scheduleSearchAgain(titleId, origin, detail);
+      setStatus(sub, detail.usedResourceId ? 'done' : 'waiting', detail);
       return;
     }
     // 资源分组：一键全部转存（手动指定多集）或剧集自动选最佳组（整包优先，其次集数最全单集组）
@@ -658,35 +883,52 @@ async function processSubscription(titleId, origin, opts = {}) {
     }
     if (groupIds) {
       const groupCands = candidates.filter(r => groupIds.includes(Number(r.id)));
-      const groupScore = groupCands.length ? Math.max(...groupCands.map(effectiveScore)) : 0;
+      const existingEps = new Set(db.listStrmFiles(title.id).filter(f => f.episode > 0).map(f => f.season + ':' + f.episode));
+      const targetInfos = groupCands.map(r => ({ r, info: resourceGroup.identify(r, title, config.get().wash) }))
+        .filter(x => x.info.episode != null);
+      const targetKeys = targetInfos.map(x => x.info.season + ':' + x.info.episode);
+      const overlapKeys = targetKeys.filter(k => existingEps.has(k));
+      const hasMissing = targetKeys.some(k => !existingEps.has(k));
       let washReplace = false;
-      if (sub.status === 'done' || detail.usedResourceId) {
-        const existingEps = new Set(db.listStrmFiles(title.id).filter(f => f.episode > 0).map(f => f.season + ':' + f.episode));
-        const targetEps = groupCands.map(r => resourceGroup.identify(r, title, config.get().wash))
-          .filter(x => x.episode != null).map(x => x.season + ':' + x.episode);
-        const hasMissing = targetEps.some(k => !existingEps.has(k));
-        const overlap = targetEps.some(k => existingEps.has(k));
-        if (groupManual) {
-          washReplace = existingEps.size > 0 && !overlap;
-          if (washReplace) detail._washReason = '一键全部转存（人工洗版）';
-        } else if (hasMissing && detail.usedScore != null && groupScore >= detail.usedScore) {
-          washReplace = false; // 同档或更优的组补缺集，合并落位
-        } else {
+      if (groupManual) {
+        // 手动组：只有与已入库集重叠才洗版（范围限目标季/集）；补新季/补缺集默认 merge，绝不误洗旧季
+        washReplace = overlapKeys.length > 0;
+        if (washReplace) detail._washReason = '一键全部转存（人工洗版，仅替换目标季/集）';
+        else if (existingEps.size) logEvent(detail, '一键全部转存为补新季/补缺集，合并落位，不替换已入库集');
+      } else if (overlapKeys.length) {
+        // 自动组洗版：逐季判定，目标季最低分须严格更优于该季现有分（防代表集虚高）
+        const washCfg = config.get().wash;
+        const bySeason = detail.usedScoreBySeason || {};
+        const overlapSeasons = [...new Set(overlapKeys.map(k => Number(k.split(':')[0])))];
+        let allBetter = !!(washCfg && washCfg.enabled);
+        let reason = '';
+        for (const s of overlapSeasons) {
+          const currentScore = bySeason[s] != null ? bySeason[s] : (detail.usedScore != null ? detail.usedScore : null);
+          const seasonMin = Math.min(...targetInfos.filter(x => x.info.season === s).map(x => effectiveScore(x.r)));
           const decision = washDecision({
-            currentScore: detail.usedScore != null ? detail.usedScore : null,
-            candidateScore: groupScore,
-            enabled: !!(config.get().wash && config.get().wash.enabled),
-            manual: false, sameResource: false,
-            keepEarlierOnTie: !config.get().wash || config.get().wash.keepEarlierOnTie !== false
+            currentScore, candidateScore: seasonMin,
+            enabled: !!(washCfg && washCfg.enabled), manual: false, sameResource: false,
+            keepEarlierOnTie: !washCfg || washCfg.keepEarlierOnTie !== false,
+            existingUnknown: currentScore == null
           });
-          if (!decision.wash) {
-            logger.info('wash', '《' + title.title + '》单集组洗版判定：' + decision.reason);
-            logEvent(detail, decision.reason);
-            setStatus(sub, 'done', detail);
-            return;
-          }
+          reason = decision.reason;
+          if (!decision.wash) { allBetter = false; break; }
+        }
+        if (allBetter) {
           washReplace = true;
-          detail._washReason = decision.reason;
+          detail._washReason = reason || '新资源严格更优，自动洗版';
+        } else if (!hasMissing) {
+          // 无缺集且不洗版：保留现有，终局清理指定残留
+          logger.info('wash', '《' + title.title + '》单集组洗版判定：' + reason);
+          logEvent(detail, reason);
+          clearPreferred(detail);
+          delete detail._washReason;
+          setStatus(sub, 'done', detail);
+          return;
+        } else {
+          // 缺集补齐与洗版判定解耦：组分再低也先补缺集（merge，不虚高 usedScore），不因洗版不通过卡死缺集
+          logEvent(detail, '单集组未达洗版标准（' + reason + '），先合并补齐缺集，已入库集保留');
+          logger.info('wash', '《' + title.title + '》单集组未达洗版标准，先补缺集：' + reason);
         }
       }
       const handled = await processGroupResources({
@@ -694,48 +936,85 @@ async function processSubscription(titleId, origin, opts = {}) {
         manual: groupManual, washReplace
       });
       if (handled) {
-        delete detail.preferredResourceIds;
+        clearPreferred(detail);
         delete detail._washReason;
         const after = db.getSubscription(titleId);
         if (after) db.updateSubscription(sub.id, after.status, detail);
         return;
       }
-    }
-    const first = candidates[0];
-    const manual = !!preferredId && Number(preferredId) === first.id;
-    if (sub.status === 'done' || detail.usedResourceId) {
-      const decision = washDecision({
-        currentScore: detail.usedScore != null ? detail.usedScore : null,
-        candidateScore: effectiveScore(first),
-        enabled: !!(config.get().wash && config.get().wash.enabled),
-        manual, sameResource: detail.usedResourceId === first.id,
-        keepEarlierOnTie: !config.get().wash || config.get().wash.keepEarlierOnTie !== false
-      });
-      if (!decision.wash) {
-        logger.info('wash', '《' + title.title + '》洗版判定：' + decision.reason);
-        logEvent(detail, decision.reason);
-        setStatus(sub, 'done', detail);
+      if (groupManual) {
+        // 指定组无法识别季集：明确停住，不自动改选单条资源
+        clearPreferred(detail);
+        delete detail._washReason;
+        detail.lastError = '指定组资源无法识别季集，已停止处理，未自动改选其他资源，请重新选择';
+        logEvent(detail, detail.lastError);
+        logger.warn('transfer', '《' + title.title + '》' + detail.lastError);
+        setStatus(sub, detail.usedResourceId ? 'done' : 'waiting', detail);
         return;
       }
-      detail._washReason = decision.reason;
     }
-    if (!preflightStrm(title, sub, detail)) return;
+    if (!preflightStrm(title, sub, detail)) { clearPreferred(detail); delete detail._washReason; db.updateSubscription(sub.id, sub.status, detail); return; }
     const dirs = await ensureDirs();
     if (dirs.createdCategoryDirs && dirs.createdCategoryDirs.length) {
       logEvent(detail, '已按二级分类规则自动创建目录：' + dirs.createdCategoryDirs.map(p => '媒体库/' + p).join('、'));
-    logger.info('organize', '按二级分类规则自动创建目录：' + dirs.createdCategoryDirs.map(p => '媒体库/' + p).join('、'));
+      logger.info('organize', '按二级分类规则自动创建目录：' + dirs.createdCategoryDirs.map(p => '媒体库/' + p).join('、'));
     }
+    const existingStrm = db.listStrmFiles(title.id);
+    const existingEps = new Set(existingStrm.filter(f => f.episode > 0).map(f => f.season + ':' + f.episode));
+    const usedIds = new Set((detail.usedResourceIds || []).map(Number));
     let lastErr = null;
     let tempFailure = false; // 有临时失败（非坏链）：全部候选失败时安排定时自动再试，不放弃
+    let triedAny = false;
+    let washSkipReason = '';
     for (const cand of candidates) {
-      if (detail.usedResourceId === cand.id) continue;
+      // 候选逐条分类 + 重判洗版：首选坏链后后续候选转存前重新判定，
+      // 自动模式须严格更优；手动指定失败后备选不享受人工洗版，不自动用更差资源洗版。
+      const info = resourceGroup.identify(cand, title, config.get().wash);
+      const epKey = info.episode != null ? info.season + ':' + info.episode : null;
+      const isMergeEp = !!(epKey && existingStrm.length && !existingEps.has(epKey));
+      const isWashCand = !isMergeEp && existingStrm.length > 0;
+      const candManual = !!preferredId && Number(preferredId) === Number(cand.id);
+      let washReason = '首次入库';
+      if (isMergeEp) {
+        washReason = '补集/补新季合并落位（不替换已入库集）';
+      } else if (isWashCand) {
+        const bySeason = detail.usedScoreBySeason || {};
+        const currentScore = epKey && bySeason[info.season] != null ? bySeason[info.season]
+          : (detail.usedScore != null ? detail.usedScore : null);
+        const decision = washDecision({
+          currentScore, candidateScore: effectiveScore(cand),
+          enabled: !!(config.get().wash && config.get().wash.enabled),
+          manual: candManual,
+          sameResource: Number(detail.usedResourceId) === Number(cand.id) || usedIds.has(Number(cand.id)),
+          keepEarlierOnTie: !config.get().wash || config.get().wash.keepEarlierOnTie !== false,
+          existingUnknown: currentScore == null
+        });
+        if (!decision.wash) {
+          washSkipReason = decision.reason;
+          logEvent(detail, '候选未通过洗版判定，跳过：' + (cand.name || cand.shareCode) + '（' + decision.reason + '）');
+          logger.info('wash', '《' + title.title + '》候选未通过洗版判定，跳过：' + (cand.name || '') + '（' + decision.reason + '）');
+          continue;
+        }
+        washReason = decision.reason;
+      } else if (Number(detail.usedResourceId) === Number(cand.id)) {
+        continue;
+      }
+      detail._washReason = washReason;
+      const finishOpts = {
+        merge: isMergeEp,
+        washReplace: isWashCand,
+        washScopeKeys: epKey ? [epKey] : undefined,
+        preserveScore: isWashCand && existingEps.size > 0 && !epKey,
+        seasonScores: epKey ? { [info.season]: effectiveScore(cand) } : undefined
+      };
       const delays = retryDelays();
       for (let attempt = 0; attempt <= delays.length; attempt++) {
-      let phase = 'transfer'; // 转存阶段临时失败重试同一条；整理阶段失败换下一条（防重复落位）
+      let phase = 'transfer'; // 转存阶段临时失败重试同一条；整理阶段失败不标坏链、不换候选，安排重试
       try {
+        triedAny = true;
         setStatus(sub, 'transferring', detail);
-        logEvent(detail, (manual && cand.id === first.id ? '手动转存指定资源：' : '尝试转存：') + (cand.name || cand.shareCode) + '（' + qualityInfo(cand).quality + '，综合分 ' + qualityInfo(cand).displayScore + '）');
-        logger.info('transfer', '《' + title.title + '》' + (manual && cand.id === first.id ? '手动转存指定资源' : '尝试转存') + '：' + (cand.name || '') + '（' + qualityInfo(cand).quality + '，综合分 ' + qualityInfo(cand).displayScore + '）');
+        logEvent(detail, (candManual ? '手动转存指定资源：' : '尝试转存：') + (cand.name || cand.shareCode) + '（' + qualityInfo(cand).quality + '，综合分 ' + qualityInfo(cand).displayScore + '）');
+        logger.info('transfer', '《' + title.title + '》' + (candManual ? '手动转存指定资源' : '尝试转存') + '：' + (cand.name || '') + '（' + qualityInfo(cand).quality + '，综合分 ' + qualityInfo(cand).displayScore + '）');
         await acquireTransferSlot();
         let files, workDirId;
         try {
@@ -744,7 +1023,7 @@ async function processSubscription(titleId, origin, opts = {}) {
         logger.info('transfer', '转存完成：《' + title.title + '》' + files.length + ' 个文件到待整理，开始整理');
         notify('transferDone', '转存完成：《' + title.title + '》' + files.length + ' 个文件，开始整理');
         const videos = files.filter(f => organize.isVideo(f.name));
-        if (!videos.length) throw Object.assign(new Error('分享内无视频文件'), { dead: true });
+        if (!videos.length) throw Object.assign(new Error('分享内无视频文件（已转存核对），标记不可用'), { unusable: true });
         phase = 'organize';
         setStatus(sub, 'organizing', detail);
         const plan = organize.planOrganize(title, files);
@@ -752,49 +1031,70 @@ async function processSubscription(titleId, origin, opts = {}) {
           detail.pendingPlan = {
             actions: plan.actions, skipped: plan.skipped, reason: '自动整理已关闭，等待手动整理',
             category: plan.category, categoryReason: plan.categoryReason,
-            workDirId, candidateId: cand.id, at: Date.now()
+            workDirId, candidateId: cand.id, at: Date.now(), ...finishOpts
           };
           logger.warn('organize', '《' + title.title + '》自动整理已关闭，文件保留在待整理，进待确认');
           logEvent(detail, '自动整理已关闭，文件保留在待整理，进待确认');
+          clearPreferred(detail);
           setStatus(sub, 'needs_review', detail);
           return;
         }
         if (plan.confidence === 'low' || !plan.actions.length) {
           if (config.get().organize && config.get().organize.lowConfidence === 'skip') {
             logEvent(detail, '整理低置信且策略为跳过：' + plan.reason + '（文件保留在待整理，未移动）');
+            clearPreferred(detail);
+            delete detail._washReason;
             setStatus(sub, detail.usedResourceId ? 'done' : 'waiting', detail);
             return;
           }
           detail.pendingPlan = {
             actions: plan.actions, skipped: plan.skipped, reason: plan.reason,
             category: plan.category, categoryReason: plan.categoryReason,
-            workDirId, candidateId: cand.id, at: Date.now()
+            workDirId, candidateId: cand.id, at: Date.now(), ...finishOpts
           };
           logger.warn('organize', '《' + title.title + '》整理低置信，进待确认：' + plan.reason);
           logEvent(detail, '整理低置信，进待确认：' + plan.reason + '（文件保留在待整理，未移动）');
+          clearPreferred(detail);
           setStatus(sub, 'needs_review', detail);
           return;
         }
-        await finishOrganize(title, sub, detail, plan, cand, origin, detail._washReason || '首次入库');
+        await finishOrganize(title, sub, detail, plan, cand, origin, washReason, finishOpts);
+        if (Array.isArray(detail.missingEpisodes) && detail.missingEpisodes.length) {
+          const planEps = new Set(plan.actions.filter(a => a.episode > 0).map(a => a.episode));
+          detail.missingEpisodes = detail.missingEpisodes.filter(e => !planEps.has(e));
+        }
         delete detail.lastError;
         delete detail.nextRetryAt;
         delete detail.nextSearchAt;
         delete detail._washReason;
-        delete detail.preferredResourceId;
+        clearPreferred(detail);
         db.updateSubscription(sub.id, 'done', detail);
         return;
       } catch (e) {
         lastErr = e;
-        if (isLocalFsError(e)) { failLocalFs(title, sub, detail, e); return; }
+        if (isLocalFsError(e)) { clearPreferred(detail); delete detail._washReason; failLocalFs(title, sub, detail, e); return; }
+        if (phase === 'organize') {
+          // 整理阶段失败：资源本身已转存成功，绝不标坏链、不换更差候选；安排重试（复用待整理文件），重试有上限
+          scheduleRetry(titleId, origin, detail);
+          if (detail.retryCapped) clearPreferred(detail);
+          detail.lastError = '整理失败（资源未标坏链）：' + e.message + '，已安排'
+            + (detail.retryCapped ? humanDelay(searchAgainMs()) + '后自动再找新资源' : Math.round(retryLaterMs() / 60000) + ' 分钟后自动重试整理');
+          logger.error('organize', '《' + title.title + '》' + detail.lastError, e);
+          logEvent(detail, detail.lastError);
+          db.addOrganizeRecord({ subscriptionId: sub.id, titleId: title.id, kind: 'organize_failed', detail: { reason: e.message, candidateId: cand.id } });
+          setStatus(sub, 'waiting', detail);
+          notify('failed', '处理失败：《' + title.title + '》' + detail.lastError);
+          return;
+        }
         const verdict = await verifyDead(cand, e);
         if (verdict.dead) {
           db.markResourceDead(cand.id, verdict.reason);
-          logger.warn('transfer', '《' + title.title + '》坏链已确认并标记，换下一条：' + (cand.name || '') + '（' + verdict.reason + '）');
-          logEvent(detail, '坏链已确认，换下一条：' + verdict.reason);
-          break; // 换下一条候选
+          logger.warn('transfer', '《' + title.title + '》' + (verdict.unusable ? '资源不可用已标记' : '坏链已确认并标记') + '，换下一条：' + (cand.name || '') + '（' + verdict.reason + '）');
+          logEvent(detail, (verdict.unusable ? '资源不可用，换下一条：' : '坏链已确认，换下一条：') + verdict.reason);
+          break; // 换下一条候选（转存前会逐条重判洗版）
         }
         tempFailure = true;
-        if (phase === 'transfer' && attempt < delays.length) {
+        if (attempt < delays.length) {
           logger.warn('transfer', '《' + title.title + '》转存临时失败（' + verdict.reason + '），'
             + Math.round(delays[attempt] / 1000) + ' 秒后重试同一条（第 ' + (attempt + 2) + '/' + (delays.length + 1) + ' 次）');
           logEvent(detail, '转存临时失败，重试同一条：' + e.message);
@@ -802,15 +1102,25 @@ async function processSubscription(titleId, origin, opts = {}) {
           await sleep(delays[attempt]);
           continue;
         }
-        logger.error('transfer', '《' + title.title + '》转存/整理失败，换下一条：' + e.message, e);
-        logEvent(detail, '转存/整理失败，换下一条：' + e.message);
+        logger.error('transfer', '《' + title.title + '》转存失败，换下一条：' + e.message, e);
+        logEvent(detail, '转存失败，换下一条：' + e.message);
         break; // 换下一条候选，不再直接放弃
       }
       }
     }
+    if (existingStrm.length && !tempFailure && washSkipReason) {
+      // 已有版本保留：其余候选均未通过洗版判定（更差/同版），不转存更差资源，状态完成不误报等待
+      clearPreferred(detail);
+      delete detail._washReason;
+      if (washSkipReason) logEvent(detail, washSkipReason);
+      setStatus(sub, 'done', detail);
+      return;
+    }
     if (tempFailure) {
       scheduleRetry(titleId, origin, detail);
-      detail.lastError = '全部候选转存/整理失败，已安排 ' + Math.round(retryLaterMs() / 60000) + ' 分钟后自动再试'
+      if (detail.retryCapped) clearPreferred(detail);
+      detail.lastError = '全部候选转存失败，已安排 '
+        + (detail.retryCapped ? humanDelay(searchAgainMs()) + '后自动再找新资源（临时失败重试已达上限）' : Math.round(retryLaterMs() / 60000) + ' 分钟后自动再试')
         + (lastErr ? '（' + lastErr.message + '）' : '');
       logger.warn('transfer', '《' + title.title + '》' + detail.lastError);
       logEvent(detail, detail.lastError);
@@ -818,13 +1128,13 @@ async function processSubscription(titleId, origin, opts = {}) {
       notify('failed', '处理失败：《' + title.title + '》' + detail.lastError);
       return;
     }
-    logger.warn('transfer', '《' + title.title + '》全部 115 资源均为坏链，等待新资源' + (lastErr ? '（' + lastErr.message + '）' : ''));
-    detail.lastError = '全部 115 资源均为坏链，等待新资源' + (lastErr ? '（' + lastErr.message + '）' : '');
-    if (!preferredId && !preferredIds.length) {
-      // 长间隔后自动再找新资源（重跑时无可用候选会触发搜索），不用手动重试
-      scheduleSearchAgain(titleId, origin, detail);
-      detail.lastError += '，已安排' + humanDelay(searchAgainMs()) + '后自动再找';
-    }
+    logger.warn('transfer', '《' + title.title + '》全部 115 资源均为坏链/不可用，等待新资源' + (lastErr ? '（' + lastErr.message + '）' : ''));
+    detail.lastError = '全部 115 资源均为坏链/不可用，等待新资源' + (lastErr ? '（' + lastErr.message + '）' : '');
+    clearPreferred(detail);
+    delete detail._washReason;
+    // 长间隔后自动再找新资源（重跑时无可用候选会触发搜索），不用手动重试
+    scheduleSearchAgain(titleId, origin, detail);
+    detail.lastError += '，已安排' + humanDelay(searchAgainMs()) + '后自动再找';
     logEvent(detail, detail.lastError);
     setStatus(sub, 'waiting', detail);
   } catch (e) {
@@ -832,6 +1142,8 @@ async function processSubscription(titleId, origin, opts = {}) {
     if (sub) {
       const detail = sub.detail || {};
       logger.error('system', '流水线异常（' + titleId + '）：' + e.message, e);
+      clearPreferred(detail);
+      delete detail._washReason;
       detail.lastError = e.message;
       logEvent(detail, '流水线异常：' + e.message);
       setStatus(sub, 'failed', detail);
@@ -863,15 +1175,18 @@ function resumeOnStartup(origin) {
       setImmediate(() => processSubscription(s.titleId, origin).catch(() => {}));
       continue;
     }
-    if (s.status !== 'waiting') continue;
-    const detail = s.detail || {};
-    if (detail.usedResourceId || detail.preferredResourceId || (detail.preferredResourceIds || []).length) continue;
+    const detail0 = s.detail || {};
+    const doneWithMissing = s.status === 'done' && Array.isArray(detail0.missingEpisodes) && detail0.missingEpisodes.length > 0;
+    if (s.status !== 'waiting' && !doneWithMissing) continue;
+    const detail = detail0;
+    if (detail.preferredResourceId || (detail.preferredResourceIds || []).length) continue;
+    if (detail.usedResourceId && !doneWithMissing) continue;
     const remain = detail.nextSearchAt ? detail.nextSearchAt - Date.now() : null;
     const delay = remain != null && remain > 0
       ? Math.min(remain, searchAgainMs())
       : Math.min(searchAgainMs(), 60 * 1000);
     scheduleSearchAgain(s.titleId, origin, detail, delay);
-    db.updateSubscription(s.id, 'waiting', detail);
+    db.updateSubscription(s.id, doneWithMissing ? 'done' : 'waiting', detail);
     n++;
     logger.info('system', '重启恢复订阅：《' + (s.title || s.titleId) + '》等待资源，已安排' + humanDelay(delay) + '后自动再找');
   }
@@ -885,8 +1200,8 @@ function subscribe(titleId, origin, preferredResourceId, preferredResourceIds) {
   const sub = db.createSubscription(titleId);
   if (preferredResourceId || (preferredResourceIds && preferredResourceIds.length)) {
     const detail = sub.detail || {};
-    if (preferredResourceId) detail.preferredResourceId = Number(preferredResourceId);
-    if (preferredResourceIds && preferredResourceIds.length) detail.preferredResourceIds = preferredResourceIds.map(Number);
+    if (preferredResourceId) { detail.preferredResourceId = Number(preferredResourceId); delete detail.preferredResourceIds; }
+    if (preferredResourceIds && preferredResourceIds.length) { detail.preferredResourceIds = preferredResourceIds.map(Number); delete detail.preferredResourceId; }
     db.updateSubscription(sub.id, sub.status === 'done' ? 'done' : 'waiting', detail);
     sub.detail = detail;
   }
@@ -901,7 +1216,7 @@ async function approveReview(subscriptionId, origin) {
   if (running.has(sub.titleId)) throw new Error('该订阅正在处理中，请稍后再确认');
   running.add(sub.titleId);
   try { return await approveReviewInner(sub, subscriptionId, origin); }
-  finally { running.delete(sub.titleId); }
+  finally { releaseTitle(sub.titleId); }
 }
 async function approveReviewInner(sub, subscriptionId, origin) {
   const detail = sub.detail || {};
@@ -913,16 +1228,31 @@ async function approveReviewInner(sub, subscriptionId, origin) {
   logger.info('organize', '人工确认整理计划，开始落位（订阅 ' + subscriptionId + '）');
   logEvent(detail, '人工确认整理计划，开始落位');
   db.addOrganizeRecord({ subscriptionId: sub.id, titleId: sub.titleId, kind: 'review_approve', detail: { files: plan.actions.length } });
+  // 待确认计划携带 merge/洗版范围/版本分（旧计划无此字段时按 plan 季集与已入库集推导，补集不误洗）
+  const existingEps = new Set(db.listStrmFiles(sub.titleId).filter(f => f.episode > 0).map(f => f.season + ':' + f.episode));
+  const planEpKeys = plan.actions.filter(a => a.episode > 0).map(a => a.season + ':' + a.episode);
+  const derivedMerge = planEpKeys.length > 0 && existingEps.size > 0 && !planEpKeys.some(k => existingEps.has(k));
+  const finishOpts = {
+    merge: pending.merge != null ? !!pending.merge : derivedMerge,
+    washReplace: pending.washReplace != null ? !!pending.washReplace : undefined,
+    washScopeKeys: pending.washScopeKeys,
+    usedScore: pending.usedScore,
+    preserveScore: pending.preserveScore,
+    seasonScores: pending.seasonScores,
+    usedResourceIds: pending.usedResourceIds
+  };
   try {
-    await finishOrganize(title, sub, detail, plan, cand, origin, detail._washReason || '人工确认');
+    await finishOrganize(title, sub, detail, plan, cand, origin, detail._washReason || '人工确认', finishOpts);
   } catch (e) {
     logger.error('organize', '人工确认整理失败：' + e.message, e);
     logEvent(detail, '人工确认整理失败：' + e.message + '（文件保留在待整理，未移动）');
     db.addOrganizeRecord({ subscriptionId: sub.id, titleId: sub.titleId, kind: 'organize_failed', detail: { reason: e.message } });
+    clearPreferred(detail);
     setStatus(sub, 'needs_review', detail);
     throw e;
   }
   delete detail._washReason;
+  clearPreferred(detail);
   db.updateSubscription(sub.id, 'done', detail);
   return db.getSubscription(sub.titleId);
 }
@@ -931,8 +1261,11 @@ async function approveReviewInner(sub, subscriptionId, origin) {
 function skipReview(subscriptionId) {
   const sub = db.listSubscriptions().find(s => s.id === Number(subscriptionId));
   if (!sub) throw new Error('订阅不存在');
+  if (running.has(sub.titleId)) throw new Error('该订阅正在处理中，请稍后再跳过');
   const detail = sub.detail || {};
   delete detail.pendingPlan;
+  delete detail._washReason;
+  clearPreferred(detail);
   logEvent(detail, '已跳过本次整理，文件保留在待整理目录');
   db.addOrganizeRecord({ subscriptionId: sub.id, titleId: sub.titleId, kind: 'review_skip', detail: {} });
   setStatus(sub, detail.usedResourceId ? 'done' : 'waiting', detail);
@@ -987,13 +1320,17 @@ async function previewPending() {
   return { items };
 }
 
-/** 手动整理待整理：高置信直接落位，低置信转待确认 */
-async function organizePending(origin) {
+/** 手动整理待整理：高置信直接落位，低置信转待确认。全局整理锁内执行（离线回调同走此路），逐 title 占用防与流水线/取消并发 */
+function organizePending(origin) {
+  return withOrganizeLock(() => organizePendingInner(origin));
+}
+async function organizePendingInner(origin) {
   const preview = await previewPending();
   const results = [];
   for (const item of preview.items) {
     if (!item.subscriptionId) { results.push({ name: item.name, result: 'skipped', reason: item.reason }); continue; }
-    if (running.has(item.titleId)) { results.push({ title: item.title, result: 'skipped', reason: '该订阅正在处理中' }); continue; }
+    if (!tryAcquireTitle(item.titleId)) { results.push({ title: item.title, result: 'skipped', reason: '该订阅正在处理中' }); continue; }
+    try {
     const sub = db.getSubscription(item.titleId);
     if (!sub) continue;
     if (item.confidence !== 'high' || !item.actions.length) {
@@ -1007,12 +1344,19 @@ async function organizePending(origin) {
           const title = db.getTitle(item.titleId);
           const files = await pan.listRecursive(dir.id);
           const plan = organize.planOrganize(title, files);
+          const existingEps = new Set(db.listStrmFiles(item.titleId).filter(f => f.episode > 0).map(f => f.season + ':' + f.episode));
+          const planEpKeys = plan.actions.filter(a => a.episode > 0).map(a => a.season + ':' + a.episode);
           detail.pendingPlan = {
             actions: plan.actions, skipped: plan.skipped, reason: plan.reason,
             category: plan.category, categoryReason: plan.categoryReason,
-            workDirId: dir.id, candidateId: detail.usedResourceId || null, at: Date.now()
+            workDirId: dir.id,
+            candidateId: (detail.pendingPlan && detail.pendingPlan.candidateId) || detail.preferredResourceId || detail.usedResourceId || null,
+            at: Date.now(),
+            merge: planEpKeys.length > 0 && existingEps.size > 0 && !planEpKeys.some(k => existingEps.has(k)),
+            washScopeKeys: planEpKeys.length ? planEpKeys : undefined
           };
           logEvent(detail, '手动整理：低置信进待确认：' + plan.reason);
+          clearPreferred(detail);
           setStatus(sub, 'needs_review', detail);
         }
       }
@@ -1032,8 +1376,16 @@ async function organizePending(origin) {
       || db.listResources(item.titleId).find(r => !r.dead)
       || { id: detail.usedResourceId || 0, name: item.title, quality: '', score: 0 };
     logEvent(detail, '手动整理待整理目录，开始落位');
+    const existingStrm = db.listStrmFiles(item.titleId);
+    const existingEps = new Set(existingStrm.filter(f => f.episode > 0).map(f => f.season + ':' + f.episode));
+    const planEpKeys = plan.actions.filter(a => a.episode > 0).map(a => a.season + ':' + a.episode);
+    const merge = planEpKeys.length > 0 && existingEps.size > 0 && !planEpKeys.some(k => existingEps.has(k));
     try {
-      await finishOrganize(title, sub, detail, plan, cand, origin, '手动整理');
+      await finishOrganize(title, sub, detail, plan, cand, origin, merge ? '手动整理补集' : '手动整理', {
+        merge,
+        washReplace: existingStrm.length > 0 && !merge,
+        washScopeKeys: planEpKeys.length ? planEpKeys : undefined
+      });
     } catch (e) {
       logEvent(detail, '手动整理失败：' + e.message + '（文件保留在待整理，未移动）');
       db.addOrganizeRecord({ subscriptionId: sub.id, titleId: item.titleId, kind: 'organize_failed', detail: { reason: e.message } });
@@ -1041,8 +1393,11 @@ async function organizePending(origin) {
       results.push({ title: item.title, result: 'failed', reason: e.message });
       continue;
     }
+    clearPreferred(detail);
+    delete detail._washReason;
     db.updateSubscription(sub.id, 'done', detail);
     results.push({ title: item.title, result: 'done' });
+    } finally { releaseTitle(item.titleId); }
   }
   db.addOrganizeRecord({ kind: 'manual', detail: { results } });
   return { results };
@@ -1058,7 +1413,11 @@ async function organizePending(origin) {
 async function cancelSubscription(subscriptionId, { deleteFiles = false } = {}) {
   const sub = db.listSubscriptions().find(x => x.id === Number(subscriptionId));
   if (!sub) throw new Error('订阅不存在');
-  if (running.has(sub.titleId)) throw new Error('该订阅正在处理中，请稍后再取消');
+  if (!tryAcquireTitle(sub.titleId)) throw new Error('该订阅正在处理中，请稍后再取消');
+  try { return await cancelSubscriptionInner(sub, deleteFiles); }
+  finally { releaseTitle(sub.titleId); }
+}
+async function cancelSubscriptionInner(sub, deleteFiles) {
   // 临时失败重试与无资源定时再找共用 retryTimers，取消时一并清掉
   const timer = retryTimers.get(sub.titleId);
   if (timer) { clearTimeout(timer); retryTimers.delete(sub.titleId); }
@@ -1118,5 +1477,5 @@ async function cancelSubscription(subscriptionId, { deleteFiles = false } = {}) 
 
 module.exports = {
   subscribe, processSubscription, resumeOnStartup, ensureDirs, ensureCategoryPath, ensureAllCategoryDirs, existingCategoryPaths, transferCandidate, applyPlan,
-  washDecision, effectiveScore, qualityInfo, approveReview, skipReview, previewPending, organizePending, processGroupResources, verifyDead, finishOrganize, setStatus, isLocalFsError, cancelSubscription, hasRetryTimer, searchAgainMs
+  washDecision, effectiveScore, qualityInfo, approveReview, skipReview, previewPending, organizePending, processGroupResources, verifyDead, finishOrganize, setStatus, isLocalFsError, cancelSubscription, hasRetryTimer, searchAgainMs, withOrganizeLock, withDirsLock, isTitleRunning, tryAcquireTitle, releaseTitle, clearPreferred
 };
