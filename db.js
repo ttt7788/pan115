@@ -8,6 +8,7 @@ fs.mkdirSync(DATA_DIR, { recursive: true });
 const db = new DatabaseSync(path.join(DATA_DIR, 'pan115.db'));
 db.exec(`
 PRAGMA journal_mode=WAL;
+PRAGMA busy_timeout=5000;
 CREATE TABLE IF NOT EXISTS titles (
   id TEXT PRIMARY KEY,               -- 复合身份 movie:123 / tv:456
   tmdb_id INTEGER NOT NULL,
@@ -104,17 +105,48 @@ CREATE TABLE IF NOT EXISTS plugins (
 
 const now = () => Date.now();
 
+/** 空值判定：null/undefined/空串/空数组/空对象不覆盖已有详情数据 */
+function isEmptyVal(v) {
+  return v == null || v === '' || (Array.isArray(v) && !v.length)
+    || (typeof v === 'object' && !Array.isArray(v) && !Object.keys(v).length);
+}
+/** extra 深合并：简略数据（榜单/搜索）不冲掉详情字段（演职/季信息/imdb 等） */
+function mergeExtra(oldExtra, newExtra) {
+  const out = { ...(oldExtra && typeof oldExtra === 'object' ? oldExtra : {}) };
+  for (const [k, v] of Object.entries(newExtra && typeof newExtra === 'object' ? newExtra : {})) {
+    if (isEmptyVal(v)) continue;
+    if (typeof v === 'number' && v === 0 && typeof out[k] === 'number' && out[k] !== 0) continue;
+    if (v && typeof v === 'object' && !Array.isArray(v)
+      && out[k] && typeof out[k] === 'object' && !Array.isArray(out[k])) {
+      out[k] = mergeExtra(out[k], v);
+    } else out[k] = v;
+  }
+  return out;
+}
 function upsertTitle(t) {
+  const exist = getTitle(t.id);
+  const pick = (v, old) => (isEmptyVal(v) ? (old === undefined ? null : old) : v);
+  const merged = {
+    title: pick(t.title, exist && exist.title) || '',
+    originalTitle: pick(t.originalTitle, exist && exist.originalTitle) || '',
+    year: pick(t.year, exist && exist.year),
+    poster: pick(t.poster, exist && exist.poster),
+    backdrop: pick(t.backdrop, exist && exist.backdrop),
+    overview: pick(t.overview, exist && exist.overview),
+    rating: (Number(t.rating) > 0 ? Number(t.rating) : (exist ? exist.rating : 0)) || 0,
+    genres: (t.genres && t.genres.length) ? t.genres : (exist ? exist.genres : []),
+    seasons: (t.seasons && t.seasons.length) ? t.seasons : (exist ? exist.seasons : null),
+    extra: mergeExtra(exist && exist.extra, t.extra)
+  };
   db.prepare(`INSERT INTO titles(id,tmdb_id,media_type,title,original_title,year,poster,backdrop,overview,rating,genres,seasons,extra,updated_at)
     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     ON CONFLICT(id) DO UPDATE SET title=excluded.title,original_title=excluded.original_title,year=excluded.year,
-      poster=COALESCE(excluded.poster,poster),backdrop=COALESCE(excluded.backdrop,backdrop),
-      overview=COALESCE(excluded.overview,overview),rating=excluded.rating,genres=excluded.genres,
-      seasons=COALESCE(excluded.seasons,seasons),extra=excluded.extra,updated_at=excluded.updated_at`)
-    .run(t.id, t.tmdbId, t.mediaType, t.title || '', t.originalTitle || '', t.year || null,
-      t.poster || null, t.backdrop || null, t.overview || null, t.rating || 0,
-      JSON.stringify(t.genres || []), t.seasons ? JSON.stringify(t.seasons) : null,
-      JSON.stringify(t.extra || {}), now());
+      poster=excluded.poster,backdrop=excluded.backdrop,overview=excluded.overview,rating=excluded.rating,
+      genres=excluded.genres,seasons=excluded.seasons,extra=excluded.extra,updated_at=excluded.updated_at`)
+    .run(t.id, t.tmdbId, t.mediaType, merged.title, merged.originalTitle, merged.year || null,
+      merged.poster || null, merged.backdrop || null, merged.overview || null, merged.rating,
+      JSON.stringify(merged.genres || []), merged.seasons ? JSON.stringify(merged.seasons) : null,
+      JSON.stringify(merged.extra || {}), now());
   return getTitle(t.id);
 }
 
@@ -297,6 +329,7 @@ function exportLogs(filter = {}, cap = 20000) {
     .all(...w.args, Math.min(50000, Math.max(1, cap))).reverse().map(rowToLog);
 }
 function clearLogs() { db.prepare('DELETE FROM logs').run(); }
+function maxLogId() { return Number(db.prepare('SELECT MAX(id) AS m FROM logs').get().m || 0); }
 function cleanupLogs(cutoffAt) {
   return Number(db.prepare('DELETE FROM logs WHERE at<?').run(cutoffAt).changes || 0);
 }
@@ -335,6 +368,17 @@ function upsertCatalogTitle(t, source) {
     .run(t.id, JSON.stringify(sources), Number((t.extra && t.extra.popularity) || 0),
       String((t.extra && t.extra.releaseDate) || ''), row ? row.first_seen_at : ts, ts);
   return { isNew: !row };
+}
+
+/** 同一轮采集重复标题：只补 catalog 来源与最近采集时间，不再重复 upsert titles */
+function addCatalogSource(titleId, source) {
+  const row = db.prepare('SELECT sources FROM catalog WHERE title_id=?').get(titleId);
+  if (!row) return false;
+  const sources = safeJson(row.sources || '[]', []);
+  if (source && !sources.includes(source)) sources.push(source);
+  db.prepare('UPDATE catalog SET sources=?, last_seen_at=? WHERE title_id=?')
+    .run(JSON.stringify(sources), now(), titleId);
+  return true;
 }
 
 function catalogWhere({ type, genre, year, q } = {}) {
@@ -423,7 +467,7 @@ module.exports = {
   getSubscription, createSubscription, updateSubscription, listSubscriptions, deleteSubscription, getResource,
   addOrganizeRecord, listOrganizeRecords,
   addStrmFile, getStrmFile, listStrmFiles, listAllStrmFiles, deleteStrmFiles, deleteStrmFile, updateStrmPickcode, updateStrmRelPath,
-  insertLogs, queryLogs, exportLogs, clearLogs, cleanupLogs,
-  upsertCatalogTitle, listCatalog, catalogStats, getMeta, setMeta,
+  insertLogs, queryLogs, exportLogs, clearLogs, cleanupLogs, maxLogId,
+  upsertCatalogTitle, addCatalogSource, listCatalog, catalogStats, getMeta, setMeta,
   getPluginState, setPluginState, deletePluginState
 };
