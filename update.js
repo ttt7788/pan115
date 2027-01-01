@@ -10,7 +10,7 @@ const ROOT = __dirname;
 const FILES = [
   'server.js', 'config.js', 'db.js', 'logger.js', 'metadata.js', 'notify.js',
   'organize.js', 'pan115.js', 'pipeline.js', 'quality.js', 'resource-group.js',
-  'search.js', 'strm.js', 'play-proxy.js', 'proxy-fetch.js', 'offline.js', 'manual-organize.js', 'paths.js', 'subtitle.js', 'tmdb.js', 'collector.js', 'plugin.js', 'update.js', 'PLUGIN.md', 'plugins/example/plugin.json', 'plugins/example/index.js',
+  'search.js', 'strm.js', 'play-proxy.js', 'proxy-fetch.js', 'offline.js', 'manual-organize.js', 'paths.js', 'subtitle.js', 'tmdb.js', 'collector.js', 'plugin.js', 'update.js', 'PLUGIN.md',
   'public/app.js', 'public/style.css', 'public/index.html', 'public/vendor/artplayer.js', 'public/vendor/LICENSE'
 ];
 
@@ -115,7 +115,7 @@ async function pullUpdate(source, key, opts) {
   progress({ phase: 'comparing', message: '正在比对文件清单…', percent: 10 });
   const local = new Map(manifest().map(f => [f.name, f.sha256]));
   // 接受清单内全部安全路径（新模块不在本地旧清单里也要能拉，避免 server.js 先更新后缺模块）
-  const safeName = n => /^[A-Za-z0-9._-]+\.js$/.test(n) || n === 'PLUGIN.md' || /^plugins\/example\/[A-Za-z0-9._-]+$/.test(n) || /^public\/[A-Za-z0-9._/-]+$/.test(n) && !n.includes('..'); // 只更新示例插件，用户已安装插件永不覆盖
+  const safeName = n => /^[A-Za-z0-9._-]+\.js$/.test(n) || n === 'PLUGIN.md' || /^public\/[A-Za-z0-9._/-]+$/.test(n) && !n.includes('..'); // 用户已安装插件永不覆盖（在线插件走插件中心安装）
   const changed = remote.filter(f => safeName(f.name) && local.get(f.name) !== f.sha256);
   if (!changed.length) {
     progress({ phase: 'done', message: '已是最新代码，无需更新', percent: 100, current: 0, total: 0 });
