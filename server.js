@@ -24,6 +24,7 @@ const offline = require('./offline');
 const manualOrganize = require('./manual-organize');
 const strmLib = require('./strm');
 const collector = require('./collector');
+const plugins = require('./plugin');
 const playProxy = require('./play-proxy');
 const { proxyFetch, parseProxy, resolveProxy, testProxy } = require('./proxy-fetch');
 
@@ -92,6 +93,21 @@ function readBody(req) {
       if (!chunks.length) return resolve({});
       try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { reject(new Error('JSON 解析失败')); }
     });
+    req.on('error', reject);
+  });
+}
+function readRawBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    let settled = false;
+    req.on('data', c => {
+      if (settled) return;
+      size += c.length;
+      if (size > maxBytes) { settled = true; reject(new Error('安装包过大（上限 ' + Math.round(maxBytes / 1024 / 1024) + 'MB）')); req.destroy(); }
+      else chunks.push(c);
+    });
+    req.on('end', () => { if (!settled) resolve(Buffer.concat(chunks)); });
     req.on('error', reject);
   });
 }
@@ -365,7 +381,7 @@ const server = http.createServer(async (req, res) => {
         title = db.upsertTitle(t);
       }
       const beforeCodes = new Set(db.listResources(id).map(r => r.shareCode));
-      const found = await search.searchResources(title.title, title.year);
+      const found = await search.searchResources(title.title, title.year, { mediaType: title.mediaType, tmdbId: title.tmdbId, titleId: title.id });
       const found115 = Array.isArray(found) ? found : (found.resources || []);
       const magnets = Array.isArray(found) ? [] : (found.magnets || []);
       if (found115.length) db.upsertResources(id, found115);
@@ -387,6 +403,7 @@ const server = http.createServer(async (req, res) => {
       || pathname.startsWith('/api/settings') || pathname.startsWith('/api/organize')
       || pathname.startsWith('/api/pan115') || pathname.startsWith('/api/logs')
       || pathname.startsWith('/api/offline') || pathname.startsWith('/api/catalog')
+      || pathname.startsWith('/api/plugins')
       || pathname === '/api/strm-subtitle';
     if (needAuth && !authed) return sendJson(res, 401, { error: '后台功能，请先登录' });
 
@@ -407,6 +424,38 @@ const server = http.createServer(async (req, res) => {
       if (collector.status().running) return sendJson(res, 200, { ok: true, running: true });
       collector.collectNow({ manual: true }).catch(e => logger.error('catalog', '手动采集失败：' + e.message, e));
       return sendJson(res, 200, { ok: true, running: true });
+    }
+
+    /* 插件中心：列表/启停/配置/卸载/zip 与 URL 安装（全部后台登录） */
+    if (pathname === '/api/plugins' && req.method === 'GET') {
+      return sendJson(res, 200, { list: plugins.list(), apiVersion: plugins.API_VERSION });
+    }
+    if (pathname === '/api/plugins/install-zip' && req.method === 'POST') {
+      const buf = await readRawBody(req, 10 * 1024 * 1024);
+      try {
+        const info = await plugins.installFromZip(buf);
+        return sendJson(res, 200, { ok: true, plugin: info });
+      } catch (e) { return sendJson(res, 400, { error: e.message }); }
+    }
+    if (pathname === '/api/plugins/install-url' && req.method === 'POST') {
+      const body = await readBody(req);
+      try {
+        const info = await plugins.installFromUrl(body.url);
+        return sendJson(res, 200, { ok: true, plugin: info });
+      } catch (e) { return sendJson(res, 400, { error: e.message }); }
+    }
+    const pluginMatch = /^\/api\/plugins\/([a-z0-9][a-z0-9_-]{1,63})(?:\/(enable|disable|config))?$/.exec(pathname);
+    if (pluginMatch && (req.method === 'POST' || req.method === 'DELETE')) {
+      const [, pid, action] = pluginMatch;
+      try {
+        if (req.method === 'DELETE' && !action) return sendJson(res, 200, await plugins.uninstall(pid));
+        if (action === 'enable') return sendJson(res, 200, { ok: true, plugin: await plugins.setEnabled(pid, true) });
+        if (action === 'disable') return sendJson(res, 200, { ok: true, plugin: await plugins.setEnabled(pid, false) });
+        if (action === 'config') {
+          const body = await readBody(req);
+          return sendJson(res, 200, { ok: true, plugin: await plugins.saveConfig(pid, body.config || {}) });
+        }
+      } catch (e) { return sendJson(res, 400, { error: e.message }); }
     }
 
     if (pathname === '/api/offline' && req.method === 'POST') {
@@ -849,6 +898,7 @@ if (require.main === module) {
       const resumed = pipeline.resumeOnStartup(config.get().publicBaseUrl || ('http://127.0.0.1:' + port));
       if (resumed) logger.info('system', '重启恢复：' + resumed + ' 个订阅自动续跑');
     } catch (e) { logger.error('system', '重启恢复失败：' + e.message, e); }
+    plugins.init().catch(e => logger.error('plugin', '插件初始化失败：' + e.message, e));
     try { collector.startScheduler(); } catch (e) { logger.error('catalog', '采集调度启动失败：' + e.message, e); }
     });
   };
