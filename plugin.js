@@ -23,7 +23,9 @@ const MAX_FILES = 500;
 const SOURCE_TIMEOUT_MS = 30000;
 const ACTION_TIMEOUT_MS = 180000; // 工具动作（如清空回收站分批删除）给 3 分钟
 const LOAD_TIMEOUT_MS = 30000;
-const KNOWN_PERMISSIONS = ['resource', 'network', 'config', 'action', 'pan115'];
+const KNOWN_PERMISSIONS = ['resource', 'network', 'config', 'action', 'pan115', 'schedule'];
+const SCHEDULE_TICK_MS = 30000;               // 定时任务检查间隔
+const SCHEDULE_WINDOW_MS = 10 * 60 * 1000;    // 到点后 10 分钟内触发（重启/卡顿容错；错过更久当天跳过，不补跑破坏性任务）
 const ID_RE = /^[a-z0-9][a-z0-9_-]{1,63}$/;
 const VERSION_RE = /^\d+(\.\d+){0,3}$/;
 
@@ -46,8 +48,11 @@ function checkAppVersion(name, minAppVersion, action) {
   throw new Error(msg);
 }
 
-/** 已加载插件运行时：id -> { manifest, dir, resourceSources:[], actions:[], deactivate } */
+/** 已加载插件运行时：id -> { resourceSources:[], actions:[], schedules:[], deactivate } */
 const loaded = new Map();
+/** 定时任务统一调度器 timer（无已加载定时任务时停掉） */
+let scheduleTimer = null;
+let scheduleTicking = false;
 /** 扫描结果缓存（含未启用/加载失败）：id -> info */
 let scanned = new Map();
 
@@ -155,6 +160,10 @@ function publicInfo(info) {
     actions: loaded.has(info.id)
       ? loaded.get(info.id).actions.map(a => ({ id: a.id, label: a.label, description: a.description, confirm: a.confirm, danger: a.danger }))
       : [],
+    // 定时任务（仅已加载时有，主程序统一调度）
+    schedules: loaded.has(info.id)
+      ? loaded.get(info.id).schedules.map(s => ({ id: s.id, label: s.label }))
+      : [],
   };
 }
 
@@ -174,6 +183,107 @@ function requirePermission(manifest, perm, what) {
   if (!manifest.permissions.includes(perm)) {
     throw new Error('插件「' + manifest.name + '」未声明 ' + perm + ' 权限，不能' + what + '（在 plugin.json permissions 里加上）');
   }
+}
+
+/* ---------------- 定时任务统一调度 ---------------- */
+
+/** 解析每天执行时间 "04:30"（也接受 "4:30"），不合法返回 null */
+function parseDailyTime(str) {
+  const m = String(str == null ? '' : str).trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return null;
+  const hour = Number(m[1]), minute = Number(m[2]);
+  if (hour > 23 || minute > 59) return null;
+  return { hour, minute };
+}
+
+function localDateKey(d) {
+  const p = n => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+}
+
+/** 某插件某定时任务上次尝试日期（持久化在插件状态 config 内部字段，重启不重复跑） */
+function scheduleLastAttempt(pluginId, scheduleId) {
+  const state = db.getPluginState(pluginId);
+  const attempts = state && state.config && state.config.__scheduleAttempts;
+  return (attempts && attempts[scheduleId]) || '';
+}
+
+/** 执行前先落盘尝试日期：失败（含密码错误）当天也不再重试，重启不补跑 */
+function markScheduleAttempt(pluginId, scheduleId, dateKey) {
+  const state = db.getPluginState(pluginId) || { enabled: true, config: {} };
+  const config = { ...(state.config || {}) };
+  config.__scheduleAttempts = { ...(config.__scheduleAttempts || {}), [scheduleId]: dateKey };
+  db.setPluginState(pluginId, { enabled: !!state.enabled, config });
+}
+
+function ensureScheduler() {
+  if (scheduleTimer) return;
+  scheduleTimer = setInterval(() => {
+    tickSchedules().catch(e => logger.warn('plugin', '定时任务调度异常：' + e.message));
+  }, SCHEDULE_TICK_MS);
+  if (scheduleTimer.unref) scheduleTimer.unref();
+}
+
+function stopSchedulerIfIdle() {
+  const any = [...loaded.values()].some(r => r.schedules && r.schedules.length);
+  if (!any && scheduleTimer) { clearInterval(scheduleTimer); scheduleTimer = null; }
+}
+
+/**
+ * 定时任务检查（每 30 秒）：到点且今天还没尝试过才执行，每天最多一次。
+ * 插件禁用/卸载后 runtime 已移除，自然不再触发；重启后插件重新加载注册，调度自动恢复。
+ * 返回本次实际执行的任务数（自检 mock 用，可传假 now）。
+ */
+async function tickSchedules(now) {
+  if (scheduleTicking) return 0;
+  scheduleTicking = true;
+  let ran = 0;
+  try {
+    const at = now instanceof Date ? now : new Date();
+    const today = localDateKey(at);
+    for (const [pluginId, runtime] of [...loaded.entries()]) {
+      for (const s of runtime.schedules || []) {
+        if (s.running) continue;
+        let enabled, timeStr;
+        try { enabled = s.enabledFn(); timeStr = s.timeFn(); }
+        catch (e) {
+          logger.warn('plugin', '插件「' + s.pluginName + '」定时任务「' + s.label + '」读取配置失败：' + e.message);
+          continue;
+        }
+        if (!enabled) continue;
+        const parsed = parseDailyTime(timeStr);
+        if (!parsed) {
+          const warnKey = today + '|' + String(timeStr);
+          if (s.warnedKey !== warnKey) {
+            s.warnedKey = warnKey;
+            logger.warn('plugin', '插件「' + s.pluginName + '」定时任务「' + s.label + '」执行时间不合法（应为如 04:30）：' + String(timeStr));
+          }
+          continue;
+        }
+        const due = new Date(at.getFullYear(), at.getMonth(), at.getDate(), parsed.hour, parsed.minute, 0, 0);
+        const diff = at - due;
+        if (diff < 0 || diff > SCHEDULE_WINDOW_MS) continue; // 还没到点 / 错过太久当天跳过
+        if (scheduleLastAttempt(pluginId, s.id) === today) continue; // 今天已尝试过（含失败）
+        markScheduleAttempt(pluginId, s.id, today);
+        s.running = true;
+        ran++;
+        logger.info('plugin', '插件「' + s.pluginName + '」定时任务「' + s.label + '」开始执行（每天 '
+          + String(parsed.hour).padStart(2, '0') + ':' + String(parsed.minute).padStart(2, '0') + '）');
+        try {
+          const result = await withTimeout(s.fn(), ACTION_TIMEOUT_MS, '定时任务「' + s.label + '」');
+          const message = typeof result === 'string' ? result : (result && result.message) || '执行完成';
+          logger.info('plugin', '插件「' + s.pluginName + '」定时任务「' + s.label + '」完成：' + String(message).slice(0, 300));
+        } catch (e) {
+          logger.warn('plugin', '插件「' + s.pluginName + '」定时任务「' + s.label + '」失败（当天不再重试）：' + e.message);
+        } finally {
+          s.running = false;
+        }
+      }
+    }
+  } finally {
+    scheduleTicking = false;
+  }
+  return ran;
 }
 
 /** 给插件的 context API（见 PLUGIN.md） */
@@ -239,6 +349,29 @@ function makeContext(info, runtime) {
       });
     },
     /**
+     * 注册每天定时任务（主程序统一调度，权限 schedule）。
+     * ctx.scheduleDaily({ id, label, enabled, time }, fn)
+     * enabled/time 可为值或函数（函数每次检查时读最新配置，如 () => ctx.config.get('scheduleEnabled')）；
+     * time 为 "HH:MM"（24 小时制，本地时间）。到点后 10 分钟窗口内执行，每天最多尝试一次
+     * （失败含密码错误当天不重试，尝试日期落盘，重启不重复跑）；错过窗口当天跳过、不补跑。
+     * 插件禁用/卸载自动取消，重启后插件加载时重新注册恢复。fn 返回字符串或 { message }，结果写日志。
+     */
+    scheduleDaily(opts, fn) {
+      requirePermission(m, 'schedule', '注册定时任务');
+      if (typeof fn !== 'function') throw new Error('定时任务必须是函数');
+      const o = opts || {};
+      const label = String(o.label || o.name || m.name).slice(0, 60);
+      const id = String(o.id || label).trim();
+      if (!id || id.length > 80 || /[\s/]/.test(id)) throw new Error('定时任务 id 不合法：' + id);
+      if (runtime.schedules.some(s => s.id === id)) throw new Error('定时任务 id 重复：' + id);
+      runtime.schedules.push({
+        pluginId: m.id, pluginName: m.name, id, label, fn, running: false, warnedKey: '',
+        enabledFn: typeof o.enabled === 'function' ? o.enabled : () => o.enabled !== false,
+        timeFn: typeof o.time === 'function' ? o.time : () => (o.time == null ? '04:30' : o.time)
+      });
+      ensureScheduler();
+    },
+    /**
      * 访问本站已登录的 115 网盘账号（多端任意在线端，插件不用再填 Cookie）。
      * 只暴露受限方法：列目录、回收站列表/彻底删除。权限 pan115。
      */
@@ -271,7 +404,7 @@ function makeContext(info, runtime) {
 
 async function loadOne(info) {
   const m = info.manifest;
-  const runtime = { resourceSources: [], actions: [], deactivate: null };
+  const runtime = { resourceSources: [], actions: [], schedules: [], deactivate: null };
   const entryAbs = path.join(info.dir, m.entry);
   // 重新启用/更新后要拿到新代码：清 require 缓存（只清插件目录内文件）
   for (const key of Object.keys(require.cache)) {
@@ -281,11 +414,17 @@ async function loadOne(info) {
   const activate = typeof mod === 'function' ? mod : (mod && mod.activate);
   if (typeof activate !== 'function') throw new Error('入口没有导出 activate(ctx) 函数');
   runtime.deactivate = mod && typeof mod.deactivate === 'function' ? mod.deactivate : null;
-  await withTimeout(activate(makeContext(info, runtime)), LOAD_TIMEOUT_MS, '插件「' + m.name + '」启动');
+  try {
+    await withTimeout(activate(makeContext(info, runtime)), LOAD_TIMEOUT_MS, '插件「' + m.name + '」启动');
+  } catch (e) {
+    stopSchedulerIfIdle(); // activate 中途失败注册的定时任务不生效，调度器无任务时停掉
+    throw e;
+  }
   loaded.set(m.id, runtime);
   const caps = [
     runtime.resourceSources.length ? '资源搜索源×' + runtime.resourceSources.length : '',
-    runtime.actions.length ? '工具动作×' + runtime.actions.length : ''
+    runtime.actions.length ? '工具动作×' + runtime.actions.length : '',
+    runtime.schedules.length ? '定时任务×' + runtime.schedules.length : ''
   ].filter(Boolean).join('，');
   logger.info('plugin', '插件已加载：「' + m.name + '」v' + m.version + (caps ? '（' + caps + '）' : ''));
 }
@@ -293,7 +432,8 @@ async function loadOne(info) {
 async function unloadOne(id) {
   const runtime = loaded.get(id);
   if (!runtime) return;
-  loaded.delete(id);
+  loaded.delete(id); // 定时任务随 runtime 移除自动取消
+  stopSchedulerIfIdle();
   if (runtime.deactivate) {
     try { await withTimeout(runtime.deactivate(), 10000, '插件停用'); }
     catch (e) { logger.warn('plugin', '插件「' + id + '」停用回调失败：' + e.message); }
@@ -363,6 +503,11 @@ async function saveConfig(id, patch) {
   }
   db.setPluginState(id, { enabled: !!state.enabled, config });
   logger.info('plugin', '插件配置已保存：「' + info.manifest.name + '」');
+  const runtime = loaded.get(id);
+  if (runtime && runtime.schedules.length) {
+    logger.info('plugin', '插件「' + info.manifest.name + '」定时任务配置已更新（'
+      + runtime.schedules.map(s => s.label).join('、') + '），下次到点按新配置执行');
+  }
   return publicInfo(scan().get(id));
 }
 
@@ -667,6 +812,7 @@ module.exports = {
   init, list, setEnabled, saveConfig, uninstall,
   installFromZip, installFromUrl, onlineList, installOnline, compareVersion, normalizeOnlineEntry, ONLINE_INDEX_URL,
   searchPluginResources, runAction,
-  validateManifest, unzipPlugin, _loaded: loaded, _unloadOne: unloadOne, _scan: scan,
+  validateManifest, unzipPlugin, parseDailyTime, _tickSchedules: tickSchedules,
+  _loaded: loaded, _unloadOne: unloadOne, _scan: scan,
   _migrateLegacyTgChannels: migrateLegacyTgChannels
 };
