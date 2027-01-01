@@ -58,9 +58,23 @@ function resolveProxy(raw) {
   if (!p || p.toLowerCase() === 'env') {
     // NODE_USE_ENV_PROXY 已开时全局 fetch 自带环境代理（云端），不再手动 CONNECT，避免双重代理
     if (process.env.NODE_USE_ENV_PROXY === '1') return null;
-    return parseProxy(envProxy());
+    const env = envProxy();
+    if (!env) return null;
+    const parsedEnv = parseProxy(env);
+    if (!parsedEnv) {
+      // 环境变量写了代理却解析不了：明确报错，绝不静默直连（会连不上或绕过代理）
+      throw proxyFail('环境变量代理地址格式不对（应如 http://127.0.0.1:7890 或 socks5://127.0.0.1:10808），'
+        + '请检查 HTTP_PROXY/HTTPS_PROXY 或在设置→网络通知填写代理地址', 'PROXY_CONFIG');
+    }
+    return parsedEnv;
   }
-  return parseProxy(p);
+  const parsed = parseProxy(p);
+  if (!parsed) {
+    throw proxyFail('代理地址格式不对：' + p.slice(0, 80)
+      + '（应如 http://127.0.0.1:7890 或 socks5://127.0.0.1:10808），请检查设置→网络通知的代理地址',
+      'PROXY_CONFIG');
+  }
+  return parsed;
 }
 
 function currentProxy() {
@@ -158,10 +172,18 @@ function normalizeHeaders(headers) {
 
 function bodyToBuffer(body) {
   if (body == null) return null;
+  if (typeof body === 'string') return Buffer.from(body);
   if (Buffer.isBuffer(body)) return body;
-  if (body instanceof Uint8Array) return Buffer.from(body);
+  if (body instanceof Uint8Array) return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  if (body instanceof ArrayBuffer) return Buffer.from(body);
+  if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView && ArrayBuffer.isView(body)) {
+    return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  }
   if (body instanceof URLSearchParams) return Buffer.from(body.toString());
-  return Buffer.from(String(body));
+  // FormData/Blob/流等手动隧道路径无法序列化：明确抛错，不把 "[object FormData]" 发出去
+  const kind = (body && body.constructor && body.constructor.name) || typeof body;
+  throw new TypeError('proxyFetch 不支持的请求体类型：' + kind
+    + '（经代理时只支持字符串、Buffer、Uint8Array、ArrayBuffer、URLSearchParams）');
 }
 
 function proxyFail(message, code, cause) {
@@ -172,7 +194,8 @@ function proxyFail(message, code, cause) {
 }
 
 /** HTTP(S) 代理 CONNECT 隧道（与 movie-site rawGet 相同的 http.request 方式） */
-function connectHttpTunnel(proxy, targetHost, targetPort, signal) {
+function connectHttpTunnel(proxy, targetHost, targetPort, signal, opts) {
+  const timeoutMs = (opts && Number(opts.timeoutMs) > 0) ? Number(opts.timeoutMs) : CONNECT_TIMEOUT_MS;
   return new Promise((resolve, reject) => {
     if (signal && signal.aborted) return reject(abortError());
     let settled = false;
@@ -186,7 +209,7 @@ function connectHttpTunnel(proxy, targetHost, targetPort, signal) {
     const timer = setTimeout(() => {
       fail(proxyFail('代理连接失败：连接代理 ' + proxy.display + ' 超时，请检查设置→网络通知的代理地址与代理软件是否运行'
         + '；若代理软件是 v2rayN 等，也可试把地址改成 socks5://' + proxy.host + ':' + proxy.port, 'PROXY_CONNECT'));
-    }, CONNECT_TIMEOUT_MS);
+    }, timeoutMs);
     const cleanup = () => { clearTimeout(timer); if (signal) signal.removeEventListener('abort', onAbort); };
     const fail = e => {
       if (settled) return;
@@ -514,9 +537,28 @@ function requestOnce(url, opts, proxy) {
         req.end();
       };
       if (isHttps) {
-        // 隧道之上 TLS，再以 http.request 发送（movie-site rawGet 方式）
-        const tlsSock = tls.connect({ socket: tunnelSocket, servername: url.hostname, ALPNProtocols: ['http/1.1'] }, () => send(tlsSock));
+        // 隧道之上 TLS，再以 http.request 发送（movie-site rawGet 方式）；TLS 握手阶段单独限时
+        const tlsTimeoutMs = Number(opts.connectTimeoutMs) > 0 ? Number(opts.connectTimeoutMs) : CONNECT_TIMEOUT_MS;
+        let tlsSettled = false;
+        const tlsSock = tls.connect({ socket: tunnelSocket, servername: url.hostname, ALPNProtocols: ['http/1.1'] }, () => {
+          tlsSettled = true;
+          clearTimeout(tlsTimer);
+          send(tlsSock);
+        });
+        const tlsTimer = setTimeout(() => {
+          if (tlsSettled) return;
+          tlsSettled = true;
+          const e = new Error('TLS 握手超时（' + Math.round(tlsTimeoutMs / 1000) + ' 秒）');
+          e.code = 'ETIMEDOUT'; e.stage = 'tls'; e.timedOut = true;
+          try { tlsSock.destroy(); } catch { /* ignore */ }
+          if (signal) signal.removeEventListener('abort', onAbort);
+          reject(e);
+        }, tlsTimeoutMs);
         tlsSock.once('error', e => {
+          if (tlsSettled) return;
+          tlsSettled = true;
+          clearTimeout(tlsTimer);
+          if (!e.stage) e.stage = 'tls';
           if (signal) signal.removeEventListener('abort', onAbort);
           reject(e);
         });
@@ -546,13 +588,25 @@ function requestOnce(url, opts, proxy) {
     };
 
     if (!proxy) {
-      // 直连（本地/局域网目标，如 PanSou）：直接 TCP 连接，不经任何代理
+      // 直连（本地/局域网目标，如 PanSou）：直接 TCP 连接，不经任何代理；TCP 阶段限时
+      const tcpTimeoutMs = Number(opts.connectTimeoutMs) > 0 ? Number(opts.connectTimeoutMs) : CONNECT_TIMEOUT_MS;
       const sock = net.connect(targetPort, url.hostname);
-      sock.once('error', reject);
-      sock.once('connect', () => { sock.removeListener('error', reject); start(sock); });
+      const tcpTimer = setTimeout(() => {
+        const e = new Error('连接超时（' + Math.round(tcpTimeoutMs / 1000) + ' 秒）');
+        e.code = 'ETIMEDOUT'; e.stage = 'tcp'; e.timedOut = true;
+        try { sock.destroy(); } catch { /* ignore */ }
+        reject(e);
+      }, tcpTimeoutMs);
+      sock.once('error', e => { clearTimeout(tcpTimer); reject(e); });
+      sock.once('connect', () => {
+        clearTimeout(tcpTimer);
+        sock.removeAllListeners('error');
+        start(sock);
+      });
       if (signal) signal.addEventListener('abort', () => sock.destroy(abortError()), { once: true });
     } else if (isHttps || proxy.isSocks || proxy.protocol === 'https:') {
-      connectTunnel(proxy, url.hostname, targetPort, signal).then(start, reject);
+      connectTunnel(proxy, url.hostname, targetPort, signal,
+        { timeoutMs: Number(opts.connectTimeoutMs) > 0 ? Number(opts.connectTimeoutMs) : undefined }).then(start, reject);
     } else {
       start(null);
     }
@@ -594,17 +648,74 @@ async function proxyFetch(input, opts = {}) {
   const proxy = isPrivateHost(url.hostname) ? null : configured;
   const forceDirect = isPrivateHost(url.hostname) || opts.proxy === false;
   if ((!proxy && !forceDirect) || (url.protocol !== 'http:' && url.protocol !== 'https:')) {
-    const { proxy: _p, maxBytes: _m, ...fetchOpts } = opts;
+    // 原生 fetch 分支同样限长 + 超时：响应头等待限时，正文经 ProxyResponse 流式限长
+    const { proxy: _p, maxBytes, timeoutMs, connectTimeoutMs, ...fetchOpts } = opts;
     fetchOpts.headers = applyDefaultHeaders(url, normalizeHeaders(fetchOpts.headers));
+    const ctl = new AbortController();
+    const callerSignal = fetchOpts.signal;
+    const onAbort = () => { try { ctl.abort(callerSignal.reason); } catch { ctl.abort(); } };
+    if (callerSignal) {
+      if (callerSignal.aborted) onAbort();
+      else callerSignal.addEventListener('abort', onAbort, { once: true });
+    }
+    const limit = Number(timeoutMs) > 0 ? Number(timeoutMs)
+      : Number(connectTimeoutMs) > 0 ? Number(connectTimeoutMs) : 30000;
+    let timer = null;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const e = new Error('连接超时（' + Math.round(limit / 1000) + ' 秒）');
+        e.name = 'TimeoutError'; e.code = 'ETIMEDOUT';
+        try { ctl.abort(e); } catch { /* ignore */ }
+        reject(e);
+      }, limit);
+    });
+    let r;
     try {
-      return await fetch(url, fetchOpts);
+      const pending = Promise.resolve(fetch(url, { ...fetchOpts, signal: ctl.signal }));
+      pending.then(resp => { if (ctl.signal.aborted && resp && resp.body) resp.body.cancel().catch(() => {}); }, () => {});
+      r = await Promise.race([pending, timeout]);
     } catch (e) {
-      if (e.name === 'AbortError') throw e;
+      if (e.name === 'AbortError' || e.name === 'TimeoutError') throw e;
       const err = new Error(describeError(e, null));
       err.cause = e;
       throw err;
+    } finally { clearTimeout(timer); }
+    if (!r.body) return r;
+    const rawHeaders = [];
+    r.headers.forEach((v, k) => { rawHeaders.push(k, v); });
+    if (typeof r.headers.getSetCookie === 'function') {
+      for (const sc of r.headers.getSetCookie()) rawHeaders.push('set-cookie', sc);
     }
+    // 正文空闲超时：长时间无数据销毁流，不挂连接
+    let idleTimer = null;
+    const idle = new Transform({
+      transform(chunk, enc, cb) {
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => {
+          const e = new Error('响应正文超时（' + Math.round(limit / 1000) + ' 秒无数据）');
+          e.code = 'ETIMEDOUT';
+          idle.destroy(e);
+        }, limit);
+        if (idleTimer.unref) idleTimer.unref();
+        cb(null, chunk);
+      },
+      flush(cb) { clearTimeout(idleTimer); cb(); }
+    });
+    idleTimer = setTimeout(() => {
+      const e = new Error('响应正文超时（' + Math.round(limit / 1000) + ' 秒无数据）');
+      e.code = 'ETIMEDOUT';
+      idle.destroy(e);
+    }, limit);
+    if (idleTimer.unref) idleTimer.unref();
+    const bodyStream = Readable.fromWeb(r.body);
+    bodyStream.on('error', e => idle.destroy(e));
+    return new ProxyResponse({
+      status: r.status, statusText: r.statusText, headers: rawHeaders,
+      stream: bodyStream.pipe(idle), url: r.url || url.href, redirected: r.redirected,
+      maxBytes: maxBytes || DEFAULT_MAX_BYTES
+    });
   }
+  bodyToBuffer(opts.body); // 手动隧道路径提前校验请求体类型，明确抛错
   const redirectMode = opts.redirect || 'follow';
   let current = url;
   let method = (opts.method || 'GET').toUpperCase();
@@ -836,5 +947,6 @@ async function testProxy(proxyInput, opts) {
 module.exports = {
   proxyFetch, parseProxy, resolveProxy, envProxy, buildConnectRequest,
   buildSocks5Greeting, buildSocks5ConnectRequest, describeError, currentProxy, BROWSER_UA,
-  testProxy, classifyHandshakeError, connectSocks5Tunnel, SOCKS_STAGE_TEXT, CONNECT_TIMEOUT_MS, isPrivateHost, isLocalHost
+  testProxy, classifyHandshakeError, connectSocks5Tunnel, SOCKS_STAGE_TEXT, CONNECT_TIMEOUT_MS, isPrivateHost, isLocalHost,
+  bodyToBuffer
 };
