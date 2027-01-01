@@ -625,7 +625,6 @@ body.admin-mode .hero{width:calc(100vw - 248px);margin:0 calc(50% - (100vw - 248
   border-radius:12px;color:var(--text);padding:0 15px;font:inherit;font-size:14.5px;outline:0}
 .plugin-install-row input:focus{border-color:rgba(23,92,64,.55);background:#fff;box-shadow:0 0 0 4px var(--accent-soft)}
 .plugin-upload{display:inline-flex;align-items:center;cursor:pointer;padding:11px 24px;border-radius:999px;font-weight:620}
-.plugin-card{margin-top:18px}
 .plugin-head{display:flex;justify-content:space-between;align-items:center;gap:16px}
 .plugin-title{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:17px}
 .plugin-ver{color:var(--faint);font-size:13px}
@@ -675,22 +674,37 @@ body.admin-mode .hero{width:calc(100vw - 248px);margin:0 calc(50% - (100vw - 248
 .doc-table th,.doc-table td{border:1px solid var(--line-soft);padding:8px 12px;text-align:left;vertical-align:top;line-height:1.6}
 .doc-table th{background:var(--surface-2);color:var(--text);font-weight:650;white-space:nowrap}
 
-/* 在线插件与设置弹窗 */
-.plugin-section-title{margin:26px 0 2px;font-size:17px}
-.plugin-online{margin-top:18px}
-.plugin-online-card{display:flex;justify-content:space-between;align-items:center;gap:16px;
-  padding:16px 0;border-top:1px solid var(--line-soft)}
-.plugin-online-card:first-child{border-top:0}
-.plugin-online-main{min-width:0}
-.plugin-online-card .primary-btn,.plugin-online-card .ghost-btn{flex:none}
-.plugin-card-click{cursor:pointer;transition:border-color .16s,box-shadow .16s}
-.plugin-card-click:hover{border-color:rgba(23,92,64,.45);box-shadow:var(--shadow)}
-.plugin-open-hint{font-size:12.5px;margin-left:auto}
+/* 插件卡片（在线与已安装合并，一插件一张卡）与设置弹窗 */
+.plugin-toolbar{display:flex;justify-content:space-between;align-items:center;gap:16px;margin:26px 0 16px}
+.plugin-toolbar h3{font-size:18px;font-weight:750;letter-spacing:-.01em}
+.plugin-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}
+.plugin-card{display:flex;flex-direction:column;background:var(--surface);border:1px solid var(--line-soft);
+  border-radius:var(--radius-lg);padding:24px;box-shadow:var(--shadow-sm);min-width:0}
+.plugin-card-top{display:flex;align-items:flex-start;gap:14px}
+.plugin-icon{flex:none;width:48px;height:48px;border-radius:14px;display:grid;place-items:center;
+  background:var(--accent-soft);color:var(--accent);font-size:21px;font-weight:800}
+.plugin-card-heading{flex:1;min-width:0}
+.plugin-card-heading .plugin-title{line-height:1.35}
+.plugin-card-heading .plugin-title strong{overflow-wrap:anywhere}
+.plugin-card-sub{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:7px;color:var(--muted);font-size:13px}
+.plugin-state.upgrade{background:#fff3d6;color:#8a5a00}
+.plugin-card .plugin-desc{line-height:1.7}
+.plugin-card-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:auto;padding-top:20px}
+.plugin-card-actions .primary-btn{margin-left:auto}
+.plugin-notice{margin-bottom:14px;color:#8a5a00;background:#fff8e6;border:1px solid #f0dfae;
+  border-radius:12px;padding:11px 15px;font-size:13.5px;line-height:1.6}
+.plugin-card-click{cursor:pointer;transition:border-color .16s,box-shadow .16s,transform .16s}
+.plugin-card-click:hover{border-color:rgba(23,92,64,.45);box-shadow:var(--shadow);transform:translateY(-1px)}
 .plugin-modal-card{width:min(560px,100%);max-height:88vh;overflow-y:auto;text-align:left}
 .plugin-modal-card .plugin-config{margin-top:16px}
 .plugin-modal-actions{margin-top:22px;gap:10px;flex-wrap:wrap;align-items:center}
 .plugin-modal-actions .danger-text{margin-left:auto}
+@media (max-width:820px){
+  .plugin-grid{grid-template-columns:1fr}
+}
 @media (max-width:640px){
-  .plugin-online-card{flex-direction:column;align-items:stretch}
-  .plugin-online-card .primary-btn,.plugin-online-card .ghost-btn{width:100%;justify-content:center}
+  .plugin-toolbar{margin-top:22px}
+  .plugin-card{padding:20px}
+  .plugin-icon{width:44px;height:44px;border-radius:13px}
+  .plugin-card-actions .primary-btn,.plugin-card-actions .ghost-btn{flex:1;justify-content:center;margin-left:0}
 }
