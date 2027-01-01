@@ -4,6 +4,24 @@ let authed = false;
 let siteName = '115影库';
 let heroTimer = null;
 let routeSeq = 0;
+let currentHash = location.hash || '#/';
+let detailReturnHash = '';
+let pendingScrollRestore = null;
+const scrollPositions = new Map();
+
+function goBackFromDetail() {
+  if (detailReturnHash) {
+    pendingScrollRestore = { hash: detailReturnHash, y: scrollPositions.get(detailReturnHash) || 0 };
+    history.back();
+  } else {
+    location.hash = '#/find';
+  }
+}
+const detailBackHtml = '<div class="detail-back-row"><button class="ghost-btn detail-back" id="detail-back" type="button">← 返回</button></div>';
+function bindDetailBack() {
+  const btn = document.getElementById('detail-back');
+  if (btn) btn.addEventListener('click', goBackFromDetail);
+}
 
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const img = u => u ? '/img?u=' + encodeURIComponent(u) : '';
@@ -410,10 +428,11 @@ async function renderCatalog() {
     <div id="cat-grid">${loading('正在加载资源…')}</div>
     <div class="cat-more hidden" id="cat-more"><button class="ghost-btn" id="cat-more-btn" type="button">加载更多</button></div>`;
   const grid = document.getElementById('cat-grid');
-  async function load(append) {
+  const restoreLimit = Math.max(60, st.offset || 0);
+  async function load(append, limitOverride) {
     const params = new URLSearchParams({
       type: st.type, genre: st.genre, year: st.year, q: st.q, sort: st.sort,
-      limit: '60', offset: String(append ? st.offset : 0)
+      limit: String(limitOverride || 60), offset: String(append ? st.offset : 0)
     });
     const data = await api('/api/catalog?' + params);
     if (seq !== routeSeq) return;
@@ -500,7 +519,7 @@ async function renderCatalog() {
     } catch (e) { toast(e.message); }
     btn.disabled = false; btn.textContent = '立即采集';
   });
-  try { await load(false); }
+  try { await load(false, restoreLimit); }
   catch (e) { if (seq === routeSeq) grid.innerHTML = '<div class="empty">' + esc(e.message) + '</div>'; }
 }
 
@@ -524,7 +543,8 @@ async function renderSearch(q) {
 async function renderDetail(mediaType, tmdbId) {
   const seq = routeSeq;
   clearInterval(heroTimer);
-  app.innerHTML = loading('正在加载详情…');
+  app.innerHTML = detailBackHtml + loading('正在加载详情…');
+  bindDetailBack();
   let title;
   try {
     const detailData = await api(`/api/title/${encodeURIComponent(mediaType)}/${encodeURIComponent(tmdbId)}`);
@@ -532,13 +552,15 @@ async function renderDetail(mediaType, tmdbId) {
     var detailStrm = detailData.strm || [];
     if (seq !== routeSeq) return;
   } catch (e) {
-    app.innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
+    if (seq !== routeSeq) return;
+    app.innerHTML = detailBackHtml + '<div class="empty">' + esc(e.message) + '</div>';
+    bindDetailBack();
     return;
   }
   const genres = (title.genres || []).map(g => g.name).join(' · ');
   const seasons = title.seasons && title.seasons.length
     ? '<div class="seasons">' + title.seasons.map(s => `第 ${s.season} 季 · ${s.episodes} 集`).join('　') + '</div>' : '';
-  app.innerHTML = `
+  app.innerHTML = detailBackHtml + `
     <section class="detail-hero">
       ${title.backdrop ? `<img class="backdrop" src="${img(title.backdrop)}" alt="">` : ''}
       <div class="shade"></div>
@@ -567,6 +589,7 @@ async function renderDetail(mediaType, tmdbId) {
     ${authed && detailStrm.length ? `<h2 class="section-title">已入库 · 在线播放</h2><div class="strm-list detail-strm">${detailStrm.map(f => `<div class="strm-line" title="${esc(f.relPath || '')}"><span>${esc((f.season != null && f.episode != null ? 'S' + String(f.season).padStart(2, '0') + 'E' + String(f.episode).padStart(2, '0') + ' · ' : '') + (f.fileName || f.relPath || ''))}</span><button class="ghost-btn detail-play" data-id="${f.id}" type="button">▶ 播放</button></div>`).join('')}</div>` : ''}
     <h2 class="section-title">网盘资源</h2>
     <div id="resources">${authed ? searchLoading() : '<div class="empty locked">🔒 资源列表、转存与订阅属于后台功能，登录后可见。</div>'}</div>`;
+  bindDetailBack();
 
   async function doSubscribe(resourceId, btn, resourceIds) {
     btn.disabled = true;
@@ -1886,6 +1909,12 @@ function route() {
   routeSeq++;
   const hash = location.hash || '#/';
   const parts = hash.replace(/^#\//, '').split('/');
+  if (hash !== currentHash) {
+    scrollPositions.set(currentHash, window.scrollY);
+    const prevParts = currentHash.replace(/^#\//, '').split('/');
+    if (parts[0] === 'title' && prevParts[0] !== 'title') detailReturnHash = currentHash;
+    currentHash = hash;
+  }
   if (!authed) {
     document.body.classList.remove('admin-mode', 'on-home');
     app.innerHTML = '<div class="empty" style="margin-top:18vh">请先登录后台使用。</div>';
@@ -1897,19 +1926,33 @@ function route() {
   document.body.classList.toggle('on-home', page === 'find' && ['find', 'resources', ''].includes(parts[0]));
   document.querySelectorAll('#admin-side [data-side]').forEach(a =>
     a.classList.toggle('active', a.dataset.side === page));
-  window.scrollTo(0, 0);
+  const restore = pendingScrollRestore && pendingScrollRestore.hash === hash ? pendingScrollRestore : null;
+  pendingScrollRestore = null;
+  window.scrollTo(0, restore ? restore.y : 0);
+  let rendered;
   if (parts[0] === 'search') {
     let q = parts.slice(1).join('/');
     try { q = decodeURIComponent(q); } catch { /* 畸形编码用原串 */ }
-    renderSearch(q);
+    rendered = renderSearch(q);
   }
-  else if (parts[0] === 'title') renderDetail(parts[1], parts[2]);
-  else if (parts[0] === 'subs') renderSubs();
-  else if (parts[0] === 'organize') renderOrganize();
-  else if (parts[0] === 'settings') renderSettings();
-  else if (parts[0] === 'logs') renderLogs();
-  else if (parts[0] === 'catalog') renderCatalog();
-  else renderFind();
+  else if (parts[0] === 'title') rendered = renderDetail(parts[1], parts[2]);
+  else if (parts[0] === 'subs') rendered = renderSubs();
+  else if (parts[0] === 'organize') rendered = renderOrganize();
+  else if (parts[0] === 'settings') rendered = renderSettings();
+  else if (parts[0] === 'logs') rendered = renderLogs();
+  else if (parts[0] === 'catalog') rendered = renderCatalog();
+  else rendered = renderFind();
+  if (restore) {
+    Promise.resolve(rendered).finally(() => {
+      if ((location.hash || '#/') === hash) {
+        requestAnimationFrame(() => window.scrollTo(0, restore.y));
+      }
+    });
+  }
 }
+window.addEventListener('popstate', () => {
+  const hash = location.hash || '#/';
+  pendingScrollRestore = { hash, y: scrollPositions.get(hash) || 0 };
+});
 window.addEventListener('hashchange', route);
 loadSite().then(() => refreshAuth()).then(route);
