@@ -2187,7 +2187,17 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(appJs.includes("location.hash = '#/find'"), '无站内历史时回找片子');
     assert.ok(appJs.includes('pendingScrollRestore') && appJs.includes('scrollPositions'), '返回恢复滚动位置');
     assert.ok(css.includes('.detail-back-row') && css.includes('.detail-back'), '浅色胶囊样式');
-    assert.ok(html.includes('/app.js?v=20270101-1950') && html.includes('/style.css?v=20270101-1950'), '静态版本已更新');
+    assert.ok(html.includes('/app.js?v=20270101-1935') && html.includes('/style.css?v=20270101-1935'), '静态版本已更新');
+  });
+
+  ok('详情页资源按渠道分区显示（网盘+磁力，行内不显示来源）', () => {
+    const appJs = require('fs').readFileSync(require('path').join(__dirname, 'public/app.js'), 'utf8');
+    const css = require('fs').readFileSync(require('path').join(__dirname, 'public/style.css'), 'utf8');
+    assert.ok(appJs.includes('channelName') && appJs.includes('byChannel') && appJs.includes('res-channel'), '按渠道分区渲染');
+    assert.ok(appJs.includes("Gying: 'Gying 搜索'") && appJs.includes("'TG 频道': 'TG 频道搜索'"), '插件渠道名映射');
+    assert.ok(appJs.includes("raw === '盘搜'"), '盘搜单独分区');
+    assert.ok(appJs.includes('byChannel(magnetEntries)'), '磁力同样按渠道分区');
+    assert.ok(css.includes('.res-channel-title') && css.includes('.res-channel-count'), '渠道分区标题样式');
   });
 
   ok('资源行不显示来源文字（网盘/分组/磁力）', () => {
