@@ -70,3 +70,13 @@ node check.js                        # 自检（mock，不碰真实网盘）
 `pan115.js` 115 接口 · `pipeline.js` 订阅流水线 · `organize.js` 分类命名 ·
 `strm.js` STRM 生成 · `metadata.js` 海报/NFO 补齐 · `subtitle.js` 字幕下载 ·
 `logger.js` 结构化日志 · `db.js` 本地库（复合身份 movie:/tv:） · `public/` 前端
+
+## 发布流程（每次推送 GitHub / 下发一键更新前必做）
+
+检查清楚再下发更新，顺序不可跳过：
+
+1. `node --check public/app.js`（改前端必查语法）。
+2. `node check.js` 自检全过。
+3. `node release-check.js` 发布前检查：本地起临时服务逐页渲染（找片子/资源/我的订阅/整理/插件/设置各 Tab/更新/日志共 17 页），任一页 JS 报错或空白即禁止推送，先修复再重跑。
+4. 递增 `version.js`、在 `CHANGELOG.md` 顶部写清本次更新内容、更新静态资源版本号。
+5. 重新生成 `update-manifest.json` 后推送 GitHub，核对 raw 清单版本与本地一致。
