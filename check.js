@@ -2153,7 +2153,7 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(appJs.includes("location.hash = '#/find'"), '无站内历史时回找片子');
     assert.ok(appJs.includes('pendingScrollRestore') && appJs.includes('scrollPositions'), '返回恢复滚动位置');
     assert.ok(css.includes('.detail-back-row') && css.includes('.detail-back'), '浅色胶囊样式');
-    assert.ok(html.includes('/app.js?v=20270101-1930') && html.includes('/style.css?v=20270101-1930'), '静态版本已更新');
+    assert.ok(html.includes('/app.js?v=20270101-1950') && html.includes('/style.css?v=20270101-1950'), '静态版本已更新');
   });
 
   ok('资源行不显示来源文字（网盘/分组/磁力）', () => {
@@ -2385,13 +2385,22 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
           downloadUrl: 'https://raw.githubusercontent.com/ttt7788/pan115/main/plugins-dist/check-online.zip' },
         { id: 'check-evil2', name: '第三方包', version: '9.9.9', downloadUrl: 'https://evil.example/x.zip' }
       ] };
-      const mockFetch = async url => String(url).endsWith('plugins-index.json')
-        ? { ok: true, status: 200, headers: { get: () => null }, json: async () => index }
-        : { ok: true, status: 200, headers: { get: () => String(zip.length) }, arrayBuffer: async () => zip.buffer.slice(zip.byteOffset, zip.byteOffset + zip.length) };
+      const fetched = [];
+      const mockFetch = async (url, opts) => {
+        fetched.push({ url: String(url), headers: (opts && opts.headers) || {} });
+        return String(url).includes('plugins-index.json')
+          ? { ok: true, status: 200, headers: { get: () => null }, json: async () => index }
+          : { ok: true, status: 200, headers: { get: () => String(zip.length) }, arrayBuffer: async () => zip.buffer.slice(zip.byteOffset, zip.byteOffset + zip.length) };
+      };
       let list = await plugins.onlineList(mockFetch);
+      assert.ok(/[?&]t=\d+/.test(fetched[0].url), '在线索引拉取带时间戳防缓存');
+      assert.strictEqual(fetched[0].headers['Cache-Control'], 'no-cache', '在线索引拉取带 no-cache 头');
       assert.strictEqual(list.length, 1, '非本仓库下载地址的索引条目被拒绝');
       assert.strictEqual(list[0].installed, false);
       const info = await plugins.installOnline('check-online', mockFetch);
+      const zipFetch = fetched.find(f => f.url.includes('check-online.zip'));
+      assert.ok(zipFetch && /[?&]t=\d+/.test(zipFetch.url), '在线安装 zip 下载带时间戳防缓存');
+      assert.strictEqual(zipFetch.headers['Cache-Control'], 'no-cache', 'zip 下载带 no-cache 头');
       assert.strictEqual(info.id, 'check-online');
       assert.strictEqual(info.version, '2.0.0');
       list = await plugins.onlineList(mockFetch);
