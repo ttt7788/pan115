@@ -1,6 +1,13 @@
 {
-  "version": "1.4.0",
+  "version": "1.5.0",
   "changelog": [
+    {
+      "version": "1.5.0",
+      "items": [
+        "资源库筛选新增「国家」下拉（全部国家 + 库内实际国家，中文名显示），采集与详情补齐自动保存国家",
+        "库内搜索支持模糊查找：部分字、分词、大小写不敏感，可与类型/国家/年份组合筛选"
+      ]
+    },
     {
       "version": "1.4.0",
       "items": [
@@ -49,8 +56,8 @@
   "files": [
     {
       "name": "server.js",
-      "size": 55615,
-      "sha256": "bb951a206901846637a33511be483f8cc20db0c9cd8a5dfcdbc22abf301e906e"
+      "size": 55648,
+      "sha256": "3a8be81c3f4a8a83c7ee03ec636fda41605db9d07f5d3ef2f03739515f7b293d"
     },
     {
       "name": "config.js",
@@ -59,8 +66,8 @@
     },
     {
       "name": "db.js",
-      "size": 23904,
-      "sha256": "379aab8bdb6cfc85ff2e555e47f47070ce87eb8b1bb8a18c37483cee1912cbdd"
+      "size": 28367,
+      "sha256": "4d29c0f01994a31f3a7398779b7dd76bdeaab5ece94583cdb8bb99850f19a978"
     },
     {
       "name": "logger.js",
@@ -114,8 +121,8 @@
     },
     {
       "name": "CHANGELOG.md",
-      "size": 1239,
-      "sha256": "ba55ab1f3dd8b8f1fb1e6634b23b7c4dfa482da0bb8b0e35841d845250bb0a5c"
+      "size": 1506,
+      "sha256": "1d8428493b0ec288ed029a654c229c4ee88ca78d35df0c0e0d40ba385946535b"
     },
     {
       "name": "play-proxy.js",
@@ -149,8 +156,8 @@
     },
     {
       "name": "tmdb.js",
-      "size": 9646,
-      "sha256": "995d3d8ac5a28943d17e5e88abae073cf97c29eb85cf0f604ce7bd5442a18566"
+      "size": 10109,
+      "sha256": "521f952c8f75a5995d29a6d428983e63f9616612d912cb951a1249a64c14514e"
     },
     {
       "name": "collector.js",
@@ -170,7 +177,7 @@
     {
       "name": "version.js",
       "size": 387,
-      "sha256": "5f36d014a36eb81a28e83fc067a97f0d47d9f903ed9326ccf73ca00db88f3385"
+      "sha256": "a1a083786a7c2290f3711da6ddb146a1ba1c09248d5ef6752cc2376018ca482e"
     },
     {
       "name": "PLUGIN.md",
@@ -179,8 +186,8 @@
     },
     {
       "name": "public/app.js",
-      "size": 147516,
-      "sha256": "70a45652e827e47234023c4c6e76ce2d13d6e744d2e4e3ed193c5d3028b96565"
+      "size": 148136,
+      "sha256": "5877acd608f29547aa8ac5b97ac78145808ad4d8457073d95518b458ec9213b0"
     },
     {
       "name": "public/style.css",
@@ -190,7 +197,7 @@
     {
       "name": "public/index.html",
       "size": 7015,
-      "sha256": "0dfdd9bbf41c8a729a8c6011e616127e648e02673162e4129066a339a88017b7"
+      "sha256": "5773d6db7bd3f2a5d2f80a631d339c83899d974db4125d8ad3badbc4bdaccb8e"
     },
     {
       "name": "public/vendor/artplayer.js",
