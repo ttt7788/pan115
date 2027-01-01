@@ -2299,6 +2299,8 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
       assert.ok(fsMod.existsSync(pathMod.join(__dirname, 'plugins-dist/gying.zip')), 'Gying 在线安装包存在');
       assert.ok(onlineIndex.plugins.some(x => x.id === 'telegram' && x.downloadUrl.endsWith('plugins-dist/telegram.zip')), '在线索引含 TG 频道搜索');
       assert.ok(fsMod.existsSync(pathMod.join(__dirname, 'plugins-dist/telegram.zip')), 'TG 插件在线安装包存在');
+      assert.ok(onlineIndex.plugins.some(x => x.id === 'tencent-docs' && x.downloadUrl.endsWith('plugins-dist/tencent-docs.zip')), '在线索引含腾讯文档资源');
+      assert.ok(fsMod.existsSync(pathMod.join(__dirname, 'plugins-dist/tencent-docs.zip')), '腾讯文档插件在线安装包存在');
       assert.ok(!appJs.includes('chan-add') && !appJs.includes('set-pansou-ch'), '设置中心已去掉 TG/盘搜频道配置区');
       assert.ok(appJs.includes("f.type === 'textarea'"), '插件配置支持多行文本（频道列表）');
     });
@@ -2328,6 +2330,42 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
       assert.strictEqual(out.length, 2, '只收 115+磁力，夸克忽略');
       assert.ok(out[0].url.includes('115.com/s/swabc123') && out[0].receiveCode === 'a1b2', '115 链接与提取码');
       assert.ok(out[1].url.startsWith('magnet:?xt=urn:btih:') && out[1].sizeText === '18.5GB', '磁力与体积');
+    });
+    await okAsync('插件：腾讯文档资源 mock 解析（智能表格/失效跳过/提取码/缓存）', async () => {
+      const tdDir = pathMod.join(__dirname, 'plugins-src/tencent-docs');
+      const manifest = JSON.parse(fsMod.readFileSync(pathMod.join(tdDir, 'plugin.json'), 'utf8'));
+      assert.strictEqual(manifest.id, 'tencent-docs');
+      assert.ok(manifest.config.some(c => c.key === 'cacheHours' && c.default === 12), '缓存时长默认 12 小时');
+      const td = require(pathMod.join(tdDir, 'index.js'));
+      assert.strictEqual(td._test.docIdFromUrl('https://docs.qq.com/smartsheet/DU0JQR3lkS1huck9U'), 'DU0JQR3lkS1huck9U');
+      const txt = v => ({ 1: [{ 1: 'text', 2: v }] });
+      const fields = { f1: { 30: '名称', 31: 1 }, f2: { 30: '年份', 31: 1 }, f3: { 30: '分享链接', 31: 1 }, f4: { 30: '提取码', 31: 1 }, f5: { 30: '有效性', 31: 17, 17: { 3: [{ 1: 'ok', 2: '有效' }, { 1: 'bad', 2: '已失效' }] } } };
+      const rowsData = {
+        r1: { 1: { f1: txt('自检片 2160p'), f2: txt('2026'), f3: txt('https://115.com/s/swgood1'), f4: txt('a1b2'), f5: { 17: ['ok'] } } },
+        r2: { 1: { f1: txt('自检片 1080p'), f2: txt('2026'), f3: txt('https://115.com/s/swdead1?password=<redacted>'), f5: { 17: ['bad'] } } },
+        r3: { 1: { f1: txt('别的片'), f2: txt('2020'), f3: txt('https://115.com/s/swother?password=<redacted>') } }
+      };
+      const payload = { clientVars: { collab_client_vars: { padSubId: 's1', initialAttributedText: { text: [{
+        workbook: JSON.stringify([{ id: 's1', name: '电影' }]),
+        smartsheet: JSON.stringify([[{ t: 3005, c: { 1: 's1', 3: { 3: fields, 4: [{ 4: { 1: ['r1', 'r2', 'r3'], 2: ['f1', 'f2', 'f3', 'f4', 'f5'] } }] } } },
+          { t: 3028, c: { 1: 's1', 2: { 1: rowsData } } }]])
+      }] } } } };
+      let fetches = 0;
+      let sourceFn = null;
+      const cfg = { enableDoc1: true, enableDoc2: false, docUrls: '', cacheHours: 12 };
+      td.activate({
+        registerResourceSource: (name, fn) => { sourceFn = fn; },
+        config: { get: k => cfg[k], set: () => {} },
+        log: { info: () => {}, warn: () => {}, error: () => {} },
+        plugin: { dir: '' },
+        fetch: async () => { fetches++; return { ok: true, status: 200, text: async () => JSON.stringify(payload) }; }
+      });
+      const out = await sourceFn({ title: '自检片', year: 2026, mediaType: 'movie' });
+      assert.strictEqual(out.length, 1, '失效行跳过、只返回匹配片名');
+      assert.ok(out[0].url.includes('swgood1') && out[0].receiveCode === 'a1b2', '115 链接与提取码');
+      const before = fetches;
+      await sourceFn({ title: '自检片', year: 2026, mediaType: 'movie' });
+      assert.strictEqual(fetches, before, '缓存期内不重复拉取');
     });
     await okAsync('插件：旧版示例插件自动移除，不再展示', async () => {
       const exDir = pathMod.join(plugins.PLUGINS_DIR, 'example');
