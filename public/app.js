@@ -1142,31 +1142,121 @@ async function renderPlugins() {
   clearInterval(heroTimer);
   clearInterval(logTimer);
   app.innerHTML = `<h2 class="section-title">插件</h2>
-    <p class="muted plugin-intro">资源搜索插件：启用后，详情页搜资源与订阅自动查找资源时会并发调用插件的搜索源，返回的 115 链接与磁力合并展示。开发说明见下方「开发文档」，只安装可信来源的插件。</p>
+    <p class="muted plugin-intro">资源搜索插件：启用后，详情页搜资源与订阅自动查找资源时会并发调用插件的搜索源，返回的 115 链接与磁力合并展示。点插件卡片打开设置，只安装可信来源的插件。</p>
+    <div class="panel plugin-online">
+      <div class="plugin-doc-head">
+        <h3>在线插件</h3>
+        <button type="button" class="ghost-btn" id="plugin-online-refresh">刷新</button>
+      </div>
+      <div id="plugin-online-list">${loading('正在加载在线插件…')}</div>
+    </div>
+    <h3 class="plugin-section-title">已安装</h3>
+    <div id="plugin-list">${loading('正在加载插件…')}</div>
     <div class="panel plugin-install">
-      <h3>安装插件</h3>
+      <h3>手动安装</h3>
       <div class="plugin-install-row">
         <label class="ghost-btn plugin-upload">上传 zip 安装<input type="file" id="plugin-zip" accept=".zip,application/zip" hidden></label>
         <input id="plugin-url" placeholder="或填 https 插件包地址">
         <button class="primary-btn" id="plugin-url-btn">从地址安装</button>
       </div>
     </div>
-    <div id="plugin-list">${loading('正在加载插件…')}</div>
     <div class="panel plugin-doc">
       <div class="plugin-doc-head">
         <h3>开发文档</h3>
         <button type="button" class="ghost-btn" id="plugin-doc-toggle">展开</button>
       </div>
       <div id="plugin-doc-body" class="doc-body hidden"></div>
+    </div>
+    <div id="plugin-modal" class="modal hidden">
+      <div class="modal-card plugin-modal-card">
+        <div id="plugin-modal-body"></div>
+      </div>
     </div>`;
   const listBox = document.getElementById('plugin-list');
+  const onlineBox = document.getElementById('plugin-online-list');
+  const modal = document.getElementById('plugin-modal');
+  const modalBody = document.getElementById('plugin-modal-body');
+  let installed = [];
+
+  function closeModal() { modal.classList.add('hidden'); modalBody.innerHTML = ''; }
+  modal.addEventListener('click', e => { if (e.target === modal) closeModal(); });
+
+  /* 插件设置弹窗：点卡片打开，安装后自动弹出 */
+  function openPluginSettings(p) {
+    if (!p) return;
+    modalBody.innerHTML = `
+      <div class="plugin-head">
+        <div class="plugin-title">
+          <strong>${esc(p.name)}</strong>
+          <span class="plugin-ver">v${esc(p.version || '-')}</span>
+          ${p.author ? `<span class="muted">${esc(p.author)}</span>` : ''}
+          <span class="plugin-state ${p.error ? 'bad' : p.enabled ? 'on' : ''}">${p.error ? '加载失败' : p.enabled ? '已启用' : '已禁用'}</span>
+        </div>
+        <label class="plugin-switch" title="启用/禁用">
+          <input type="checkbox" data-modal-toggle ${p.enabled ? 'checked' : ''}>
+          <span></span>
+        </label>
+      </div>
+      ${p.description ? `<p class="muted plugin-desc">${esc(p.description)}</p>` : ''}
+      <div class="plugin-meta">
+        ${(p.permissions || []).map(x => `<span class="tag">${esc(PLUGIN_PERM_TEXT[x] || x)}</span>`).join('')}
+        ${p.homepage ? `<a href="${esc(p.homepage)}" target="_blank" rel="noopener noreferrer">主页</a>` : ''}
+      </div>
+      ${p.error ? `<p class="plugin-error">${esc(p.error)}</p>` : ''}
+      ${(p.configSchema || []).length ? `
+        <div class="plugin-config">
+          ${p.configSchema.map(f => pluginConfigFieldHtml(p, f)).join('')}
+        </div>` : '<p class="muted plugin-desc">这个插件没有可配置项。</p>'}
+      <div class="row plugin-modal-actions">
+        <button class="primary-btn" data-modal-save>保存配置</button>
+        <button class="ghost-btn" data-modal-close>关闭</button>
+        <button class="ghost-btn danger-text" data-modal-uninstall>卸载</button>
+      </div>`;
+    modal.classList.remove('hidden');
+    modalBody.querySelector('[data-modal-close]').addEventListener('click', closeModal);
+    modalBody.querySelector('[data-modal-toggle]').addEventListener('change', async e => {
+      const on = e.target.checked;
+      e.target.disabled = true;
+      try {
+        const j = await api('/api/plugins/' + p.id + '/' + (on ? 'enable' : 'disable'), { method: 'POST' });
+        toast(on ? '插件已启用' : '插件已禁用');
+        await load();
+        openPluginSettings(installed.find(x => x.id === p.id) || j.plugin);
+      } catch (err) { toast(err.message); e.target.checked = !on; e.target.disabled = false; }
+    });
+    modalBody.querySelector('[data-modal-save]').addEventListener('click', async e => {
+      const config = {};
+      modalBody.querySelectorAll('[data-pcfg]').forEach(el => {
+        config[el.dataset.pcfg] = el.dataset.ptype === 'boolean' ? el.checked
+          : el.dataset.ptype === 'number' ? Number(el.value) : el.value;
+      });
+      e.target.disabled = true;
+      try {
+        await api('/api/plugins/' + p.id + '/config', postJson({ config }));
+        toast('插件配置已保存');
+        closeModal();
+        load();
+      } catch (err) { toast(err.message); e.target.disabled = false; }
+    });
+    modalBody.querySelector('[data-modal-uninstall]').addEventListener('click', async () => {
+      if (!confirm('卸载这个插件？插件文件和它的配置都会删除。')) return;
+      try {
+        await api('/api/plugins/' + p.id, { method: 'DELETE' });
+        toast('插件已卸载');
+        closeModal();
+      } catch (err) { toast(err.message); }
+      load(); loadOnline();
+    });
+  }
+
   async function load() {
     try {
       const data = await api('/api/plugins');
       if (seq !== routeSeq) return;
-      if (!data.list.length) { listBox.innerHTML = '<div class="empty">还没有插件，上传 zip 或填地址安装。</div>'; return; }
-      listBox.innerHTML = data.list.map(p => `
-        <div class="panel plugin-card" data-plugin="${esc(p.id)}">
+      installed = data.list;
+      if (!installed.length) { listBox.innerHTML = '<div class="empty">还没有插件，从上方「在线插件」安装，或手动上传 zip。</div>'; return; }
+      listBox.innerHTML = installed.map(p => `
+        <div class="panel plugin-card plugin-card-click" data-plugin="${esc(p.id)}" title="点击打开设置">
           <div class="plugin-head">
             <div class="plugin-title">
               <strong>${esc(p.name)}</strong>
@@ -1182,20 +1272,16 @@ async function renderPlugins() {
           ${p.description ? `<p class="muted plugin-desc">${esc(p.description)}</p>` : ''}
           <div class="plugin-meta">
             ${(p.permissions || []).map(x => `<span class="tag">${esc(PLUGIN_PERM_TEXT[x] || x)}</span>`).join('')}
-            ${p.homepage ? `<a href="${esc(p.homepage)}" target="_blank" rel="noopener noreferrer">主页</a>` : ''}
+            <span class="muted plugin-open-hint">点击卡片打开设置</span>
           </div>
           ${p.error ? `<p class="plugin-error">${esc(p.error)}</p>` : ''}
-          ${(p.configSchema || []).length ? `
-            <div class="plugin-config">
-              ${p.configSchema.map(f => pluginConfigFieldHtml(p, f)).join('')}
-              <div class="row"><button class="primary-btn" data-plugin-save>保存配置</button></div>
-            </div>` : ''}
-          <div class="row plugin-actions">
-            <button class="ghost-btn danger-text" data-plugin-uninstall>卸载</button>
-          </div>
         </div>`).join('');
       listBox.querySelectorAll('[data-plugin]').forEach(card => {
         const pid = card.dataset.plugin;
+        card.addEventListener('click', e => {
+          if (e.target.closest('.plugin-switch')) return;
+          openPluginSettings(installed.find(x => x.id === pid));
+        });
         card.querySelector('[data-plugin-toggle]').addEventListener('change', async e => {
           const on = e.target.checked;
           e.target.disabled = true;
@@ -1203,36 +1289,60 @@ async function renderPlugins() {
             await api('/api/plugins/' + pid + '/' + (on ? 'enable' : 'disable'), { method: 'POST' });
             toast(on ? '插件已启用' : '插件已禁用');
           } catch (err) { toast(err.message); }
-          load();
-        });
-        const saveBtn = card.querySelector('[data-plugin-save]');
-        if (saveBtn) saveBtn.addEventListener('click', async () => {
-          const config = {};
-          card.querySelectorAll('[data-pcfg]').forEach(el => {
-            config[el.dataset.pcfg] = el.dataset.ptype === 'boolean' ? el.checked
-              : el.dataset.ptype === 'number' ? Number(el.value) : el.value;
-          });
-          saveBtn.disabled = true;
-          try {
-            await api('/api/plugins/' + pid + '/config', postJson({ config }));
-            toast('插件配置已保存');
-          } catch (err) { toast(err.message); }
-          saveBtn.disabled = false;
-          load();
-        });
-        card.querySelector('[data-plugin-uninstall]').addEventListener('click', async () => {
-          if (!confirm('卸载这个插件？插件文件和它的配置都会删除。')) return;
-          try {
-            await api('/api/plugins/' + pid, { method: 'DELETE' });
-            toast('插件已卸载');
-          } catch (err) { toast(err.message); }
-          load();
+          load(); loadOnline();
         });
       });
     } catch (e) {
       if (seq === routeSeq) listBox.innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
     }
   }
+
+  async function loadOnline() {
+    try {
+      const data = await api('/api/plugins/online');
+      if (seq !== routeSeq) return;
+      if (!data.list.length) { onlineBox.innerHTML = '<div class="empty">在线索引暂时没有插件。</div>'; return; }
+      onlineBox.innerHTML = data.list.map(p => `
+        <div class="plugin-online-card" data-online="${esc(p.id)}">
+          <div class="plugin-online-main">
+            <div class="plugin-title">
+              <strong>${esc(p.name)}</strong>
+              <span class="plugin-ver">v${esc(p.version || '-')}</span>
+              ${p.author ? `<span class="muted">${esc(p.author)}</span>` : ''}
+              ${p.installed ? `<span class="plugin-state ${p.enabled ? 'on' : ''}">${p.upgradable ? '已安装 v' + esc(p.installedVersion) : '已安装'}</span>` : ''}
+            </div>
+            ${p.description ? `<p class="muted plugin-desc">${esc(p.description)}</p>` : ''}
+          </div>
+          ${p.installed && !p.upgradable
+            ? '<button class="ghost-btn" data-online-settings>设置</button>'
+            : `<button class="primary-btn" data-online-install>${p.upgradable ? '升级' : '安装'}</button>`}
+        </div>`).join('');
+      onlineBox.querySelectorAll('[data-online]').forEach(card => {
+        const pid = card.dataset.online;
+        const installBtn = card.querySelector('[data-online-install]');
+        if (installBtn) installBtn.addEventListener('click', async () => {
+          installBtn.disabled = true;
+          installBtn.textContent = '安装中…';
+          try {
+            const j = await api('/api/plugins/install-online', postJson({ id: pid }));
+            toast('插件「' + j.plugin.name + '」已安装');
+            await load(); await loadOnline();
+            openPluginSettings(installed.find(x => x.id === pid) || j.plugin);
+          } catch (err) { toast(err.message); installBtn.disabled = false; installBtn.textContent = '安装'; }
+        });
+        const settingsBtn = card.querySelector('[data-online-settings]');
+        if (settingsBtn) settingsBtn.addEventListener('click', () =>
+          openPluginSettings(installed.find(x => x.id === pid)));
+      });
+    } catch (e) {
+      if (seq === routeSeq) onlineBox.innerHTML = '<div class="empty">在线插件加载失败：' + esc(e.message) + '</div>';
+    }
+  }
+  document.getElementById('plugin-online-refresh').addEventListener('click', () => {
+    onlineBox.innerHTML = loading('正在加载在线插件…');
+    loadOnline();
+  });
+
   document.getElementById('plugin-zip').addEventListener('change', async e => {
     const file = e.target.files && e.target.files[0];
     if (!file) return;
@@ -1243,10 +1353,11 @@ async function renderPlugins() {
       const r = await fetch('/api/plugins/install-zip', { method: 'POST', headers: { 'Content-Type': 'application/zip' }, body: buf });
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(j.error || ('安装失败 ' + r.status));
-      toast('插件「' + j.plugin.name + '」已安装，去启用它');
+      toast('插件「' + j.plugin.name + '」已安装');
+      await load(); await loadOnline();
+      openPluginSettings(installed.find(x => x.id === j.plugin.id) || j.plugin);
     } catch (err) { toast(err.message); }
     e.target.value = '';
-    load();
   });
   document.getElementById('plugin-url-btn').addEventListener('click', async e => {
     const url = document.getElementById('plugin-url').value.trim();
@@ -1254,11 +1365,12 @@ async function renderPlugins() {
     e.target.disabled = true;
     try {
       const j = await api('/api/plugins/install-url', postJson({ url }));
-      toast('插件「' + j.plugin.name + '」已安装，去启用它');
+      toast('插件「' + j.plugin.name + '」已安装');
       document.getElementById('plugin-url').value = '';
+      await load(); await loadOnline();
+      openPluginSettings(installed.find(x => x.id === j.plugin.id) || j.plugin);
     } catch (err) { toast(err.message); }
     e.target.disabled = false;
-    load();
   });
   const docToggle = document.getElementById('plugin-doc-toggle');
   const docBody = document.getElementById('plugin-doc-body');
@@ -1287,6 +1399,7 @@ async function renderPlugins() {
     }
   });
   load();
+  loadOnline();
 }
 
 async function renderLogs() {
