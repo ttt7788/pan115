@@ -55,6 +55,16 @@ let scheduleTimer = null;
 let scheduleTicking = false;
 /** 扫描结果缓存（含未启用/加载失败）：id -> info */
 let scanned = new Map();
+/** 加载失败信息保留展示：scan() 每次重扫不丢（成功加载/卸载时清除） */
+const loadErrors = new Map();
+/** per-plugin 变更串行锁：启用/禁用/配置/卸载/安装升级同插件排队执行，防并发互相覆盖 */
+const pluginLocks = new Map();
+function withPluginLock(id, fn) {
+  const prev = pluginLocks.get(id) || Promise.resolve();
+  const run = prev.then(fn, fn);
+  pluginLocks.set(id, run.catch(() => {}));
+  return run;
+}
 
 function ensureDirs() {
   fs.mkdirSync(PLUGINS_DIR, { recursive: true });
@@ -134,7 +144,8 @@ function scan() {
       manifest: null, error: '', loaded: loaded.has(name)
     };
     try { info.manifest = readManifest(dir, name); }
-    catch (e) { info.error = e.message; }
+    catch (e) { info.error = e.message; info.manifestError = e.message; }
+    if (!info.error && loadErrors.has(name)) info.error = loadErrors.get(name);
     out.set(name, info);
   }
   scanned = out;
@@ -177,6 +188,17 @@ function withTimeout(promise, ms, label) {
     Promise.resolve(promise),
     new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(label + '超时（' + Math.round(ms / 1000) + ' 秒）')), ms); })
   ]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * 带超时的运行锁执行：超时只让调用方先返回错误，锁（onSettle 清理）等底层真正结束才释放，
+ * 避免动作/定时任务超时后被重复触发、两份同时跑（如重复清空回收站）。
+ */
+async function runLocked(fn, ms, label, onSettle) {
+  const underlying = Promise.resolve().then(fn);
+  underlying.then(() => { try { onSettle(); } catch { /* 忽略 */ } },
+    () => { try { onSettle(); } catch { /* 忽略 */ } });
+  return withTimeout(underlying, ms, label);
 }
 
 function requirePermission(manifest, perm, what) {
@@ -270,13 +292,13 @@ async function tickSchedules(now) {
         logger.info('plugin', '插件「' + s.pluginName + '」定时任务「' + s.label + '」开始执行（每天 '
           + String(parsed.hour).padStart(2, '0') + ':' + String(parsed.minute).padStart(2, '0') + '）');
         try {
-          const result = await withTimeout(s.fn(), ACTION_TIMEOUT_MS, '定时任务「' + s.label + '」');
+          const result = await runLocked(() => s.fn(), ACTION_TIMEOUT_MS, '定时任务「' + s.label + '」',
+            () => { s.running = false; });
           const message = typeof result === 'string' ? result : (result && result.message) || '执行完成';
           logger.info('plugin', '插件「' + s.pluginName + '」定时任务「' + s.label + '」完成：' + String(message).slice(0, 300));
         } catch (e) {
+          // 超时时底层可能还在跑：s.running 由 runLocked 在底层结束时才清，当天不重复触发
           logger.warn('plugin', '插件「' + s.pluginName + '」定时任务「' + s.label + '」失败（当天不再重试）：' + e.message);
-        } finally {
-          s.running = false;
         }
       }
     }
@@ -421,6 +443,7 @@ async function loadOne(info) {
     throw e;
   }
   loaded.set(m.id, runtime);
+  loadErrors.delete(m.id);
   const caps = [
     runtime.resourceSources.length ? '资源搜索源×' + runtime.resourceSources.length : '',
     runtime.actions.length ? '工具动作×' + runtime.actions.length : '',
@@ -447,26 +470,28 @@ async function init() {
   let ok = 0;
   for (const info of all.values()) {
     if (!info.enabled) continue;
-    if (info.error) { logger.warn('plugin', '插件「' + info.id + '」无法加载：' + info.error); continue; }
+    if (info.manifestError) { logger.warn('plugin', '插件「' + info.id + '」无法加载：' + info.manifestError); continue; }
     if (info.manifest.minAppVersion && compareVersion(APP_VERSION, info.manifest.minAppVersion) < 0) {
       info.error = appVersionMessage(info.manifest.name, info.manifest.minAppVersion);
+      loadErrors.set(info.id, info.error);
       logger.warn('plugin', '插件启动加载被拦截：' + info.error);
       continue;
     }
     try { await loadOne(info); ok++; }
-    catch (e) { info.error = e.message; logger.error('plugin', '插件「' + info.id + '」加载失败（已隔离，不影响主程序）：' + e.message, e); }
+    catch (e) { info.error = e.message; loadErrors.set(info.id, e.message); logger.error('plugin', '插件「' + info.id + '」加载失败（已隔离，不影响主程序）：' + e.message, e); }
   }
   if (all.size) logger.info('plugin', '插件中心：已安装 ' + all.size + ' 个，已启用并加载 ' + ok + ' 个');
   return ok;
 }
 
-async function setEnabled(id, enabled) {
+function setEnabled(id, enabled) { return withPluginLock(id, () => setEnabledInner(id, enabled)); }
+async function setEnabledInner(id, enabled) {
   const all = scan();
   const info = all.get(id);
   if (!info) throw new Error('插件不存在：' + id);
-  if (enabled && info.error) {
-    logger.warn('plugin', '插件「' + id + '」启用被拦截：' + info.error);
-    throw new Error(info.error.includes('请先一键更新主程序') ? info.error : '插件无法启用：' + info.error);
+  if (enabled && info.manifestError) {
+    logger.warn('plugin', '插件「' + id + '」启用被拦截：' + info.manifestError);
+    throw new Error(info.manifestError.includes('请先一键更新主程序') ? info.manifestError : '插件无法启用：' + info.manifestError);
   }
   if (enabled) checkAppVersion(info.manifest.name, info.manifest.minAppVersion, '插件「' + info.manifest.name + '」启用');
   const state = db.getPluginState(id) || { config: {} };
@@ -477,6 +502,7 @@ async function setEnabled(id, enabled) {
     try { await loadOne(info); info.error = ''; }
     catch (e) {
       info.error = e.message;
+      loadErrors.set(id, e.message);
       db.setPluginState(id, { enabled: false, config: state.config || {} });
       logger.error('plugin', '插件「' + id + '」启用失败（已隔离）：' + e.message, e);
       throw new Error('插件启用失败：' + e.message);
@@ -487,7 +513,8 @@ async function setEnabled(id, enabled) {
   return publicInfo(scan().get(id));
 }
 
-async function saveConfig(id, patch) {
+function saveConfig(id, patch) { return withPluginLock(id, () => saveConfigInner(id, patch)); }
+async function saveConfigInner(id, patch) {
   const info = scan().get(id);
   if (!info || !info.manifest) throw new Error('插件不存在或 plugin.json 有误：' + id);
   const state = db.getPluginState(id) || { enabled: false, config: {} };
@@ -511,13 +538,15 @@ async function saveConfig(id, patch) {
   return publicInfo(scan().get(id));
 }
 
-async function uninstall(id) {
+function uninstall(id) { return withPluginLock(id, () => uninstallInner(id)); }
+async function uninstallInner(id) {
   if (!ID_RE.test(id)) throw new Error('插件 id 不合法');
   const info = scan().get(id);
   if (!info) throw new Error('插件不存在：' + id);
   await unloadOne(id);
   fs.rmSync(info.dir, { recursive: true, force: true });
   db.deletePluginState(id);
+  loadErrors.delete(id);
   logger.info('plugin', '插件已卸载：「' + (info.manifest ? info.manifest.name : id) + '」');
   return { ok: true };
 }
@@ -535,6 +564,7 @@ function unzipPlugin(buf) {
   if (count > MAX_FILES) throw new Error('zip 内文件过多（' + count + '），已拒绝');
   let off = buf.readUInt32LE(eocd + 16);
   const entries = [];
+  const seenPaths = new Set();
   let total = 0;
   for (let n = 0; n < count; n++) {
     if (off + 46 > buf.length || buf.readUInt32LE(off) !== 0x02014b50) throw new Error('zip 目录损坏');
@@ -548,6 +578,8 @@ function unzipPlugin(buf) {
     const name = buf.slice(off + 46, off + 46 + nameLen).toString('utf8').replace(/\\/g, '/');
     off += 46 + nameLen + extraLen + commentLen;
     if (!name || name.endsWith('/')) continue;
+    if (seenPaths.has(name)) throw new Error('zip 内含重复路径：' + name);
+    seenPaths.add(name);
     // 路径穿越校验：绝对路径、盘符、.. 一律拒绝（不静默跳过，整包拒绝）
     if (name.startsWith('/') || /^[A-Za-z]:/.test(name) || name.split('/').includes('..')) {
       throw new Error('zip 内含不安全路径：' + name);
@@ -556,16 +588,27 @@ function unzipPlugin(buf) {
     if (total > MAX_UNZIP_BYTES) throw new Error('zip 解压后体积过大，已拒绝');
     entries.push({ name, method, compSize, rawSize, localOff });
   }
+  // 按实际解压字节累计限长：目录头 rawSize 可伪造，不能只信声明值
+  let actualTotal = 0;
   return entries.map(e => {
+    if (e.localOff + 30 > buf.length) throw new Error('zip 目录损坏');
     const nameLen = buf.readUInt16LE(e.localOff + 26);
     const extraLen = buf.readUInt16LE(e.localOff + 28);
     const start = e.localOff + 30 + nameLen + extraLen;
+    if (start + e.compSize > buf.length) throw new Error('zip 目录损坏');
     const comp = buf.slice(start, start + e.compSize);
+    const remaining = MAX_UNZIP_BYTES - actualTotal;
     let data;
     if (e.method === 0) data = Buffer.from(comp);
-    else if (e.method === 8) data = zlib.inflateRawSync(comp, { maxOutputLength: MAX_UNZIP_BYTES });
-    else throw new Error('zip 压缩方式不支持（method=' + e.method + '）：' + e.name);
-    if (data.length !== e.rawSize && e.rawSize) { /* 以实际解压为准，体积已在上面限长 */ }
+    else if (e.method === 8) {
+      try { data = zlib.inflateRawSync(comp, { maxOutputLength: remaining }); }
+      catch (err) {
+        if (err.code === 'ERR_BUFFER_TOO_LARGE') throw new Error('zip 解压后体积过大，已拒绝');
+        throw err;
+      }
+    } else throw new Error('zip 压缩方式不支持（method=' + e.method + '）：' + e.name);
+    actualTotal += data.length;
+    if (actualTotal > MAX_UNZIP_BYTES) throw new Error('zip 解压后体积过大，已拒绝');
     return { name: e.name, data };
   });
 }
@@ -614,6 +657,10 @@ async function installFromZip(buf) {
   }
   checkAppVersion(manifest.name, manifest.minAppVersion, '插件「' + manifest.name + '」安装');
   if (!files.some(f => f.name === manifest.entry)) throw new Error('zip 里缺少入口文件：' + manifest.entry);
+  return withPluginLock(manifest.id, () => installParsedZip(files, manifest));
+}
+
+async function installParsedZip(files, manifest) {
   const dest = path.join(PLUGINS_DIR, manifest.id);
   const existed = fs.existsSync(dest);
   await unloadOne(manifest.id);
@@ -650,6 +697,7 @@ async function installFromZip(buf) {
   if (state && state.enabled) {
     try { await loadOne(scan().get(manifest.id)); }
     catch (e) {
+      loadErrors.set(manifest.id, e.message);
       db.setPluginState(manifest.id, { enabled: false, config: state.config || {} });
       logger.error('plugin', '插件「' + manifest.id + '」升级后加载失败，已禁用：' + e.message, e);
     }
@@ -701,11 +749,14 @@ async function runAction(id, actionId, params) {
   if (!runtime) throw new Error('插件未启用或未加载，请先启用插件');
   const action = runtime.actions.find(a => a.id === String(actionId || ''));
   if (!action) throw new Error('插件没有这个动作：' + actionId);
+  if (action.running) throw new Error('插件动作「' + action.label + '」正在执行中，请等它完成后再试');
   const info = scan().get(id);
   const name = info && info.manifest ? info.manifest.name : id;
   logger.info('plugin', '插件「' + name + '」执行动作「' + action.label + '」');
+  action.running = true;
   try {
-    const result = await withTimeout(action.fn(params || {}), ACTION_TIMEOUT_MS, '插件动作「' + action.label + '」');
+    const result = await runLocked(() => action.fn(params || {}), ACTION_TIMEOUT_MS, '插件动作「' + action.label + '」',
+      () => { action.running = false; });
     const message = typeof result === 'string' ? result : (result && result.message) || '执行完成';
     logger.info('plugin', '插件「' + name + '」动作「' + action.label + '」完成：' + String(message).slice(0, 300));
     return result == null ? { message } : result;
