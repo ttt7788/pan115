@@ -124,6 +124,114 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.strictEqual(search.pluginResource({ url: 'https://pan.quark.cn/s/xyz', name: '夸克条目', source: '某插件' }), null, '插件夸克链接入库被拒');
   });
 
+  console.log('审计修复（config 空 patch / 详情不被简略覆盖 / 搜索过滤截断）');
+  ok('config.save({}) 空 patch 不清空凭据（审计1）', () => {
+    const before = config.get();
+    const snapshot = JSON.stringify(before);
+    assert.strictEqual(config.save({}), before, '空 patch 应原样返回当前配置');
+    assert.strictEqual(config.save(null), before);
+    assert.strictEqual(config.save([]), before);
+    assert.strictEqual(JSON.stringify(config.get()), snapshot, '空 patch 后配置（含凭据）不变');
+    // 嵌套空对象仍是显式清空该组（如 categoryCids），语义保留
+    const savedCatCids = JSON.parse(JSON.stringify(config.get().categoryCids || {}));
+    try {
+      config.save({ categoryCids: { '电影/华语电影': '12345' } });
+      assert.strictEqual(config.get().categoryCids['电影/华语电影'], '12345');
+      config.save({ categoryCids: {} });
+      assert.deepStrictEqual(config.get().categoryCids, {}, '嵌套空对象清空该组');
+    } finally { config.save({ categoryCids: savedCatCids }); }
+  });
+  ok('db.upsertTitle 简略数据不覆盖详情 extra/简介/评分（审计2）', () => {
+    const detail = {
+      id: 'movie:999710', tmdbId: 999710, mediaType: 'movie', title: '审计详情片', originalTitle: 'Audit Film',
+      year: 2024, poster: 'https://image.tmdb.org/t/p/w500/a.jpg', backdrop: 'https://image.tmdb.org/t/p/w1280/b.jpg',
+      overview: '完整简介', rating: 8.6, genres: [{ id: 18, name: '剧情' }],
+      seasons: null,
+      extra: { genreIds: [18], originalLanguage: 'zh', popularity: 50, cast: [{ name: '演员甲', role: '主角' }],
+        directors: ['导演甲'], imdbId: 'tt999710', runtime: 120, nested: { a: 1, b: 2 } }
+    };
+    try {
+      db.upsertTitle(detail);
+      // 榜单简略条目：空简介/0 评分/空 extra 字段
+      db.upsertTitle({
+        id: 'movie:999710', tmdbId: 999710, mediaType: 'movie', title: '审计详情片', originalTitle: '',
+        year: null, poster: null, backdrop: null, overview: '', rating: 0, genres: [],
+        extra: { genreIds: [], originalLanguage: '', popularity: 0, cast: [], imdbId: '', nested: { b: 3 } }
+      });
+      const kept = db.getTitle('movie:999710');
+      assert.strictEqual(kept.overview, '完整简介', '空简介不覆盖');
+      assert.strictEqual(kept.rating, 8.6, '0 评分不覆盖');
+      assert.strictEqual(kept.year, 2024);
+      assert.ok(kept.poster.includes('/a.jpg') && kept.backdrop.includes('/b.jpg'));
+      assert.strictEqual(kept.genres[0].name, '剧情', '空 genres 不覆盖');
+      assert.strictEqual(kept.extra.cast[0].name, '演员甲', 'extra 空数组不覆盖演职');
+      assert.strictEqual(kept.extra.imdbId, 'tt999710');
+      assert.strictEqual(kept.extra.runtime, 120);
+      assert.strictEqual(kept.extra.popularity, 50, 'extra 0 不覆盖热度');
+      assert.deepStrictEqual(kept.extra.nested, { a: 1, b: 3 }, 'extra 深合并');
+      // 非空新值仍正常更新
+      db.upsertTitle({ ...detail, overview: '新简介', rating: 9.0, extra: { popularity: 99 } });
+      const updated = db.getTitle('movie:999710');
+      assert.strictEqual(updated.overview, '新简介');
+      assert.strictEqual(updated.rating, 9.0);
+      assert.strictEqual(updated.extra.popularity, 99);
+      assert.strictEqual(updated.extra.cast[0].name, '演员甲', '只更新部分 extra 仍保留演职');
+    } finally {
+      db.db.prepare('DELETE FROM titles WHERE id=?').run('movie:999710');
+    }
+  });
+  ok('search 同分享码合并保留提取码（审计7）', () => {
+    const list = search.dedupeAndSort([
+      { panType: '115', url: 'https://115.com/s/samecode1', shareCode: 'samecode1', receiveCode: '', name: '片 2160p', sizeText: '', score: 900 },
+      { panType: '115', url: 'https://115.com/s/samecode1?password=ab12', shareCode: 'samecode1', receiveCode: 'ab12', name: '片 1080p', sizeText: '10GB', score: 500 }
+    ]);
+    assert.strictEqual(list.length, 1);
+    assert.strictEqual(list[0].score, 900, '保留高分条目');
+    assert.strictEqual(list[0].receiveCode, 'ab12', '提取码从低分条目补齐');
+    assert.strictEqual(list[0].sizeText, '10GB');
+  });
+  await okAsync('search 先过滤分类再按源截断 + 同标题并发合并/短缓存（审计7）', async () => {
+    const httpMod = require('http');
+    let hits = 0;
+    const items = [];
+    for (let i = 0; i < 5; i++) items.push({ url: 'https://pan.quark.cn/s/qk' + i, title: '审计片 夸克' + i + ' 2160p' });
+    items.push({ url: 'https://115.com/s/audit115a?password=xy12', title: '审计片 115甲 2160p 20GB' });
+    items.push({ url: 'https://115.com/s/audit115b', title: '审计片 115乙 1080p 10GB' });
+    const srv = httpMod.createServer((req, res) => {
+      hits++;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: { merged_by_type: items } }));
+    });
+    await new Promise(r => srv.listen(0, '127.0.0.1', r));
+    const saved = {
+      pansouEnabled: config.get().pansouEnabled, pansouApiUrl: config.get().pansouApiUrl,
+      searchPerSourceLimit: config.get().searchPerSourceLimit,
+      searchExcludeKeywords: config.get().searchExcludeKeywords, searchMinSizeMB: config.get().searchMinSizeMB
+    };
+    try {
+      config.save({
+        pansouEnabled: true, pansouApiUrl: 'http://127.0.0.1:' + srv.address().port,
+        searchPerSourceLimit: 2, searchExcludeKeywords: [], searchMinSizeMB: 0
+      });
+      search._clearSearchCache();
+      const [a, b] = await Promise.all([
+        search.searchResources('审计片并发', 2024, { mediaType: 'movie', tmdbId: 999711 }),
+        search.searchResources('审计片并发', 2024, { mediaType: 'movie', tmdbId: 999711 })
+      ]);
+      assert.strictEqual(a.resources.length, 2, '每源上限 2 时有效 115 不被夸克挤掉，实际 ' + a.resources.length);
+      assert.ok(a.resources.every(r => r.panType === '115'));
+      assert.strictEqual(b.resources.length, 2);
+      assert.strictEqual(hits, 1, '同标题并发只打一次源，实际 ' + hits);
+      const c = await search.searchResources('审计片并发', 2024, { mediaType: 'movie', tmdbId: 999711 });
+      assert.strictEqual(c.resources.length, 2);
+      assert.strictEqual(hits, 1, '短缓存内不重复打源');
+    } finally {
+      search._clearSearchCache();
+      config.save(saved);
+      await new Promise(r => srv.close(r));
+    }
+  });
+
   console.log('整理计划');
   const movie = { id: 'movie:1', tmdbId: 1, mediaType: 'movie', title: '测试电影', year: 2024, extra: { genreIds: [18], originalLanguage: 'zh' } };
   ok('电影分类与落位', () => {
@@ -1150,6 +1258,279 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
       db.db.prepare('DELETE FROM titles WHERE id=?').run(t.id);
     }
   });
+
+  console.log('流水线审计修复（洗版范围/候选重判/并发锁/确定性失败）');
+  process.env.PAN115_RETRY_DELAYS_MS = '1,1';
+  process.env.PAN115_TRANSFER_SETTLE_MS = '1';
+  process.env.PAN115_SEARCH_AGAIN_MS = '60000';
+  process.env.PAN115_RETRY_LATER_MS = '60000';
+  const auditSavedStrm = JSON.parse(JSON.stringify(config.get().strm || {}));
+  const auditSavedSubtitle = JSON.parse(JSON.stringify(config.get().subtitle || {}));
+  config.save({ strm: { ...auditSavedStrm, syncPoster: false, syncNfo: false }, subtitle: { ...auditSavedSubtitle, enabled: false } });
+  const auditKeep = { shareInfo: pan.shareInfo, shareList: pan.shareList, shareReceive: pan.shareReceive, listRecursive: pan.listRecursive, move: pan.move, listDir: pan.listDir, ensureDir: pan.ensureDir };
+  const auditSetup = (t, resources) => {
+    const stale = db.getSubscription(t.id);
+    if (stale) db.deleteSubscription(stale.id);
+    strm.removeStrmFiles(t.id);
+    db.db.prepare('DELETE FROM resources WHERE title_id=?').run(t.id);
+    db.upsertTitle(t);
+    if (resources && resources.length) db.upsertResources(t.id, resources);
+    return db.createSubscription(t.id);
+  };
+  const auditCleanup = async t => {
+    const sub = db.getSubscription(t.id);
+    if (sub) await pipeline.cancelSubscription(sub.id, { deleteFiles: false }).catch(() => db.deleteSubscription(sub.id));
+    strm.removeStrmFiles(t.id);
+    db.db.prepare('DELETE FROM resources WHERE title_id=?').run(t.id);
+    db.db.prepare('DELETE FROM titles WHERE id=?').run(t.id);
+    Object.assign(pan, auditKeep);
+  };
+  const auditMock = fileByCode => {
+    const received = [], moves = [], workFiles = new Map();
+    pan.shareInfo = async code => {
+      const spec = fileByCode[code];
+      if (spec && spec.error) throw spec.error;
+      return { title: '审计', fileCount: 1, list: [{}] };
+    };
+    pan.shareList = async code => {
+      const spec = fileByCode[code];
+      if (spec && spec.error) throw spec.error;
+      return { count: 1, list: [{ id: 'sf-' + code, name: (spec && spec.file) || code + '.mkv', isDir: !!(spec && spec.folder) }] };
+    };
+    pan.shareReceive = async (code, rc, ids, workDirId) => {
+      received.push(code);
+      const spec = fileByCode[code] || {};
+      workFiles.set(workDirId, spec.files || [{ id: 'file-' + code, name: spec.file || code + '.mkv', size: 1000, pickcode: 'pk-' + code, isDir: false }]);
+      return { ok: true };
+    };
+    pan.listRecursive = async dirId => workFiles.get(dirId) || [];
+    pan.move = async (cid, ids) => { moves.push({ cid: String(cid), ids: ids.map(String) }); return { moved: ids.length }; };
+    return { received, moves };
+  };
+  const auditRes = (code, name) => ({ panType: '115', url: 'https://115.com/s/' + code, shareCode: code, receiveCode: '', name, sizeText: '1GB', source: 'TG·audit' });
+  const auditIds = (t, codes) => codes.map(c => db.listResources(t.id).find(r => r.shareCode === c).id);
+
+  await okAsync('审计1：手动组补新季 merge 不误洗旧季，洗旧季只替换目标季/集且 usedScore 不虚高', async () => {
+    const t = { id: 'tv:999040', tmdbId: 999040, mediaType: 'tv', title: '审计剧', year: 2026, poster: null, backdrop: null, overview: '简介', rating: 8, genres: [], extra: { genreIds: [18], originalLanguage: 'zh', cast: [], imdbId: '' } };
+    auditSetup(t, [
+      auditRes('auS1E1', '审计剧 S01E01 1080p WEB-DL'), auditRes('auS1E2', '审计剧 S01E02 1080p WEB-DL'),
+      auditRes('auS2E1', '审计剧 S02E01 2160p WEB-DL'), auditRes('auS2E2', '审计剧 S02E02 2160p WEB-DL'),
+      auditRes('auS1E1b', '审计剧 S01E01 2160p WEB-DL'), auditRes('auS1E2b', '审计剧 S01E02 2160p WEB-DL')
+    ]);
+    const fileByCode = {};
+    for (const [code, ep] of [['auS1E1', 'S01E01.1080p'], ['auS1E2', 'S01E02.1080p'], ['auS2E1', 'S02E01.2160p'], ['auS2E2', 'S02E02.2160p'], ['auS1E1b', 'S01E01.2160p'], ['auS1E2b', 'S01E02.2160p']]) {
+      fileByCode[code] = { file: '审计剧.' + ep + '.WEB-DL.mkv' };
+    }
+    const { moves } = auditMock(fileByCode);
+    try {
+      await pipeline.processSubscription(t.id, 'http://127.0.0.1:3200', { preferredResourceIds: auditIds(t, ['auS1E1', 'auS1E2']) });
+      let after = db.getSubscription(t.id);
+      assert.strictEqual(after.status, 'done', JSON.stringify(after.detail.events));
+      const s1FileIds = db.listStrmFiles(t.id).map(f => String(f.fileId)).sort();
+      const score1080 = after.detail.usedScore;
+      // 补新季：不得洗掉旧季
+      await pipeline.processSubscription(t.id, 'http://127.0.0.1:3200', { preferredResourceIds: auditIds(t, ['auS2E1', 'auS2E2']) });
+      after = db.getSubscription(t.id);
+      assert.strictEqual(after.status, 'done', JSON.stringify(after.detail.events));
+      assert.strictEqual(db.listStrmFiles(t.id).length, 4, '新旧季共 4 集');
+      assert.deepStrictEqual(db.listStrmFiles(t.id).filter(f => f.season === 1).map(f => String(f.fileId)).sort(), s1FileIds, '旧季文件不得被替换');
+      assert.ok(!moves.some(m => m.cid === '400'), '补新季不得把旧文件移入冗余: ' + JSON.stringify(moves));
+      assert.ok(!(after.detail.washHistory || []).length, '补新季不写洗版历史');
+      assert.strictEqual(after.detail.usedScore, score1080, '补新季 merge 后 usedScore 不得虚高到新季分');
+      assert.ok(!after.detail.preferredResourceIds, '成功出口清理 preferred 残留');
+      const s2FileIds = db.listStrmFiles(t.id).filter(f => f.season === 2).map(f => String(f.fileId)).sort();
+      // 洗旧季：只替换 S01，S02 不动
+      await pipeline.processSubscription(t.id, 'http://127.0.0.1:3200', { preferredResourceIds: auditIds(t, ['auS1E1b', 'auS1E2b']) });
+      after = db.getSubscription(t.id);
+      assert.strictEqual(db.listStrmFiles(t.id).length, 4);
+      assert.deepStrictEqual(db.listStrmFiles(t.id).filter(f => f.season === 2).map(f => String(f.fileId)).sort(), s2FileIds, '洗 S01 不得动 S02');
+      assert.notDeepStrictEqual(db.listStrmFiles(t.id).filter(f => f.season === 1).map(f => String(f.fileId)).sort(), s1FileIds, 'S01 应已替换');
+      const redundantMoves = moves.filter(m => m.cid === '400').flatMap(m => m.ids).sort();
+      assert.deepStrictEqual(redundantMoves, s1FileIds, '只有旧 S01 文件移入冗余');
+      assert.strictEqual((after.detail.washHistory || []).length, 1, '洗版成功后才写一条历史');
+      assert.deepStrictEqual(after.detail.washHistory[0].scope.sort(), ['1:1', '1:2'], '洗版范围限目标季/集');
+    } finally { await auditCleanup(t); }
+  });
+
+  await okAsync('审计2：自动组洗版替换已入库集，低分组缺集补齐与洗版解耦', async () => {
+    const t = { id: 'tv:999041', tmdbId: 999041, mediaType: 'tv', title: '审计自动剧', year: 2026, poster: null, backdrop: null, overview: '简介', rating: 8, genres: [], extra: { genreIds: [18], originalLanguage: 'zh', cast: [], imdbId: '' } };
+    auditSetup(t, [
+      auditRes('aaE1old', '审计自动剧 S01E01 1080p WEB-DL'),
+      auditRes('aaE1hi', '审计自动剧 S01E01 2160p WEB-DL'), auditRes('aaE2hi', '审计自动剧 S01E02 2160p WEB-DL'),
+      auditRes('aaE1lo', '审计自动剧 S01E01 720p WEB-DL'), auditRes('aaE2lo', '审计自动剧 S01E02 720p WEB-DL')
+    ]);
+    const fileByCode = {};
+    for (const [code, ep] of [['aaE1old', 'S01E01.1080p'], ['aaE1hi', 'S01E01.2160p'], ['aaE2hi', 'S01E02.2160p'], ['aaE1lo', 'S01E01.720p'], ['aaE2lo', 'S01E02.720p']]) {
+      fileByCode[code] = { file: '审计自动剧.' + ep + '.WEB-DL.mkv' };
+    }
+    auditMock(fileByCode);
+    try {
+      await pipeline.processSubscription(t.id, 'http://127.0.0.1:3200', { preferredResourceId: auditIds(t, ['aaE1old'])[0] });
+      assert.strictEqual(db.listStrmFiles(t.id).length, 1);
+      const oldE1 = String(db.listStrmFiles(t.id)[0].fileId);
+      // 自动选 2160 组：洗版应真正替换已入库 E01 并补 E02
+      await pipeline.processSubscription(t.id, 'http://127.0.0.1:3200');
+      let after = db.getSubscription(t.id);
+      assert.strictEqual(after.status, 'done', JSON.stringify(after.detail.events));
+      assert.strictEqual(db.listStrmFiles(t.id).length, 2);
+      assert.notStrictEqual(String(db.listStrmFiles(t.id).find(f => f.episode === 1).fileId), oldE1, '自动洗版必须替换已入库集');
+      const hiE1 = String(db.listStrmFiles(t.id).find(f => f.episode === 1).fileId);
+      const hiScore = after.detail.usedScore;
+      // 制造缺集 + 只剩低分组：低分不得洗 E01，但必须补 E02
+      db.deleteStrmFile(db.listStrmFiles(t.id).find(f => f.episode === 2).id);
+      for (const id of auditIds(t, ['aaE1old', 'aaE1hi', 'aaE2hi'])) db.markResourceDead(id, '审计测试标记');
+      await pipeline.processSubscription(t.id, 'http://127.0.0.1:3200');
+      after = db.getSubscription(t.id);
+      assert.strictEqual(db.listStrmFiles(t.id).length, 2, '低分组也应补齐缺集');
+      assert.strictEqual(String(db.listStrmFiles(t.id).find(f => f.episode === 1).fileId), hiE1, '低分组不得洗掉高画质已入库集');
+      assert.ok(after.detail.usedScore < hiScore, '只补集后 usedScore 不得虚高保留高分');
+      assert.deepStrictEqual(after.detail.missingEpisodes, []);
+    } finally { await auditCleanup(t); }
+  });
+
+  await okAsync('审计2b：单集组缺集不卡死 done，安排定时补集', async () => {
+    const t = { id: 'tv:999044', tmdbId: 999044, mediaType: 'tv', title: '审计缺集剧', year: 2026, poster: null, backdrop: null, overview: '简介', rating: 8, genres: [], extra: { genreIds: [18], originalLanguage: 'zh', cast: [], imdbId: '' } };
+    auditSetup(t, [auditRes('amE1', '审计缺集剧 S01E01 1080p WEB-DL'), auditRes('amE2bad', '审计缺集剧 S01E02 1080p WEB-DL')]);
+    auditMock({
+      amE1: { file: '审计缺集剧.S01E01.1080p.WEB-DL.mkv' },
+      amE2bad: { error: Object.assign(new Error('分享链接不存在或已被取消'), { errno: 4100010, dead: true }) }
+    });
+    try {
+      await pipeline.processSubscription(t.id, 'http://127.0.0.1:3200', { preferredResourceIds: auditIds(t, ['amE1', 'amE2bad']) });
+      const after = db.getSubscription(t.id);
+      assert.strictEqual(after.status, 'done');
+      assert.deepStrictEqual(after.detail.missingEpisodes, [2]);
+      assert.ok(pipeline.hasRetryTimer(t.id), '缺集应安排定时重试/再找，不能卡死 done');
+      assert.ok(!after.detail.preferredResourceIds, '缺集出口清理 preferred');
+    } finally { await auditCleanup(t); }
+  });
+
+  await okAsync('审计3：手动指定坏链后逐条重判，不自动用更差资源洗版；指定不可用明确停住', async () => {
+    const t = { id: 'movie:999042', tmdbId: 999042, mediaType: 'movie', title: '审计电影', year: 2024, poster: null, backdrop: null, overview: '简介', rating: 8, genres: [], extra: { genreIds: [18], originalLanguage: 'zh', cast: [], imdbId: '' } };
+    auditSetup(t, [
+      auditRes('acOld', '审计电影 1080p WEB-DL'),
+      auditRes('acPickBad', '审计电影 2160p WEB-DL'),
+      auditRes('acWorse', '审计电影 720p WEB-DL'),
+      auditRes('acBetter', '审计电影 2160p BluRay')
+    ]);
+    const { received } = auditMock({
+      acOld: { file: '审计电影.2024.1080p.WEB-DL.mkv' },
+      acPickBad: { error: Object.assign(new Error('分享链接不存在或已被取消'), { errno: 4100010, dead: true }) },
+      acWorse: { file: '审计电影.2024.720p.WEB-DL.mkv' },
+      acBetter: { file: '审计电影.2024.2160p.BluRay.mkv' }
+    });
+    try {
+      await pipeline.processSubscription(t.id, 'http://127.0.0.1:3200', { preferredResourceId: auditIds(t, ['acOld'])[0] });
+      const oldFile = String(db.listStrmFiles(t.id)[0].fileId);
+      // 先把更优资源标坏链隔离，只剩更差备选：手动指定坏链后不得用 720 洗 1080
+      db.markResourceDead(auditIds(t, ['acBetter'])[0], '审计测试隔离');
+      await pipeline.processSubscription(t.id, 'http://127.0.0.1:3200', { preferredResourceId: auditIds(t, ['acPickBad'])[0] });
+      let after = db.getSubscription(t.id);
+      assert.strictEqual(after.status, 'done', JSON.stringify(after.detail.events));
+      assert.strictEqual(String(db.listStrmFiles(t.id)[0].fileId), oldFile, '更差备选不得洗版');
+      assert.ok(!received.includes('acWorse'), '更差备选转存前应被洗版判定拦下');
+      assert.ok(!after.detail.preferredResourceId, '终局清理 preferred');
+      assert.ok(!(after.detail.washHistory || []).length, '未洗版不写历史');
+      // 指定已坏链资源：明确停住，不改选
+      await pipeline.processSubscription(t.id, 'http://127.0.0.1:3200', { preferredResourceId: auditIds(t, ['acPickBad'])[0] });
+      after = db.getSubscription(t.id);
+      assert.ok(/指定资源已不可用/.test(after.detail.lastError || ''), after.detail.lastError);
+      assert.ok(!after.detail.preferredResourceId);
+      assert.strictEqual(String(db.listStrmFiles(t.id)[0].fileId), oldFile);
+    } finally { await auditCleanup(t); }
+  });
+
+  await okAsync('审计4：整理全局锁/建目录串行/title 占用时 skip 与 cancel 被拦', async () => {
+    let active = 0, maxActive = 0;
+    const job = () => pipeline.withOrganizeLock(async () => {
+      active++; maxActive = Math.max(maxActive, active);
+      await pipeline.withOrganizeLock(async () => {}); // 可重入不死锁
+      await new Promise(r => setTimeout(r, 10));
+      active--;
+    });
+    await Promise.all([job(), job(), job()]);
+    assert.strictEqual(maxActive, 1, '整理全局锁必须串行');
+    // ensureDirs 并发串行建目录
+    const savedDirCids = JSON.parse(JSON.stringify(config.get().dirCids || {}));
+    const savedCatCids = JSON.parse(JSON.stringify(config.get().categoryCids || {}));
+    let dirActive = 0, dirMax = 0, seq = 7000;
+    const dirIds = new Map();
+    pan.ensureDir = async (pid, name) => {
+      dirActive++; dirMax = Math.max(dirMax, dirActive);
+      await new Promise(r => setTimeout(r, 2));
+      dirActive--;
+      const k = pid + '/' + name;
+      if (!dirIds.has(k)) dirIds.set(k, String(++seq));
+      return { id: dirIds.get(k), created: true };
+    };
+    try {
+      config.save({ dirCids: {}, categoryCids: {} });
+      const all = await Promise.all([pipeline.ensureDirs(), pipeline.ensureDirs(), pipeline.ensureDirs()]);
+      assert.strictEqual(dirMax, 1, 'ensureDirs 必须全局串行');
+      assert.ok(all.every(d => d.root === all[0].root && d.pending === all[0].pending), '并发 ensureDirs 结果一致');
+    } finally {
+      config.save({ dirCids: savedDirCids, categoryCids: savedCatCids });
+      pan.ensureDir = auditKeep.ensureDir;
+    }
+    // organizePending 并发串行（离线回调同路）
+    let listActive = 0, listMax = 0;
+    pan.listDir = async () => {
+      listActive++; listMax = Math.max(listMax, listActive);
+      await new Promise(r => setTimeout(r, 5));
+      listActive--;
+      return { count: 0, list: [] };
+    };
+    try {
+      await Promise.all([pipeline.organizePending('http://127.0.0.1:3200'), pipeline.organizePending('http://127.0.0.1:3200')]);
+      assert.strictEqual(listMax, 1, 'organizePending 并发必须串行');
+    } finally { pan.listDir = auditKeep.listDir; }
+    // title 占用时 skip/cancel 检查
+    const t = { id: 'movie:999045', tmdbId: 999045, mediaType: 'movie', title: '审计锁片', year: 2024, extra: { genreIds: [18], originalLanguage: 'zh' } };
+    const sub = auditSetup(t, []);
+    try {
+      assert.ok(pipeline.tryAcquireTitle(t.id));
+      assert.throws(() => pipeline.skipReview(sub.id), /正在处理中/);
+      await assert.rejects(pipeline.cancelSubscription(sub.id, { deleteFiles: false }), /正在处理中/);
+      pipeline.releaseTitle(t.id);
+      assert.ok(pipeline.skipReview(sub.id), '释放后 skip 可执行');
+    } finally { pipeline.releaseTitle(t.id); await auditCleanup(t); }
+  });
+
+  await okAsync('审计6：分享内无视频确定性不可用不临时重试，标记后走再找；临时重试有上限', async () => {
+    const t = { id: 'movie:999043', tmdbId: 999043, mediaType: 'movie', title: '审计无视频片', year: 2024, poster: null, backdrop: null, overview: '简介', rating: 8, genres: [], extra: { genreIds: [18], originalLanguage: 'zh', cast: [], imdbId: '' } };
+    auditSetup(t, [auditRes('anNoVideo', '审计无视频片 1080p WEB-DL')]);
+    const { received } = auditMock({
+      anNoVideo: { folder: true, file: '审计无视频片', files: [{ id: 'txt1', name: '说明.txt', size: 10, isDir: false }] }
+    });
+    try {
+      await pipeline.processSubscription(t.id, 'http://127.0.0.1:3200');
+      const after = db.getSubscription(t.id);
+      assert.strictEqual(received.filter(c => c === 'anNoVideo').length, 1, '确定性无视频不得临时重试同一条');
+      const res = db.listResources(t.id)[0];
+      assert.ok(res.dead && /无视频/.test(res.deadReason || ''), '应标记不可用: ' + JSON.stringify(res));
+      assert.strictEqual(after.status, 'waiting');
+      assert.ok(/自动再找/.test(after.detail.lastError || ''), after.detail.lastError);
+      assert.ok(pipeline.hasRetryTimer(t.id), '应安排再找新资源');
+    } finally { await auditCleanup(t); }
+    // 临时失败重试上限：上限 0 时一轮失败即改长间隔再找
+    const t2 = { id: 'movie:999046', tmdbId: 999046, mediaType: 'movie', title: '审计临时失败片', year: 2024, poster: null, backdrop: null, overview: '简介', rating: 8, genres: [], extra: { genreIds: [18], originalLanguage: 'zh', cast: [], imdbId: '' } };
+    auditSetup(t2, [auditRes('anFlaky', '审计临时失败片 1080p WEB-DL')]);
+    auditMock({ anFlaky: { error: Object.assign(new Error('115 请求超时'), { code: 'NETWORK' }) } });
+    process.env.PAN115_MAX_TEMP_RETRIES = '0';
+    try {
+      await pipeline.processSubscription(t2.id, 'http://127.0.0.1:3200');
+      const after = db.getSubscription(t2.id);
+      assert.strictEqual(after.status, 'waiting');
+      assert.ok(/上限/.test(after.detail.lastError || ''), after.detail.lastError);
+      assert.ok(!db.listResources(t2.id)[0].dead, '临时失败不标坏链');
+      assert.ok(pipeline.hasRetryTimer(t2.id));
+    } finally {
+      delete process.env.PAN115_MAX_TEMP_RETRIES;
+      await auditCleanup(t2);
+    }
+  });
+
+  config.save({ strm: auditSavedStrm, subtitle: auditSavedSubtitle });
 
   console.log('全流程优化（订阅卡片/幂等/恢复）');
   ok('订阅卡片：红框摘要/动态已删，STRM 列表保留', () => {
@@ -2220,7 +2601,7 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(appJs.includes("location.hash = '#/find'"), '无站内历史时回找片子');
     assert.ok(appJs.includes('pendingScrollRestore') && appJs.includes('scrollPositions'), '返回恢复滚动位置');
     assert.ok(css.includes('.detail-back-row') && css.includes('.detail-back'), '浅色胶囊样式');
-    assert.ok(html.includes('/app.js?v=20270101-2145') && html.includes('/style.css?v=20270101-2145'), '静态版本已更新');
+    assert.ok(html.includes('/app.js?v=20270101-2300') && html.includes('/style.css?v=20270101-2300'), '静态版本已更新');
   });
 
   ok('详情页资源按渠道分区显示（网盘+磁力，行内不显示来源）', () => {
@@ -2958,6 +3339,210 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     for (const h of ['#/find', '#/catalog', '#/subs', '#/organize', '#/plugins', '#/logs', '#/settings', '#/settings/update'])
       assert.ok(rc.includes(h), '发布前检查覆盖 ' + h);
     assert.ok(fs.readFileSync(path.join(__dirname, 'README.md'), 'utf8').includes('release-check.js'), '发布流程写明发布前检查');
+  });
+
+
+  /* ---- 审计修复：字幕/STRM/前端关键项 ---- */
+  ok('字幕：多集按内含文件逐集匹配，单文件不复制多集，季集冲突不接受', () => {
+    const sb = { language: 'chs', format: 'any', strictness: 'normal' };
+    const pack = [
+      { name: '剧.S01E01.chs.srt', ext: 'srt', text: 'e1' },
+      { name: '剧.S01E02.chs.srt', ext: 'srt', text: 'e2' }
+    ];
+    const t1 = { season: 1, episode: 1 }, t2 = { season: 1, episode: 2 };
+    assert.strictEqual(subtitle.pickSubtitleFile(pack, t1, {}, sb, 2, new Set()).file.text, 'e1');
+    assert.strictEqual(subtitle.pickSubtitleFile(pack, t2, {}, sb, 2, new Set()).file.text, 'e2');
+    // 单个无季集文件不能复制到多集
+    const single = [{ name: 'subtitle.srt', ext: 'srt', text: 'x' }];
+    assert.strictEqual(subtitle.pickSubtitleFile(single, t1, {}, sb, 2, new Set()), null);
+    // 单集组可用单文件
+    assert.strictEqual(subtitle.pickSubtitleFile(single, t1, {}, sb, 1, new Set()).file.text, 'x');
+    // 明确季冲突（S02E01 给 S01E01）不接受；集冲突不接受
+    assert.strictEqual(subtitle.pickSubtitleFile(
+      [{ name: '剧.S02E01.chs.srt', ext: 'srt', text: 'x' }], t1, {}, sb, 1, new Set()), null);
+    assert.strictEqual(subtitle.pickSubtitleFile(
+      [{ name: '剧.S01E05.chs.srt', ext: 'srt', text: 'x' }], t1, {}, sb, 1, new Set()), null);
+    // 同一内含文件不分给两集
+    const used = new Set([0]);
+    assert.strictEqual(subtitle.pickSubtitleFile(pack, t1, {}, sb, 2, used), null);
+    // 候选级冲突：宽松模式也不放行错季/错集
+    assert.strictEqual(subtitle.candidateSeasonEpisodeConflict('剧.S02E01.简体.srt', t1), true);
+    assert.strictEqual(subtitle.candidateSeasonEpisodeConflict('剧.S01E05.简体.srt', t1), true);
+    assert.strictEqual(subtitle.candidateSeasonEpisodeConflict('剧.S01.全集.简体.zip', { season: 1, episode: null }), false);
+    // 严格模式电影阈值可达：片名+年份+简体应通过
+    const movieTarget = { title: '测试电影', year: 2024, season: null, episode: null };
+    const score = subtitle.matchScore({ name: '测试电影.2024.简体.srt', lang: 'chs', ext: 'srt' },
+      movieTarget, { language: 'chs', format: 'any', strictness: 'strict' });
+    assert.ok(score >= subtitle.threshold({ strictness: 'strict' }, movieTarget),
+      '严格电影分 ' + score + ' 应达阈值');
+  });
+
+  await okAsync('字幕：限速按源分链不互堵，缓存键含语言/年份/类型，搜索 in-flight 合并', async () => {
+    let now = 1000000;
+    const limiter = subtitle.createRateLimiter({
+      windowMs: 60000, now: () => now,
+      sleepFn: async ms => { await new Promise(r => setTimeout(r, 5)); now += ms; }
+    });
+    const order = [];
+    const a1 = limiter.acquire('assrt', 1, 'A').then(() => order.push('a1'));
+    const a2 = limiter.acquire('assrt', 1, 'A').then(() => order.push('a2'));
+    const b1 = limiter.acquire('subhd', 1, 'B').then(() => order.push('b1'));
+    await Promise.all([a1, a2, b1]);
+    assert.ok(order.indexOf('b1') < order.indexOf('a2'), 'B 源不应被 A 源排队阻塞：' + order.join(','));
+    const title = { mediaType: 'movie', tmdbId: 1, title: '片', originalTitle: '', year: 2024 };
+    const k1 = subtitle.subtitleCacheKey('assrt', title, { season: null, episode: null }, { language: 'chs' });
+    assert.notStrictEqual(k1, subtitle.subtitleCacheKey('assrt', { ...title, year: 2025 }, {}, { language: 'chs' }));
+    assert.notStrictEqual(k1, subtitle.subtitleCacheKey('assrt', { ...title, mediaType: 'tv' }, {}, { language: 'chs' }));
+    assert.notStrictEqual(k1, subtitle.subtitleCacheKey('assrt', title, {}, { language: 'cht' }));
+    let calls = 0;
+    const fn = async () => { calls++; await new Promise(r => setTimeout(r, 10)); return []; };
+    const key = 'check-empty-' + Date.now();
+    const [r1, r2] = await Promise.all([
+      subtitle.cachedSearch(key, '自检', fn), subtitle.cachedSearch(key, '自检', fn)]);
+    assert.deepStrictEqual(r1, []); assert.deepStrictEqual(r2, []);
+    assert.strictEqual(calls, 1, '同键并发搜索只发一次');
+    await subtitle.cachedSearch(key, '自检', fn);
+    assert.strictEqual(calls, 1, '空结果短缓存内不重复搜索');
+    // 同名字幕白名单与 .ssa 统一
+    assert.strictEqual(subtitle.isSameNameSubtitle('片.chs.ssa', '片'), true);
+    assert.strictEqual(subtitle.isSameNameSubtitle('片.zh-cn.srt', '片'), true);
+    assert.strictEqual(subtitle.isSameNameSubtitle('片.backup.srt', '片'), false);
+    assert.strictEqual(strm.isSameNameSubtitle('片.chs.ssa', '片'), true);
+    assert.strictEqual(strm.isSameNameSubtitle('片.1080p.srt', '片'), false);
+  });
+
+  await okAsync('STRM：同路径 upsert 不重复行、他人路径不覆盖、写失败不留孤儿、穿越不删', async () => {
+    const fs = require('fs'); const path = require('path');
+    const root = strm.strmRoot();
+    const mkTitle = (id, tmdbId) => {
+      const t = { id, tmdbId, mediaType: 'movie', title: '冲突测试片', year: 2024, extra: {} };
+      db.upsertTitle(t); return t;
+    };
+    const tA = mkTitle('movie:999801', 999801);
+    const tB = mkTitle('movie:999802', 999802);
+    const relDir = '电影/外语电影/冲突测试片-2024';
+    const action = { fileId: 'f1', pickcode: 'pk1', toName: '冲突测试片.2024.1080p.mkv',
+      fromName: '冲突测试片.2024.1080p.BluRay.H264.mkv', relDir, season: 0, episode: 0 };
+    try {
+      const made1 = strm.generateStrm(tA, null, [action], 'http://127.0.0.1:3200');
+      const contentA = fs.readFileSync(path.join(root, made1[0].relPath), 'utf8');
+      // 同片同路径再生成：upsert 同一行
+      const made2 = strm.generateStrm(tA, null, [action], 'http://127.0.0.1:3200');
+      assert.strictEqual(made2[0].id, made1[0].id);
+      assert.strictEqual(db.listStrmFiles(tA.id).length, 1, '同路径不重复行');
+      // 另一部片同名同目录：换名不覆盖
+      const madeB = strm.generateStrm(tB, null, [{ ...action, fileId: 'f2' }], 'http://127.0.0.1:3200');
+      assert.notStrictEqual(madeB[0].relPath, made1[0].relPath);
+      assert.ok(madeB[0].relPath.includes('-2.strm'), '冲突换序号：' + madeB[0].relPath);
+      assert.strictEqual(fs.readFileSync(path.join(root, made1[0].relPath), 'utf8'), contentA, '原文件未被覆盖');
+      // 写失败（父路径被文件挡住）：预检抛错且不留 DB 孤儿行
+      const blocker = path.join(root, '电影', 'blocker-file');
+      fs.mkdirSync(path.dirname(blocker), { recursive: true });
+      fs.writeFileSync(blocker, 'x');
+      assert.throws(() => strm.generateStrm(tA, null,
+        [{ ...action, relDir: '电影/blocker-file/sub' }], 'http://127.0.0.1:3200'));
+      assert.strictEqual(db.listStrmFiles(tA.id).length, 1, '写失败不留孤儿行');
+      fs.unlinkSync(blocker);
+      // 路径穿越：safeAbs 拒绝，删除不碰根外文件
+      const outside = path.join(path.dirname(root), 'pan115-outside-check.txt');
+      fs.writeFileSync(outside, 'keep');
+      assert.strictEqual(strm.safeAbs('../pan115-outside-check.txt'), null);
+      strm.removeStrmRecords([{ id: 99999999, relPath: '../pan115-outside-check.txt' }]);
+      assert.strictEqual(fs.readFileSync(outside, 'utf8'), 'keep', '穿越路径文件未被删');
+      fs.unlinkSync(outside);
+      // 同名字幕查找含 .ssa 且白名单过滤
+      const dirAbs = path.join(root, relDir);
+      fs.writeFileSync(path.join(dirAbs, '同名测试.chs.ssa'), 'x');
+      fs.writeFileSync(path.join(dirAbs, '同名测试.backup.srt'), 'x');
+      const subs = strm.findSubtitleFiles(relDir + '/同名测试.strm');
+      assert.deepStrictEqual(subs.map(s => s.name), ['同名测试.chs.ssa']);
+      fs.unlinkSync(path.join(dirAbs, '同名测试.chs.ssa'));
+      fs.unlinkSync(path.join(dirAbs, '同名测试.backup.srt'));
+    } finally {
+      strm.removeStrmFiles(tA.id); strm.removeStrmFiles(tB.id);
+      db.db.prepare('DELETE FROM titles WHERE id IN (?,?)').run(tA.id, tB.id);
+    }
+  });
+
+  ok('STRM：rewriteAll 目标冲突预检不覆盖已有文件', () => {
+    const fs = require('fs'); const path = require('path');
+    const root = strm.strmRoot();
+    const t = { id: 'movie:999803', tmdbId: 999803, mediaType: 'movie', title: '重写冲突片', year: 2024, extra: {} };
+    db.upsertTitle(t);
+    const relDir = '电影/外语电影/重写冲突片-2024';
+    const dirAbs = path.join(root, relDir);
+    fs.mkdirSync(dirAbs, { recursive: true });
+    const oldRel = relDir + '/旧名.strm';
+    fs.writeFileSync(path.join(root, oldRel), 'old\n');
+    const id = db.addStrmFile({ titleId: t.id, subscriptionId: null, fileId: 'fx', pickcode: 'pk',
+      fileName: '重写冲突片.2024.1080p.BluRay.H264.mkv', relPath: oldRel, playKey: 'k', season: 0, episode: 0 });
+    // 目标名被无主文件占用
+    const wanted = strm.strmFileName(t, { fromName: '重写冲突片.2024.1080p.BluRay.H264.mkv',
+      toName: '重写冲突片.2024.1080p.BluRay.H264.mkv', season: 0, episode: 0 });
+    const orphanAbs = path.join(dirAbs, wanted);
+    fs.writeFileSync(orphanAbs, 'orphan-keep');
+    try {
+      strm.rewriteAllStrm('http://127.0.0.1:3200');
+      assert.strictEqual(fs.readFileSync(orphanAbs, 'utf8'), 'orphan-keep', '已有文件未被覆盖');
+      const row = db.listStrmFiles(t.id).find(r => r.id === id);
+      assert.ok(row.relPath.includes('-2.strm'), '冲突时换名：' + row.relPath);
+      assert.ok(fs.existsSync(path.join(root, row.relPath)), '新 STRM 已落盘');
+    } finally {
+      strm.removeStrmFiles(t.id);
+      try { fs.unlinkSync(orphanAbs); } catch { /* 已清理 */ }
+      db.db.prepare('DELETE FROM titles WHERE id=?').run(t.id);
+    }
+  });
+
+  ok('前端：routeSeq/generation 竞态、轮询串行、按钮防重、copyText 唯一、api 超时覆盖正文', () => {
+    const fs = require('fs'); const path = require('path');
+    const app = fs.readFileSync(path.join(__dirname, 'public/app.js'), 'utf8');
+    assert.strictEqual((app.match(/async function copyText/g) || []).length, 1, 'copyText 只定义一次');
+    const apiSeg = app.slice(app.indexOf('async function api'), app.indexOf('async function copyText'));
+    assert.ok(apiSeg.indexOf('await r.json()') < apiSeg.indexOf('clearTimeout(timer)'),
+      'api 超时定时器在读完 json 正文后才清除');
+    assert.ok(app.includes('let loadGen = 0') && app.includes('gen !== loadGen'), '资源页 generation 竞态');
+    assert.ok(app.includes('logGen') && app.includes('scheduleLogAuto'), '日志 generation + 串行自动刷新');
+    assert.ok(app.includes('无新条目不整表重渲染') || app.includes('if (changed) render()'), '日志无新条目不重渲染');
+    assert.ok(app.includes('manualGen'), '手动整理 generation 竞态');
+    assert.ok(!app.includes('qrPoll = setInterval'), '扫码轮询不再用 setInterval 并发');
+    assert.ok(!app.includes('logTimer = setInterval'), '日志轮询不再用 setInterval 并发');
+    assert.ok(app.includes('async function runBusy'), '执行类按钮统一 in-flight 禁用');
+    assert.ok((app.match(/runBusy\(/g) || []).length >= 8, '执行类按钮普遍接入 runBusy');
+    assert.ok(app.includes('seq === routeSeq && location.hash.startsWith'), '订阅跳转校验 routeSeq');
+    const lrStart = app.indexOf('async function loadRecords');
+    const orgSeg = app.slice(lrStart, app.indexOf('loadRecords();', lrStart));
+    assert.ok(orgSeg.includes('if (!box) return'), 'loadRecords 空绑定防护');
+  });
+
+  await okAsync('播放/代理/115：已发头出错销毁连接、代理解析失败报错、body 类型校验、批量去重', async () => {
+    const playProxy = require('./play-proxy');
+    const { EventEmitter } = require('events');
+    const { Writable, Readable } = require('stream');
+    // 默认 UA
+    let seenUa = '';
+    await playProxy.fetchUpstream('https://cdn.example/x.mkv', {
+      fetchImpl: async (url, opts) => { seenUa = opts.headers['User-Agent']; return new Response('x'); }
+    });
+    assert.ok(seenUa.includes('Mozilla'), 'fetchUpstream 有默认 UA');
+    // 已发头后上游出错：res 被销毁而不是挂着
+    const req = new EventEmitter(); req.method = 'GET';
+    let destroyed = false;
+    const res = new Writable({ write(c, e, cb) { cb(); } });
+    res.writeHead = () => {};
+    const origDestroy = res.destroy.bind(res);
+    res.destroy = err => { destroyed = true; return origDestroy(err); };
+    const badBody = Readable.toWeb(new Readable({
+      read() { this.destroy(new Error('上游断流')); }
+    }));
+    const status = await playProxy.streamToClient(req, res,
+      { status: 200, headers: new Headers(), body: badBody }, { fileName: '片.mkv' });
+    assert.strictEqual(status, 200);
+    assert.strictEqual(destroyed, true, '已发头后出错应销毁 res');
+    const pf = require('./proxy-fetch');
+    assert.throws(() => pf.resolveProxy('不是代理地址'), /代理地址格式不对/);
+    assert.throws(() => pf.bodyToBuffer(new FormData()), /不支持的请求体类型/);
+    assert.deepStrictEqual(pan.buildDeleteForm(['1', '1', '2']), { 'fid[0]': '1', 'fid[1]': '2' });
   });
 
   // 清理自检数据，恢复配置
