@@ -484,7 +484,7 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/catalog' && req.method === 'GET') {
       const p = u.searchParams;
       const r = db.listCatalog({
-        type: p.get('type') || '', genre: p.get('genre') || '', year: p.get('year') || '',
+        type: p.get('type') || '', genre: p.get('genre') || '', year: p.get('year') || '', country: p.get('country') || '',
         q: (p.get('q') || '').trim().slice(0, 60), sort: p.get('sort') || 'popularity',
         limit: p.get('limit'), offset: p.get('offset')
       });
