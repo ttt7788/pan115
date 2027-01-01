@@ -847,12 +847,15 @@ async function processSubscription(titleId, origin, opts = {}) {
         return;
       }
       if (found115.length) db.upsertResources(titleId, found115);
-      // 同步详情页资源缓存：订阅自动查找的结果下次打开详情直接显示
-      try {
-        const channels = {};
-        for (const r of found115) channels[r.source || '其他渠道'] = (channels[r.source || '其他渠道'] || 0) + 1;
-        db.setResourceSearchCache(titleId, channels, foundMagnets);
-      } catch { /* 缓存写入失败不影响流水线 */ }
+      // 同步详情页资源缓存：只缓存有资源的结果，空结果不写（下次打开详情重新搜索）
+      if (found115.length || foundMagnets.length) {
+        try {
+          const channels = {};
+          for (const r of found115) channels[r.source || '其他渠道'] = (channels[r.source || '其他渠道'] || 0) + 1;
+          if (foundMagnets.length) channels['磁力'] = foundMagnets.length;
+          db.setResourceSearchCache(titleId, channels, foundMagnets);
+        } catch { /* 缓存写入失败不影响流水线 */ }
+      }
       candidates = loadCandidates();
       if (!candidates.length) {
         detail.lastError = '自动查找后暂无可用 115 资源（可能尚未上映或资源还没出），已安排' + humanDelay(searchAgainMs()) + '后自动再找';
