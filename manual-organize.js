@@ -196,7 +196,13 @@ return { sourceCid: c, items, executable:!guard, guardReason: guard || ''};
 
 /* ---------------- 执行整理 ---------------- */
 
-async function runManual({ sourceCid, items, origin}, deps = {}) {
+async function runManual(args, deps = {}) {
+const pipeline = require('./pipeline'); // 延迟加载避免循环引用
+// 与流水线整理/待整理手动整理/离线回调统一全局整理锁，防并发落位同一批文件
+if (pipeline.withOrganizeLock) return pipeline.withOrganizeLock(() => runManualInner(args, deps));
+return runManualInner(args, deps);
+}
+async function runManualInner({ sourceCid, items, origin}, deps = {}) {
 const pipeline = require('./pipeline'); // 延迟加载避免循环引用
 const c = String(sourceCid == null? '': sourceCid).trim();
 const guard = guardSource(c, config.get().dirCids || {});
@@ -216,6 +222,7 @@ const looseGroups = new Map(groupTopEntries(top, config.get().dirCids || {}).map
 const results = [];
 for (const item of list) {
 const label = item.entryName || item.entryId;
+let acquiredTitleId = null;
 try {
 const tmdbId = Number(item.tmdbId);
 const mediaType = item.mediaType === 'tv'? 'tv': item.mediaType === 'movie'? 'movie': '';
@@ -234,6 +241,14 @@ if (!title) {
 const detail = await detailTmdb(mediaType, tmdbId);
 if (!detail) throw new Error('TMDB 取详情失败（' + mediaType + ' ' + tmdbId + '）');
 title = db.upsertTitle(detail);
+}
+// title 级互斥：该片流水线/整理正在处理时跳过本条，避免并发落位、skip/cancel 中途介入
+if (pipeline.tryAcquireTitle) {
+if (!pipeline.tryAcquireTitle(title.id)) {
+results.push({ entryName: label, title: title.title, result: 'skipped', reason: '该片正在处理中，请稍后再手动整理'});
+continue;
+}
+acquiredTitleId = title.id;
 }
 const plan = organize.planOrganize(title, files);
 if (!plan.actions.length) throw new Error('无法生成整理计划：' + (plan.reason || '无可落位文件'));
@@ -276,7 +291,21 @@ const finalPlan = {...plan, actions};
 detail.events = detail.events || [];
 detail.events.push({ at: Date.now(), msg: '手动整理：源条目「' + group.entryName + '」开始落位'});
 logger.info('organize', '手动整理：《' + title.title + '》源条目「' + group.entryName + '」' + videos.length + ' 个视频');
-const made = await finishOrganize(title, sub, detail, finalPlan, cand, origin, washReason, { merge: title.mediaType === 'tv'});
+const seasonScores = {};
+for (const a of actions) {
+if (a.episode > 0 && !a.subtitle) {
+const sc = quality.qualityOfResource({ name: a.fromName }, config.get().wash).compareScore;
+seasonScores[a.season] = seasonScores[a.season] == null ? sc : Math.min(seasonScores[a.season], sc);
+}
+}
+const made = await finishOrganize(title, sub, detail, finalPlan, cand, origin, washReason, {
+merge: title.mediaType === 'tv',
+washReplace: title.mediaType === 'movie' && existing.length > 0,
+usedScore: Math.min(...actions.filter(a => !a.subtitle).map(a => quality.qualityOfResource({ name: a.fromName }, config.get().wash).compareScore)),
+seasonScores: Object.keys(seasonScores).length ? seasonScores : undefined
+});
+if (pipeline.clearPreferred) pipeline.clearPreferred(detail);
+db.updateSubscription(sub.id, 'done', detail);
 db.addOrganizeRecord({
 subscriptionId: sub.id, titleId: title.id, kind: 'manual',
 detail: { sourceCid: c, entryName: group.entryName, files: actions.length, strm: (made || []).length}
@@ -286,6 +315,8 @@ results.push({ entryName: label, title: title.title, result: 'done', strm: (made
 logger.warn('organize', '手动整理失败：「' + label + '」' + e.message);
 db.addOrganizeRecord({ kind: 'manual_failed', detail: { entryName: label, reason: e.message}});
 results.push({ entryName: label, result: 'failed', reason: e.message});
+} finally {
+if (acquiredTitleId && pipeline.releaseTitle) pipeline.releaseTitle(acquiredTitleId);
 }
 }
 return { results};
