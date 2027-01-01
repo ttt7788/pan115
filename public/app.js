@@ -1144,16 +1144,12 @@ async function renderPlugins() {
   clearInterval(heroTimer);
   clearInterval(logTimer);
   app.innerHTML = `<h2 class="section-title">插件</h2>
-    <p class="muted plugin-intro">资源搜索插件：启用后，详情页搜资源与订阅自动查找资源时会并发调用插件的搜索源，返回的 115 链接与磁力合并展示。点插件卡片打开设置，只安装可信来源的插件。</p>
-    <div class="panel plugin-online">
-      <div class="plugin-doc-head">
-        <h3>在线插件</h3>
-        <button type="button" class="ghost-btn" id="plugin-online-refresh">刷新</button>
-      </div>
-      <div id="plugin-online-list">${loading('正在加载在线插件…')}</div>
+    <p class="muted plugin-intro">资源搜索插件：启用后，详情页搜资源与订阅自动查找资源时会并发调用插件的搜索源，返回的 115 链接与磁力合并展示。只安装可信来源的插件。</p>
+    <div class="plugin-toolbar">
+      <h3>全部插件</h3>
+      <button type="button" class="ghost-btn" id="plugin-refresh">刷新</button>
     </div>
-    <h3 class="plugin-section-title">已安装</h3>
-    <div id="plugin-list">${loading('正在加载插件…')}</div>
+    <div id="plugin-cards">${loading('正在加载插件…')}</div>
     <div class="panel plugin-install">
       <h3>手动安装</h3>
       <div class="plugin-install-row">
@@ -1174,16 +1170,20 @@ async function renderPlugins() {
         <div id="plugin-modal-body"></div>
       </div>
     </div>`;
-  const listBox = document.getElementById('plugin-list');
-  const onlineBox = document.getElementById('plugin-online-list');
+  const cardsBox = document.getElementById('plugin-cards');
   const modal = document.getElementById('plugin-modal');
   const modalBody = document.getElementById('plugin-modal-body');
   let installed = [];
+  let online = [];
+  let installedLoaded = false;
+  let onlineLoaded = false;
+  let installedError = '';
+  let onlineError = '';
 
   function closeModal() { modal.classList.add('hidden'); modalBody.innerHTML = ''; }
   modal.addEventListener('click', e => { if (e.target === modal) closeModal(); });
 
-  /* 插件设置弹窗：点卡片打开，安装后自动弹出 */
+  /* 插件设置弹窗：点卡片/设置按钮打开，安装后自动弹出 */
   function openPluginSettings(p) {
     if (!p) return;
     modalBody.innerHTML = `
@@ -1222,7 +1222,7 @@ async function renderPlugins() {
       try {
         const j = await api('/api/plugins/' + p.id + '/' + (on ? 'enable' : 'disable'), { method: 'POST' });
         toast(on ? '插件已启用' : '插件已禁用');
-        await load();
+        await loadAll();
         openPluginSettings(installed.find(x => x.id === p.id) || j.plugin);
       } catch (err) { toast(err.message); e.target.checked = !on; e.target.disabled = false; }
     });
@@ -1237,7 +1237,7 @@ async function renderPlugins() {
         await api('/api/plugins/' + p.id + '/config', postJson({ config }));
         toast('插件配置已保存');
         closeModal();
-        load();
+        loadAll();
       } catch (err) { toast(err.message); e.target.disabled = false; }
     });
     modalBody.querySelector('[data-modal-uninstall]').addEventListener('click', async () => {
@@ -1247,102 +1247,130 @@ async function renderPlugins() {
         toast('插件已卸载');
         closeModal();
       } catch (err) { toast(err.message); }
-      load(); loadOnline();
+      loadAll();
     });
   }
 
-  async function load() {
-    try {
-      const data = await api('/api/plugins');
-      if (seq !== routeSeq) return;
-      installed = data.list;
-      if (!installed.length) { listBox.innerHTML = '<div class="empty">还没有插件，从上方「在线插件」安装，或手动上传 zip。</div>'; return; }
-      listBox.innerHTML = installed.map(p => `
-        <div class="panel plugin-card plugin-card-click" data-plugin="${esc(p.id)}" title="点击打开设置">
-          <div class="plugin-head">
-            <div class="plugin-title">
-              <strong>${esc(p.name)}</strong>
-              <span class="plugin-ver">v${esc(p.version || '-')}</span>
-              ${p.author ? `<span class="muted">${esc(p.author)}</span>` : ''}
-              <span class="plugin-state ${p.error ? 'bad' : p.enabled ? 'on' : ''}">${p.error ? '加载失败' : p.enabled ? '已启用' : '已禁用'}</span>
-            </div>
-            <label class="plugin-switch" title="启用/禁用">
-              <input type="checkbox" data-plugin-toggle ${p.enabled ? 'checked' : ''}>
-              <span></span>
-            </label>
-          </div>
-          ${p.description ? `<p class="muted plugin-desc">${esc(p.description)}</p>` : ''}
-          <div class="plugin-meta">
-            ${(p.permissions || []).map(x => `<span class="tag">${esc(PLUGIN_PERM_TEXT[x] || x)}</span>`).join('')}
-            <span class="muted plugin-open-hint">点击卡片打开设置</span>
-          </div>
-          ${p.error ? `<p class="plugin-error">${esc(p.error)}</p>` : ''}
-        </div>`).join('');
-      listBox.querySelectorAll('[data-plugin]').forEach(card => {
-        const pid = card.dataset.plugin;
-        card.addEventListener('click', e => {
-          if (e.target.closest('.plugin-switch')) return;
-          openPluginSettings(installed.find(x => x.id === pid));
-        });
-        card.querySelector('[data-plugin-toggle]').addEventListener('change', async e => {
-          const on = e.target.checked;
-          e.target.disabled = true;
-          try {
-            await api('/api/plugins/' + pid + '/' + (on ? 'enable' : 'disable'), { method: 'POST' });
-            toast(on ? '插件已启用' : '插件已禁用');
-          } catch (err) { toast(err.message); }
-          load(); loadOnline();
-        });
-      });
-    } catch (e) {
-      if (seq === routeSeq) listBox.innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
+  /* 在线与已安装按 id 合并：一插件一张卡 */
+  function mergedPlugins() {
+    const byId = new Map();
+    for (const p of online) byId.set(p.id, { online: p, local: null });
+    for (const p of installed) {
+      const cur = byId.get(p.id);
+      if (cur) cur.local = p;
+      else byId.set(p.id, { online: null, local: p });
     }
+    return [...byId.values()];
   }
 
-  async function loadOnline() {
-    try {
-      const data = await api('/api/plugins/online');
-      if (seq !== routeSeq) return;
-      if (!data.list.length) { onlineBox.innerHTML = '<div class="empty">在线索引暂时没有插件。</div>'; return; }
-      onlineBox.innerHTML = data.list.map(p => `
-        <div class="plugin-online-card" data-online="${esc(p.id)}">
-          <div class="plugin-online-main">
+  function pluginCardHtml(item) {
+    const local = item.local;
+    const remote = item.online;
+    const p = local || remote;
+    const upgradable = !!(local && remote && remote.upgradable);
+    const state = local
+      ? (local.error ? '<span class="plugin-state bad">加载失败</span>'
+        : `<span class="plugin-state ${local.enabled ? 'on' : ''}">${local.enabled ? '已启用' : '已禁用'}</span>`)
+      : '<span class="plugin-state">未安装</span>';
+    const upgradeBadge = upgradable ? `<span class="plugin-state upgrade">可升级 v${esc(remote.version)}</span>` : '';
+    const perms = local ? (local.permissions || []) : ['resource'];
+    return `
+      <article class="plugin-card ${local ? 'plugin-card-click' : ''}" data-plugin-card="${esc(p.id)}" ${local ? 'title="点击打开设置"' : ''}>
+        <div class="plugin-card-top">
+          <div class="plugin-icon" aria-hidden="true">${esc((p.name || '?').trim().charAt(0).toUpperCase())}</div>
+          <div class="plugin-card-heading">
             <div class="plugin-title">
               <strong>${esc(p.name)}</strong>
               <span class="plugin-ver">v${esc(p.version || '-')}</span>
-              ${p.author ? `<span class="muted">${esc(p.author)}</span>` : ''}
-              ${p.installed ? `<span class="plugin-state ${p.enabled ? 'on' : ''}">${p.upgradable ? '已安装 v' + esc(p.installedVersion) : '已安装'}</span>` : ''}
             </div>
-            ${p.description ? `<p class="muted plugin-desc">${esc(p.description)}</p>` : ''}
+            <div class="plugin-card-sub">${p.author ? `<span>${esc(p.author)}</span>` : ''}${state}${upgradeBadge}</div>
           </div>
-          ${p.installed && !p.upgradable
-            ? '<button class="ghost-btn" data-online-settings>设置</button>'
-            : `<button class="primary-btn" data-online-install>${p.upgradable ? '升级' : '安装'}</button>`}
-        </div>`).join('');
-      onlineBox.querySelectorAll('[data-online]').forEach(card => {
-        const pid = card.dataset.online;
-        const installBtn = card.querySelector('[data-online-install]');
-        if (installBtn) installBtn.addEventListener('click', async () => {
-          installBtn.disabled = true;
-          installBtn.textContent = '安装中…';
-          try {
-            const j = await api('/api/plugins/install-online', postJson({ id: pid }));
-            toast('插件「' + j.plugin.name + '」已安装');
-            await load(); await loadOnline();
-            openPluginSettings(installed.find(x => x.id === pid) || j.plugin);
-          } catch (err) { toast(err.message); installBtn.disabled = false; installBtn.textContent = '安装'; }
-        });
-        const settingsBtn = card.querySelector('[data-online-settings]');
-        if (settingsBtn) settingsBtn.addEventListener('click', () =>
-          openPluginSettings(installed.find(x => x.id === pid)));
-      });
-    } catch (e) {
-      if (seq === routeSeq) onlineBox.innerHTML = '<div class="empty">在线插件加载失败：' + esc(e.message) + '</div>';
-    }
+          ${local ? `<label class="plugin-switch" title="启用/禁用">
+            <input type="checkbox" data-plugin-toggle ${local.enabled ? 'checked' : ''}>
+            <span></span>
+          </label>` : ''}
+        </div>
+        ${p.description ? `<p class="muted plugin-desc">${esc(p.description)}</p>` : ''}
+        <div class="plugin-meta">
+          ${perms.map(x => `<span class="tag">${esc(PLUGIN_PERM_TEXT[x] || x)}</span>`).join('')}
+        </div>
+        ${local && local.error ? `<p class="plugin-error">${esc(local.error)}</p>` : ''}
+        <div class="plugin-card-actions">
+          ${local ? '<button type="button" class="ghost-btn" data-plugin-settings>设置</button>' : ''}
+          ${!local ? '<button type="button" class="primary-btn" data-plugin-install>安装</button>' : ''}
+          ${upgradable ? `<button type="button" class="primary-btn" data-plugin-install>升级到 v${esc(remote.version)}</button>` : ''}
+        </div>
+      </article>`;
   }
-  document.getElementById('plugin-online-refresh').addEventListener('click', () => {
-    onlineBox.innerHTML = loading('正在加载在线插件…');
-    loadOnline();
+
+  function renderCards() {
+    if (seq !== routeSeq) return;
+    if (!installedLoaded && !onlineLoaded) return;
+    const items = mergedPlugins();
+    const notices = [];
+    if (onlineError) notices.push('在线插件加载失败：' + onlineError);
+    if (installedError) notices.push(installedError);
+    const noticeHtml = notices.map(x => `<div class="plugin-notice">${esc(x)}</div>`).join('');
+    if (!items.length) {
+      cardsBox.innerHTML = noticeHtml + (installedLoaded && onlineLoaded
+        ? '<div class="empty">还没有插件，可手动上传 zip 安装。</div>'
+        : loading('正在加载插件…'));
+      return;
+    }
+    cardsBox.innerHTML = noticeHtml + '<div class="plugin-grid">' + items.map(pluginCardHtml).join('') + '</div>';
+    cardsBox.querySelectorAll('[data-plugin-card]').forEach(card => {
+      const pid = card.dataset.pluginCard;
+      const local = installed.find(x => x.id === pid);
+      if (local) card.addEventListener('click', e => {
+        if (e.target.closest('.plugin-switch,button')) return;
+        openPluginSettings(local);
+      });
+      const settingsBtn = card.querySelector('[data-plugin-settings]');
+      if (settingsBtn) settingsBtn.addEventListener('click', () => openPluginSettings(local));
+      const toggle = card.querySelector('[data-plugin-toggle]');
+      if (toggle) toggle.addEventListener('change', async e => {
+        const on = e.target.checked;
+        e.target.disabled = true;
+        try {
+          await api('/api/plugins/' + pid + '/' + (on ? 'enable' : 'disable'), { method: 'POST' });
+          toast(on ? '插件已启用' : '插件已禁用');
+        } catch (err) { toast(err.message); }
+        loadAll();
+      });
+      const installBtn = card.querySelector('[data-plugin-install]');
+      if (installBtn) installBtn.addEventListener('click', async () => {
+        const label = installBtn.textContent;
+        installBtn.disabled = true;
+        installBtn.textContent = local ? '升级中…' : '安装中…';
+        try {
+          const j = await api('/api/plugins/install-online', postJson({ id: pid }));
+          toast('插件「' + j.plugin.name + '」已' + (local ? '升级' : '安装'));
+          await loadAll();
+          openPluginSettings(installed.find(x => x.id === pid) || j.plugin);
+        } catch (err) { toast(err.message); installBtn.disabled = false; installBtn.textContent = label; }
+      });
+    });
+  }
+
+  async function loadAll() {
+    const [localResult, onlineResult] = await Promise.allSettled([
+      api('/api/plugins'),
+      api('/api/plugins/online')
+    ]);
+    if (seq !== routeSeq) return;
+    installedLoaded = true;
+    onlineLoaded = true;
+    if (localResult.status === 'fulfilled') { installed = localResult.value.list || []; installedError = ''; }
+    else installedError = localResult.reason.message;
+    if (onlineResult.status === 'fulfilled') { online = onlineResult.value.list || []; onlineError = ''; }
+    else onlineError = onlineResult.reason.message;
+    renderCards();
+  }
+  document.getElementById('plugin-refresh').addEventListener('click', () => {
+    cardsBox.innerHTML = loading('正在加载插件…');
+    installedLoaded = false;
+    onlineLoaded = false;
+    loadAll();
   });
 
   document.getElementById('plugin-zip').addEventListener('change', async e => {
@@ -1356,7 +1384,7 @@ async function renderPlugins() {
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(j.error || ('安装失败 ' + r.status));
       toast('插件「' + j.plugin.name + '」已安装');
-      await load(); await loadOnline();
+      await loadAll();
       openPluginSettings(installed.find(x => x.id === j.plugin.id) || j.plugin);
     } catch (err) { toast(err.message); }
     e.target.value = '';
@@ -1369,7 +1397,7 @@ async function renderPlugins() {
       const j = await api('/api/plugins/install-url', postJson({ url }));
       toast('插件「' + j.plugin.name + '」已安装');
       document.getElementById('plugin-url').value = '';
-      await load(); await loadOnline();
+      await loadAll();
       openPluginSettings(installed.find(x => x.id === j.plugin.id) || j.plugin);
     } catch (err) { toast(err.message); }
     e.target.disabled = false;
@@ -1400,8 +1428,7 @@ async function renderPlugins() {
       if (seq === routeSeq) docBody.innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
     }
   });
-  load();
-  loadOnline();
+  loadAll();
 }
 
 async function renderLogs() {
