@@ -1064,7 +1064,9 @@ function pluginConfigFieldHtml(p, f) {
     input = `<label class="plugin-check"><input type="checkbox" id="${id}" data-pcfg="${esc(f.key)}" data-ptype="boolean" ${v ? 'checked' : ''}> ${esc(f.label)}</label>`;
     return `<div class="field check-field">${input}${f.help ? `<div class="hint">${esc(f.help)}</div>` : ''}</div>`;
   }
-  if (f.type === 'select') {
+  if (f.type === 'textarea') {
+    input = `<textarea id="${id}" rows="5" spellcheck="false" data-pcfg="${esc(f.key)}" data-ptype="textarea">${esc(v == null ? '' : v)}</textarea>`;
+  } else if (f.type === 'select') {
     input = `<select id="${id}" data-pcfg="${esc(f.key)}" data-ptype="select">${(f.options || []).map(o =>
       `<option value="${esc(o)}" ${String(v) === o ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>`;
   } else {
@@ -1561,12 +1563,6 @@ async function renderSettings() {
           <button class="ghost-btn acct-del" data-id="${a.id}">删除</button>
         </div>
       </div>`).join('') || '<p class="muted">还没有 115 账号，用下方扫码登录添加。</p>';
-    const channelRows = (s.tgChannels || []).map(ch => `
-      <div class="chan-row">
-        <input class="chan-name" value="${esc(ch.name)}" placeholder="频道名（不带 @）">
-        <label class="chan-on"><input type="checkbox" class="chan-enabled" ${ch.enabled !== false ? 'checked' : ''}> 启用</label>
-        <button class="ghost-btn chan-del" type="button">删除</button>
-      </div>`).join('');
     const dimMeta = {};
     (s.wash.dimensionMeta || []).forEach(d => { dimMeta[d.key] = d; });
     const dimRows = (s.wash.dimensions || []).map((d, i, arr) => {
@@ -1638,14 +1634,10 @@ async function renderSettings() {
       </section>
       <section class="panel stab-panel hidden" data-panel="search">
         <h3>资源搜索</h3>
-        <div class="field full"><label>TG 频道</label>
-          <div id="chan-list">${channelRows}</div>
-          <button class="ghost-btn" id="chan-add" type="button">＋ 添加频道</button>
-        </div>
+        <p class="muted">TG 频道搜索已改为插件：到「插件」页在线安装「TG 频道搜索」，旧频道会自动迁移。盘搜在这里配置 API。</p>
         <div class="form-grid">
           ${F.check('set-pansou-on', '启用盘搜', s.pansouEnabled)}
-          ${F.text('set-pansou-api', 'PanSou API 地址', s.pansouApiUrl, '留空只用频道搜索', 'http://127.0.0.1:8888')}
-          ${F.area('set-pansou-ch', '盘搜频道（每行一个）', (s.pansouChannels || []).join('\n'), 2)}
+          ${F.text('set-pansou-api', 'PanSou API 地址', s.pansouApiUrl, '本地盘搜服务地址，留空不用盘搜', 'http://127.0.0.1:8888')}
           ${F.num('set-search-timeout', '搜索超时（秒）', s.searchTimeoutSec)}
           ${F.select('set-search-quality', '画质偏好（优先排序）', s.searchQualityPreference,
             [['2160p', '2160p / 4K'], ['1080p', '1080p'], ['720p', '720p'], ['', '不偏好']])}
@@ -1811,7 +1803,7 @@ async function renderSettings() {
       </section>
       <section class="panel stab-panel hidden" data-panel="network">
         <h3>代理</h3>
-        <p class="muted">TMDB、TG 频道与盘搜统一走这里的代理，支持 http 与 socks5（如 Clash 的 http://127.0.0.1:7890、v2rayN 的 socks5://127.0.0.1:10808），留空自动用环境变量，保存后即时生效。</p>
+        <p class="muted">TMDB、插件（如 TG 频道）与盘搜统一走这里的代理，支持 http 与 socks5（如 Clash 的 http://127.0.0.1:7890、v2rayN 的 socks5://127.0.0.1:10808），留空自动用环境变量，保存后即时生效。</p>
         <div class="form-grid">
           ${F.check('set-proxy-on', '启用代理', s.network.proxyEnabled)}
           ${F.text('set-proxy', '代理地址', s.network.proxy, '完整地址，含端口；可带账号密码', 'http://127.0.0.1:7890 或 socks5://127.0.0.1:10808')}
@@ -1874,12 +1866,8 @@ async function renderSettings() {
         }
       }),
       search: () => ({
-        tgChannels: [...document.querySelectorAll('.chan-row')].map(row => ({
-          name: row.querySelector('.chan-name').value.trim(),
-          enabled: row.querySelector('.chan-enabled').checked
-        })).filter(c => c.name),
         pansouEnabled: chk('set-pansou-on'), pansouApiUrl: val('set-pansou-api'),
-        pansouChannels: lines('set-pansou-ch'), searchTimeoutSec: num('set-search-timeout'),
+        searchTimeoutSec: num('set-search-timeout'),
         searchQualityPreference: val('set-search-quality'), searchMinSizeMB: num('set-search-minsize'),
         searchPerSourceLimit: num('set-search-limit'), searchExcludeKeywords: lines('set-search-exclude')
       }),
@@ -1992,7 +1980,7 @@ async function renderSettings() {
     document.getElementById('proxy-test').addEventListener('click', async (ev) => {
       const btn = ev.currentTarget; btn.disabled = true;
       const out = document.getElementById('proxy-test-result');
-      out.textContent = '正在测试 TMDB 与 TG 频道…';
+      out.textContent = '正在测试 TMDB 与 TG 域名…';
       try {
         const r = await api('/api/settings/proxy-test', postJson({
           proxy: val('set-proxy'), proxyEnabled: chk('set-proxy-on')
@@ -2105,19 +2093,6 @@ async function renderSettings() {
       await api('/api/settings/reset', { method: 'POST' });
       toast('已恢复默认'); renderSettings();
     });
-    document.getElementById('chan-add').addEventListener('click', () => {
-      const row = document.createElement('div');
-      row.className = 'chan-row';
-      row.innerHTML = '<input class="chan-name" placeholder="频道名（不带 @）">'
-        + '<label class="chan-on"><input type="checkbox" class="chan-enabled" checked> 启用</label>'
-        + '<button class="ghost-btn chan-del" type="button">删除</button>';
-      document.getElementById('chan-list').appendChild(row);
-      bindChanDel(row);
-    });
-    function bindChanDel(scope) {
-      scope.querySelectorAll('.chan-del').forEach(b => b.addEventListener('click', () => b.closest('.chan-row').remove()));
-    }
-    bindChanDel(document);
     document.getElementById('playkey-reveal').addEventListener('click', async () => {
       const r = await api('/api/settings/playkey/reveal', { method: 'POST' });
       document.getElementById('playkey-value').textContent = r.playKey;
