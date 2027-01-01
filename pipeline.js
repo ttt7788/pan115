@@ -608,7 +608,7 @@ async function processSubscription(titleId, origin, opts = {}) {
       setStatus(sub, detail.usedResourceId ? 'done' : 'waiting', detail);
       let found115 = [];
       try {
-        const found = await search.searchResources(title.title, title.year);
+        const found = await search.searchResources(title.title, title.year, { mediaType: title.mediaType, tmdbId: title.tmdbId, titleId: title.id });
         found115 = (Array.isArray(found) ? found : (found && found.resources) || [])
           .filter(r => r && r.panType === '115' && r.shareCode);
       } catch (e) {
