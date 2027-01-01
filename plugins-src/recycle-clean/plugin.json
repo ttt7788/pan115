@@ -1,1 +1,31 @@
-{"apiVersion":1,"author":"115影库","config":[{"default":"","help":"清空回收站需要。在 115 设置「账号安全 / 安全密钥」里设置；已关闭安全密钥校验的可留空","key":"password","label":"115 安全密钥（6 位数字）","type":"password"},{"default":"","help":"填文件夹名或 cid，只清回收站中该文件夹相关条目（该文件夹本身、以及原父目录为它的条目）；留空清全部回收站","key":"folder","label":"指定文件夹（可选）","type":"text"}],"description":"查看并彻底清空 115 网盘回收站，可只清指定文件夹相关条目。清空需要 115 安全密钥（6 位数字），删除后不可恢复。","entry":"index.js","id":"recycle-clean","name":"115 回收站清空","permissions":["action","pan115","config"],"version":"1.0.0"}
+{
+  "apiVersion": 1,
+  "author": "115影库",
+  "config": [
+    {
+      "default": "",
+      "help": "清空回收站需要。在 115 设置「账号安全 / 安全密钥」里设置；已关闭安全密钥校验的可留空",
+      "key": "password",
+      "label": "115 安全密钥（6 位数字）",
+      "type": "password"
+    },
+    {
+      "default": "",
+      "help": "填文件夹名或 cid，只清回收站中该文件夹相关条目（该文件夹本身、以及原父目录为它的条目）；留空清全部回收站",
+      "key": "folder",
+      "label": "指定文件夹（可选）",
+      "type": "text"
+    }
+  ],
+  "description": "查看并彻底清空 115 网盘回收站，可只清指定文件夹相关条目。清空需要 115 安全密钥（6 位数字），删除后不可恢复。",
+  "entry": "index.js",
+  "id": "recycle-clean",
+  "name": "115 回收站清空",
+  "permissions": [
+    "action",
+    "pan115",
+    "config"
+  ],
+  "version": "1.0.0",
+  "minAppVersion": "1.1.0"
+}
