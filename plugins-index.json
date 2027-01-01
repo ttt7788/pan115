@@ -23,6 +23,19 @@
       "author": "115影库",
       "description": "搜索腾讯文档资源表（《115 链接》《5000T持续更新中》及自定义智能表格）里的 115 网盘链接。免登录拉取、本地缓存，失效链接自动跳过。",
       "downloadUrl": "https://raw.githubusercontent.com/ttt7788/pan115/main/plugins-dist/tencent-docs.zip"
+    },
+    {
+      "id": "recycle-clean",
+      "name": "115 回收站清空",
+      "version": "1.0.0",
+      "author": "115影库",
+      "description": "查看并彻底清空 115 网盘回收站，可只清指定文件夹相关条目。清空需要 115 安全密钥（6 位数字），删除后不可恢复。",
+      "permissions": [
+        "action",
+        "pan115",
+        "config"
+      ],
+      "downloadUrl": "https://raw.githubusercontent.com/ttt7788/pan115/main/plugins-dist/recycle-clean.zip"
     }
   ]
 }
