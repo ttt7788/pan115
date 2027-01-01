@@ -56,6 +56,13 @@ CREATE TABLE IF NOT EXISTS strm_files (
   created_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_res_title ON resources(title_id, pan_type, score DESC);
+-- 资源搜索缓存：详情页搜过一次后直接显示，点「重新搜索」才刷新（磁力不入库，单独存这里）
+CREATE TABLE IF NOT EXISTS resource_search_cache (
+  title_id TEXT PRIMARY KEY,
+  searched_at INTEGER NOT NULL,
+  channels TEXT DEFAULT '{}',       -- 各渠道条数 JSON，如 {"盘搜":3,"Gying 搜索":5}
+  magnets TEXT DEFAULT '[]'         -- 磁力结果 JSON（不进 resources 表、不进自动转存）
+);
 CREATE TABLE IF NOT EXISTS organize_records (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   subscription_id INTEGER,
@@ -241,7 +248,7 @@ function listResources(titleId) {
     .map(r => ({
       id: r.id, titleId: r.title_id, panType: r.pan_type, url: r.url, shareCode: r.share_code,
       receiveCode: r.receive_code, name: r.name, sizeText: r.size_text, quality: r.quality,
-      score: r.score, source: r.source, dead: !!r.dead, deadReason: r.dead_reason
+      score: r.score, source: r.source, dead: !!r.dead, deadReason: r.dead_reason, createdAt: r.created_at || 0
     }));
 }
 function getResource(id) {
@@ -260,6 +267,19 @@ function clearResourceDead(id) {
   db.prepare("UPDATE resources SET dead=0, dead_reason='' WHERE id=?").run(id);
 }
 
+function getResourceSearchCache(titleId) {
+  const r = db.prepare('SELECT * FROM resource_search_cache WHERE title_id=?').get(titleId);
+  if (!r) return null;
+  return { titleId: r.title_id, searchedAt: r.searched_at,
+    channels: safeJson(r.channels || '{}', {}), magnets: safeJson(r.magnets || '[]', []) };
+}
+function setResourceSearchCache(titleId, channels, magnets) {
+  db.prepare(`INSERT INTO resource_search_cache(title_id,searched_at,channels,magnets) VALUES(?,?,?,?)
+    ON CONFLICT(title_id) DO UPDATE SET searched_at=excluded.searched_at,
+      channels=excluded.channels, magnets=excluded.magnets`)
+    .run(titleId, now(), JSON.stringify(channels || {}), JSON.stringify(magnets || []));
+  return getResourceSearchCache(titleId);
+}
 function getSubscription(titleId) {
   const r = db.prepare('SELECT * FROM subscriptions WHERE title_id=?').get(titleId);
   return r ? rowToSub(r) : null;
@@ -568,5 +588,5 @@ module.exports = {
   addStrmFile, getStrmFile, listStrmFiles, listAllStrmFiles, deleteStrmFiles, deleteStrmFile, updateStrmPickcode, updateStrmRelPath,
   insertLogs, queryLogs, exportLogs, clearLogs, cleanupLogs, maxLogId,
   upsertCatalogTitle, addCatalogSource, listCatalog, catalogStats, listCatalogMissingCountries, countCatalogMissingCountries, markCountryChecked, getMeta, setMeta,
-  getPluginState, setPluginState, deletePluginState
+  getPluginState, setPluginState, deletePluginState, getResourceSearchCache, setResourceSearchCache
 };
