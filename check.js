@@ -1947,7 +1947,14 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(appJs.includes("location.hash = '#/find'"), '无站内历史时回找片子');
     assert.ok(appJs.includes('pendingScrollRestore') && appJs.includes('scrollPositions'), '返回恢复滚动位置');
     assert.ok(css.includes('.detail-back-row') && css.includes('.detail-back'), '浅色胶囊样式');
-    assert.ok(html.includes('/app.js?v=20270101-1500') && html.includes('/style.css?v=20270101-1500'), '静态版本已更新');
+    assert.ok(html.includes('/app.js?v=20270101-1510') && html.includes('/style.css?v=20270101-1510'), '静态版本已更新');
+  });
+
+  ok('资源行不显示来源文字（网盘/分组/磁力）', () => {
+    const appJs = require('fs').readFileSync(require('path').join(__dirname, 'public/app.js'), 'utf8');
+    assert.ok(!appJs.includes('来源 ${esc(r.source)}'), '单条资源不显示来源');
+    assert.ok(!appJs.includes('来源 ${esc(g.source)}'), '分组资源不显示来源');
+    assert.ok(!appJs.includes('来源 ${esc(m.source)}'), '磁力资源不显示来源');
   });
 
   // 清理自检数据，恢复配置
