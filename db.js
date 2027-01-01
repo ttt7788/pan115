@@ -56,7 +56,7 @@ CREATE TABLE IF NOT EXISTS strm_files (
   created_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_res_title ON resources(title_id, pan_type, score DESC);
--- 资源搜索缓存：详情页搜过一次后直接显示，点「重新搜索」才刷新（磁力不入库，单独存这里）
+-- 资源搜索缓存：只缓存搜到资源（115 或磁力）的结果，详情页直接显示，点「重新搜索」才刷新；无资源不缓存，下次打开重新搜索（磁力不入库，单独存这里）
 CREATE TABLE IF NOT EXISTS resource_search_cache (
   title_id TEXT PRIMARY KEY,
   searched_at INTEGER NOT NULL,
@@ -267,13 +267,32 @@ function clearResourceDead(id) {
   db.prepare("UPDATE resources SET dead=0, dead_reason='' WHERE id=?").run(id);
 }
 
+/** 缓存是否真有资源：渠道条数合计 >0 或有磁力，任一成立才算有资源 */
+function resourceCacheHasResources(channels, magnets) {
+  const total = Object.values(channels || {}).reduce((n, v) => n + (Number(v) || 0), 0);
+  return total > 0 || (Array.isArray(magnets) && magnets.length > 0);
+}
+function deleteResourceSearchCache(titleId) {
+  db.prepare('DELETE FROM resource_search_cache WHERE title_id=?').run(titleId);
+}
 function getResourceSearchCache(titleId) {
   const r = db.prepare('SELECT * FROM resource_search_cache WHERE title_id=?').get(titleId);
   if (!r) return null;
-  return { titleId: r.title_id, searchedAt: r.searched_at,
-    channels: safeJson(r.channels || '{}', {}), magnets: safeJson(r.magnets || '[]', []) };
+  const channels = safeJson(r.channels || '{}', {});
+  const magnets = safeJson(r.magnets || '[]', []);
+  // 空结果缓存不成立：清理存量空缓存并当作没搜过，下次打开重新搜索
+  if (!resourceCacheHasResources(channels, magnets)) {
+    deleteResourceSearchCache(titleId);
+    return null;
+  }
+  return { titleId: r.title_id, searchedAt: r.searched_at, channels, magnets };
 }
 function setResourceSearchCache(titleId, channels, magnets) {
+  // 只缓存有资源的结果：115 与磁力都为空时不写缓存，并清掉旧的空缓存记录
+  if (!resourceCacheHasResources(channels, magnets)) {
+    deleteResourceSearchCache(titleId);
+    return null;
+  }
   db.prepare(`INSERT INTO resource_search_cache(title_id,searched_at,channels,magnets) VALUES(?,?,?,?)
     ON CONFLICT(title_id) DO UPDATE SET searched_at=excluded.searched_at,
       channels=excluded.channels, magnets=excluded.magnets`)
@@ -588,5 +607,5 @@ module.exports = {
   addStrmFile, getStrmFile, listStrmFiles, listAllStrmFiles, deleteStrmFiles, deleteStrmFile, updateStrmPickcode, updateStrmRelPath,
   insertLogs, queryLogs, exportLogs, clearLogs, cleanupLogs, maxLogId,
   upsertCatalogTitle, addCatalogSource, listCatalog, catalogStats, listCatalogMissingCountries, countCatalogMissingCountries, markCountryChecked, getMeta, setMeta,
-  getPluginState, setPluginState, deletePluginState, getResourceSearchCache, setResourceSearchCache
+  getPluginState, setPluginState, deletePluginState, getResourceSearchCache, setResourceSearchCache, deleteResourceSearchCache
 };
