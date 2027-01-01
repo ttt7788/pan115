@@ -37,22 +37,49 @@ function toast(msg) {
 async function api(path, opts) {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), 90000);
-  let r;
-  try { r = await fetch(path, { ...(opts || {}), signal: ctl.signal }); }
-  catch (e) { throw new Error(e.name === 'AbortError' ? '请求超时，请重试' : e.message); }
-  finally { clearTimeout(timer); }
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) {
-    if (r.status === 401 && authed && !path.startsWith('/api/login') && !path.startsWith('/api/me')) {
-      authed = false; refreshAuth().then(openLogin).catch(() => {});
+  try {
+    const r = await fetch(path, { ...(opts || {}), signal: ctl.signal });
+    // 超时覆盖正文读取：响应头到了但 json 正文卡住同样超时
+    let j;
+    try { j = await r.json(); }
+    catch (e) {
+      if (ctl.signal.aborted) throw new Error('请求超时，请重试');
+      j = {};
     }
-    throw new Error(j.error || ('请求失败 ' + r.status));
-  }
-  return j;
+    if (!r.ok) {
+      if (r.status === 401 && authed && !path.startsWith('/api/login') && !path.startsWith('/api/me')) {
+        authed = false; refreshAuth().then(openLogin).catch(() => {});
+      }
+      throw new Error(j.error || ('请求失败 ' + r.status));
+    }
+    return j;
+  } catch (e) {
+    if (e.name === 'AbortError' || ctl.signal.aborted) throw new Error('请求超时，请重试');
+    throw e;
+  } finally { clearTimeout(timer); }
 }
+/** 复制文本（唯一实现）：clipboard API 优先，局域网 http 走 textarea 兜底。
+ *  传 okMsg 时成功/失败都 toast；返回是否成功（文档复制按钮靠返回值改文案）。 */
 async function copyText(text, okMsg) {
-  try { await navigator.clipboard.writeText(text); toast(okMsg); }
-  catch { toast('复制失败，请手动复制'); }
+  let ok = false;
+  try { await navigator.clipboard.writeText(text); ok = true; } catch { /* 走兜底 */ }
+  if (!ok) {
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    try { ok = document.execCommand('copy'); } catch { ok = false; }
+    ta.remove();
+  }
+  if (okMsg) toast(ok ? okMsg : '复制失败，请手动复制');
+  return ok;
+}
+/** 执行类按钮统一防重：in-flight 禁用，失败 toast，结束恢复（页面已切走也不报错） */
+async function runBusy(btn, fn) {
+  if (btn && btn.disabled) return;
+  if (btn) btn.disabled = true;
+  try { return await fn(); }
+  catch (e) { toast(e.message); }
+  finally { if (btn) btn.disabled = false; }
 }
 const postJson = body => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
 const loading = text => '<div class="loading"><div class="spinner"></div>' + esc(text || '加载中…') + '</div>';
@@ -371,7 +398,9 @@ async function renderFind() {
     }).join('') || '<div class="empty">找片子页分区已全部关闭，可在设置 → 基本里重新开启。</div>';
     observeReveal();
   } catch (e) {
-    (document.getElementById('home-rows') || {}).innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
+    if (seq !== routeSeq) return;
+    const rows = document.getElementById('home-rows');
+    if (rows) rows.innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
   }
 }
 
@@ -429,13 +458,16 @@ async function renderCatalog() {
     <div class="cat-more hidden" id="cat-more"><button class="ghost-btn" id="cat-more-btn" type="button">加载更多</button></div>`;
   const grid = document.getElementById('cat-grid');
   const restoreLimit = Math.max(60, st.offset || 0);
+  let loadGen = 0; // 筛选/搜索竞态：只认最后一次 load 的结果
+  let loadingMore = false;
   async function load(append, limitOverride) {
+    const gen = ++loadGen;
     const params = new URLSearchParams({
       type: st.type, genre: st.genre, year: st.year, q: st.q, sort: st.sort,
       limit: String(limitOverride || 60), offset: String(append ? st.offset : 0)
     });
     const data = await api('/api/catalog?' + params);
-    if (seq !== routeSeq) return;
+    if (seq !== routeSeq || gen !== loadGen) return;
     st.total = data.total;
     st.offset = (append ? st.offset : 0) + data.list.length;
     const genreSel = document.getElementById('cat-genre');
@@ -455,8 +487,13 @@ async function renderCatalog() {
     document.getElementById('cat-stats').textContent =
       '共 ' + (stats.total || 0) + ' 部（电影 ' + (stats.movies || 0) + ' · 剧集 ' + (stats.tvs || 0) + '）· ' + last
       + (s.enabled ? ' · 每天 ' + s.hour + ':00 自动采集' : ' · 自动采集已关闭');
-    const cards = data.list.map(catalogCardHtml).join('');
-    if (append) grid.querySelector('.grid').insertAdjacentHTML('beforeend', cards);
+    let list = data.list;
+    if (append) {
+      const shown = new Set([...grid.querySelectorAll('.cat-sub[data-id]')].map(b => b.dataset.id));
+      list = list.filter(t => !shown.has(String(t.id)));
+    }
+    const cards = list.map(catalogCardHtml).join('');
+    if (append) { const g = grid.querySelector('.grid'); if (g) g.insertAdjacentHTML('beforeend', cards); }
     else grid.innerHTML = data.list.length
       ? '<div class="grid">' + cards + '</div>'
       : '<div class="empty">库里还没有符合条件的片子。点「立即采集」从 TMDB 采集最新热门、热映与热播。</div>';
@@ -482,12 +519,12 @@ async function renderCatalog() {
   document.querySelectorAll('#cat-types .cat-type').forEach(b => b.addEventListener('click', () => {
     st.type = b.dataset.type; st.offset = 0;
     document.querySelectorAll('#cat-types .cat-type').forEach(x => x.classList.toggle('active', x === b));
-    load(false).catch(e => { grid.innerHTML = '<div class="empty">' + esc(e.message) + '</div>'; });
+    load(false).catch(e => { if (seq === routeSeq) grid.innerHTML = '<div class="empty">' + esc(e.message) + '</div>'; });
   }));
   for (const [id, key] of [['cat-genre', 'genre'], ['cat-year', 'year'], ['cat-sort', 'sort']]) {
     document.getElementById(id).addEventListener('change', e => {
       st[key] = e.target.value; st.offset = 0;
-      load(false).catch(err => { grid.innerHTML = '<div class="empty">' + esc(err.message) + '</div>'; });
+      load(false).catch(err => { if (seq === routeSeq) grid.innerHTML = '<div class="empty">' + esc(err.message) + '</div>'; });
     });
   }
   let qTimer = null;
@@ -495,29 +532,39 @@ async function renderCatalog() {
     clearTimeout(qTimer);
     qTimer = setTimeout(() => {
       st.q = e.target.value.trim(); st.offset = 0;
-      load(false).catch(err => { grid.innerHTML = '<div class="empty">' + esc(err.message) + '</div>'; });
+      load(false).catch(err => { if (seq === routeSeq) grid.innerHTML = '<div class="empty">' + esc(err.message) + '</div>'; });
     }, 350);
   });
-  document.getElementById('cat-more-btn')?.addEventListener('click', () =>
-    load(true).catch(e => toast(e.message)));
+  document.getElementById('cat-more-btn')?.addEventListener('click', async ev => {
+    if (loadingMore) return;
+    loadingMore = true;
+    ev.currentTarget.disabled = true;
+    try { await load(true); } catch (e) { if (seq === routeSeq) toast(e.message); }
+    loadingMore = false;
+    const btn = document.getElementById('cat-more-btn');
+    if (btn) btn.disabled = false;
+  });
   document.getElementById('cat-collect')?.addEventListener('click', async ev => {
     const btn = ev.currentTarget;
     btn.disabled = true; btn.textContent = '采集中…';
     try {
       await api('/api/catalog/collect', { method: 'POST' });
+      if (seq !== routeSeq) return;
       toast('已开始采集，完成后自动刷新');
       for (let i = 0; i < 90; i++) {
         await new Promise(r => setTimeout(r, 2000));
         if (seq !== routeSeq) return;
         const s = await api('/api/catalog/status');
+        if (seq !== routeSeq) return;
         if (!s.running) break;
       }
       st.offset = 0;
-      document.getElementById('cat-genre').innerHTML = '<option value="">全部类型</option>';
+      const genreSel = document.getElementById('cat-genre');
+      if (genreSel) genreSel.innerHTML = '<option value="">全部类型</option>';
       await load(false);
-      toast('采集完成');
-    } catch (e) { toast(e.message); }
-    btn.disabled = false; btn.textContent = '立即采集';
+      if (seq === routeSeq) toast('采集完成');
+    } catch (e) { if (seq === routeSeq) toast(e.message); }
+    if (seq === routeSeq) { btn.disabled = false; btn.textContent = '立即采集'; }
   });
   try { await load(false, restoreLimit); }
   catch (e) { if (seq === routeSeq) grid.innerHTML = '<div class="empty">' + esc(e.message) + '</div>'; }
@@ -535,7 +582,9 @@ async function renderSearch(q) {
       : '<div class="empty">TMDB 没找到这部片，换个片名试试。</div>';
     observeReveal();
   } catch (e) {
-    (document.getElementById('results') || {}).innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
+    if (seq !== routeSeq) return;
+    const box = document.getElementById('results');
+    if (box) box.innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
   }
 }
 
@@ -604,7 +653,7 @@ async function renderDetail(mediaType, tmdbId) {
       toast(resourceIds && resourceIds.length > 1
         ? '已提交一键全部转存（' + resourceIds.length + ' 集），逐集转存 → 整理 → 生成 STRM'
         : resourceId ? '已按所选链接转存，正在整理 → 生成 STRM' : '订阅成功，正在自动转存 → 整理 → 生成 STRM');
-      setTimeout(() => { if (location.hash.startsWith('#/title/')) location.hash = '#/subs'; }, 900);
+      setTimeout(() => { if (seq === routeSeq && location.hash.startsWith('#/title/')) location.hash = '#/subs'; }, 900);
     } catch (e) { toast(e.message); btn.disabled = false; btn.textContent = old; }
   }
   document.querySelectorAll('.detail-play').forEach(b => b.addEventListener('click', () => {
@@ -755,20 +804,25 @@ async function renderDetail(mediaType, tmdbId) {
     box.querySelectorAll('.copy-code').forEach(b => b.addEventListener('click', () =>
       copyText(b.dataset.code, '提取码已复制')));
   } catch (e) {
-    (document.getElementById('resources') || {}).innerHTML = '<div class="empty">资源搜索失败：' + esc(e.message) + '</div>';
+    if (seq !== routeSeq) return;
+    const box = document.getElementById('resources');
+    if (box) box.innerHTML = '<div class="empty">资源搜索失败：' + esc(e.message) + '</div>';
   }
 }
 
 /* ---------------- 订阅（后台） ---------------- */
 const STATUS_TEXT = { waiting: '等待资源', transferring: '转存中', organizing: '整理中', needs_review: '待确认', done: '已完成', failed: '异常' };
+let subsGen = 0;
 async function renderSubs() {
   const seq = routeSeq;
+  const gen = ++subsGen; // 同页多次重渲染只认最后一次
+  const stale = () => seq !== routeSeq || gen !== subsGen;
   clearInterval(heroTimer);
   if (!authed) { app.innerHTML = '<div class="empty locked">🔒 订阅属于后台功能，请先登录。</div>'; openLogin(); return; }
   app.innerHTML = '<h2 class="section-title">我的订阅</h2><div id="subs">' + loading() + '</div>';
   try {
     const { list } = await api('/api/subscriptions');
-    if (seq !== routeSeq) return;
+    if (stale()) return;
     const box = document.getElementById('subs');
     if (!list.length) { box.innerHTML = '<div class="empty">还没有订阅。去首页搜一部片，点「订阅到 115」或某条资源的「转存」。</div>'; return; }
     box.innerHTML = list.map(s => {
@@ -813,17 +867,21 @@ async function renderSubs() {
       const f = s && (s.strm || []).find(x => x.id === Number(b.dataset.id));
       openPlayer(f, s ? (s.title || '') : '', s ? s.strm : [f]);
     }));
-    box.querySelectorAll('.retry').forEach(b => b.addEventListener('click', async () => {
+    box.querySelectorAll('.retry').forEach(b => b.addEventListener('click', () => runBusy(b, async () => {
       await api('/api/subscriptions/' + b.dataset.id + '/retry', postJson({ origin: location.origin }));
-      toast('已重新处理'); setTimeout(renderSubs, 1500);
-    }));
+      if (stale()) return;
+      toast('已重新处理');
+      setTimeout(() => { if (!stale() && location.hash === '#/subs') renderSubs(); }, 1500);
+    })));
     box.querySelectorAll('.extras-retry').forEach(b => b.addEventListener('click', async () => {
+      const old = b.textContent;
       b.disabled = true; b.textContent = '补齐中…';
       try {
         await api('/api/subscriptions/' + b.dataset.id + '/extras/retry', { method: 'POST' });
-        toast('补齐完成');
-      } catch (e) { toast(e.message); }
-      renderSubs();
+        if (!stale()) toast('补齐完成');
+      } catch (e) { if (!stale()) toast(e.message); }
+      if (!stale()) renderSubs();
+      else { b.disabled = false; b.textContent = old; }
     }));
     box.querySelectorAll('.del').forEach(b => b.addEventListener('click', () => {
       const s = list.find(x => x.id === Number(b.dataset.id));
@@ -831,20 +889,25 @@ async function renderSubs() {
     }));
     box.querySelectorAll('.approve').forEach(b => b.addEventListener('click', async () => {
       b.disabled = true; b.textContent = '整理中…';
-      try { await api('/api/subscriptions/' + b.dataset.id + '/review/approve', postJson({ origin: location.origin })); toast('整理完成'); }
-      catch (e) { toast(e.message); }
-      renderSubs();
+      try {
+        await api('/api/subscriptions/' + b.dataset.id + '/review/approve', postJson({ origin: location.origin }));
+        if (!stale()) toast('整理完成');
+      } catch (e) { if (!stale()) toast(e.message); }
+      if (!stale()) renderSubs();
     }));
-    box.querySelectorAll('.skip').forEach(b => b.addEventListener('click', async () => {
+    box.querySelectorAll('.skip').forEach(b => b.addEventListener('click', () => runBusy(b, async () => {
       await api('/api/subscriptions/' + b.dataset.id + '/review/skip', { method: 'POST' });
+      if (stale()) return;
       toast('已跳过，文件保留在待整理'); renderSubs();
-    }));
+    })));
     if (list.some(s => ['transferring', 'organizing'].includes(s.status))) {
       clearTimeout(renderSubs._t);
-      renderSubs._t = setTimeout(() => { if (location.hash === '#/subs') renderSubs(); }, 4000);
+      renderSubs._t = setTimeout(() => { if (!stale() && location.hash === '#/subs') renderSubs(); }, 4000);
     }
   } catch (e) {
-    (document.getElementById('subs') || {}).innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
+    if (stale()) return;
+    const box = document.getElementById('subs');
+    if (box) box.innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
   }
 }
 
@@ -880,7 +943,7 @@ async function doCancelSub(deleteFiles) {
     if (!deleteFiles) toast('订阅已取消（已入库文件保留）');
     else if (r.failures && r.failures.length) toast('已取消订阅，删除 ' + r.deleted.pan + ' 个网盘文件，' + r.failures.length + ' 项失败（见日志）');
     else toast('已取消订阅并删除文件（网盘 ' + r.deleted.pan + ' 个、本地 ' + r.deleted.local + ' 个）');
-    renderSubs();
+    if (location.hash === '#/subs') renderSubs();
   } catch (e) {
     document.getElementById('cancel-sub-error').textContent = e.message;
   } finally { btns.forEach(b => { b.disabled = false; }); }
@@ -923,10 +986,14 @@ async function renderOrganize() {
     </div>
     <div class="panel"><h3>整理 / 洗版记录</h3><div id="org-records">${loading()}</div></div>`;
   const result = document.getElementById('org-result');
-  document.getElementById('org-preview')?.addEventListener('click', async () => {
+  let orgGen = 0; // 预览/执行竞态：后发的结果才落页面
+  document.getElementById('org-preview')?.addEventListener('click', async ev => {
+    const gen = ++orgGen;
     result.innerHTML = loading('正在扫描待整理并生成计划…');
+    ev.currentTarget.disabled = true;
     try {
       const data = await api('/api/organize/preview');
+      if (seq !== routeSeq || gen !== orgGen) return;
       if (!data.items.length) {
         result.innerHTML = '<div class="empty">' + esc(data.note || '待整理目录是空的，没有要整理的文件。') + '</div>';
         return;
@@ -940,40 +1007,67 @@ async function renderOrganize() {
           <div class="plan-lines">${it.actions.map(a => esc(a.fromName) + ' → ' + esc(a.relDir) + '/' + esc(a.toName) + (a.categoryWillCreate ? ' <span class="muted">（分类目录将自动创建）</span>' : '')).join('<br>') || '无可落位文件'}
           ${(it.skipped || []).length ? '<br><span class="muted">跳过：' + it.skipped.map(x => esc(x.name) + '（' + esc(x.reason) + '）').join('；') + '</span>' : ''}</div>
         </div>`).join('');
-    } catch (e) { result.innerHTML = '<div class="empty">' + esc(e.message) + '</div>'; }
+    } catch (e) {
+      if (seq === routeSeq && gen === orgGen) result.innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
+    } finally {
+      const btn = document.getElementById('org-preview');
+      if (btn) btn.disabled = false;
+    }
   });
-  document.getElementById('org-run')?.addEventListener('click', async () => {
+  document.getElementById('org-run')?.addEventListener('click', async ev => {
+    const gen = ++orgGen;
     result.innerHTML = loading('正在执行整理…');
+    ev.currentTarget.disabled = true;
     try {
       const data = await api('/api/organize/run', postJson({ origin: location.origin }));
+      if (seq !== routeSeq || gen !== orgGen) return;
       result.innerHTML = '<div class="plan-lines">' +
         (data.results.length ? data.results.map(r => esc(r.title || r.name || '') + '：' + esc(r.result) + (r.reason ? '（' + esc(r.reason) + '）' : '')).join('<br>') : '没有要整理的内容。') + '</div>';
       toast('整理执行完毕');
       loadRecords();
-    } catch (e) { result.innerHTML = '<div class="empty">' + esc(e.message) + '</div>'; }
+    } catch (e) {
+      if (seq === routeSeq && gen === orgGen) result.innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
+    } finally {
+      const btn = document.getElementById('org-run');
+      if (btn) btn.disabled = false;
+    }
   });
+  let recordsGen = 0;
   async function loadRecords() {
+    const gen = ++recordsGen;
     try {
       const { list } = await api('/api/organize/records');
-      document.getElementById('org-records').innerHTML = list.length
+      if (seq !== routeSeq || gen !== recordsGen) return;
+      const box = document.getElementById('org-records');
+      if (!box) return;
+      box.innerHTML = list.length
         ? '<div class="plan-lines">' + list.map(r =>
-            `${new Date(r.createdAt).toLocaleString('zh-CN')} · ${esc(r.title || '')} · ${esc(r.kind)} ${esc(r.detail.category || r.detail.reason || '')}`).join('<br>') + '</div>'
+            `${new Date(r.createdAt).toLocaleString('zh-CN')} · ${esc(r.title || '')} · ${esc(r.kind)} ${esc((r.detail && (r.detail.category || r.detail.reason)) || '')}`).join('<br>') + '</div>'
         : '<div class="empty">暂无记录。</div>';
-    } catch (e) { document.getElementById('org-records').innerHTML = '<div class="empty">' + esc(e.message) + '</div>'; }
+    } catch (e) {
+      const box = document.getElementById('org-records');
+      if (box && seq === routeSeq) box.innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
+    }
   }
   loadRecords();
   /* 手动整理：目录浏览 + 扫描预览 + 执行 */
   const manualState = { stack: [], sourceCid: '', sourceName: '待整理', items: [], executable: true, guardReason: '' };
   const manualDirs = document.getElementById('manual-dirs');
   const manualResult = document.getElementById('manual-result');
+  let manualGen = 0; // 浏览/扫描/执行竞态：换目录后旧扫描结果作废
   function manualPathText() {
-    document.getElementById('manual-path').textContent =
+    const el = document.getElementById('manual-path');
+    if (!el) return;
+    el.textContent =
       manualState.stack.length ? manualState.stack.map(x => x.name).join(' / ') : manualState.sourceName;
   }
   async function manualBrowse(cid, name, push) {
+    const gen = ++manualGen;
+    manualState.items = []; // 换目录作废旧扫描勾选
     manualDirs.innerHTML = loading('正在读取目录…');
     try {
       const data = await api('/api/organize/manual/browse?cid=' + encodeURIComponent(cid));
+      if (seq !== routeSeq || gen !== manualGen) return null;
       if (push) manualState.stack.push({ cid: data.cid, name });
       manualState.sourceCid = data.cid;
       manualState.sourceName = name;
@@ -990,7 +1084,9 @@ async function renderOrganize() {
         manualBrowse(btn.dataset.cid, btn.dataset.name, true)));
       return data;
     } catch (e) {
-      manualDirs.innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
+      if (seq === routeSeq && gen === manualGen) {
+        manualDirs.innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
+      }
       return null;
     }
   }
@@ -1005,16 +1101,23 @@ async function renderOrganize() {
     manualState.stack = [];
     manualBrowse('0', '网盘根目录', true);
   });
-  document.getElementById('manual-default')?.addEventListener('click', async () => {
-    const data = await api('/api/organize/manual/browse?cid=0').catch(() => null);
-    manualState.stack = [];
-    if (data && data.defaultSourceCid) manualBrowse(data.defaultSourceCid, data.defaultSourceName || '待整理', true);
-    else toast('待整理目录尚未创建，先从根目录逐级选择');
+  document.getElementById('manual-default')?.addEventListener('click', async ev => {
+    await runBusy(ev.currentTarget, async () => {
+      const data = await api('/api/organize/manual/browse?cid=0').catch(() => null);
+      if (seq !== routeSeq) return;
+      manualState.stack = [];
+      if (data && data.defaultSourceCid) manualBrowse(data.defaultSourceCid, data.defaultSourceName || '待整理', true);
+      else toast('待整理目录尚未创建，先从根目录逐级选择');
+    });
   });
-  document.getElementById('manual-scan')?.addEventListener('click', async () => {
+  document.getElementById('manual-scan')?.addEventListener('click', async ev => {
+    const gen = ++manualGen;
+    const scanCid = manualState.sourceCid;
     manualResult.innerHTML = loading('正在扫描源目录并匹配 TMDB…');
+    ev.currentTarget.disabled = true;
     try {
-      const data = await api('/api/organize/manual/scan', postJson({ cid: manualState.sourceCid }));
+      const data = await api('/api/organize/manual/scan', postJson({ cid: scanCid }));
+      if (seq !== routeSeq || gen !== manualGen) return;
       manualState.items = data.items || [];
       manualState.executable = data.executable;
       manualState.guardReason = data.guardReason || '';
@@ -1041,9 +1144,14 @@ async function renderOrganize() {
             <div class="muted">${(it.fileNames || []).map(esc).join('<br>')}</div>
           </div>
         </div>`).join('');
-    } catch (e) { manualResult.innerHTML = '<div class="empty">' + esc(e.message) + '</div>'; }
+    } catch (e) {
+      if (seq === routeSeq && gen === manualGen) manualResult.innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
+    } finally {
+      const btn = document.getElementById('manual-scan');
+      if (btn) btn.disabled = false;
+    }
   });
-  document.getElementById('manual-run')?.addEventListener('click', async () => {
+  document.getElementById('manual-run')?.addEventListener('click', async ev => {
     const picked = [];
     manualResult.querySelectorAll('.manual-check:checked').forEach(box => {
       const i = Number(box.dataset.i);
@@ -1058,20 +1166,29 @@ async function renderOrganize() {
     if (!picked.length) { toast('先扫描预览并勾选要整理的条目'); return; }
     if (!manualState.executable) { toast(manualState.guardReason || '当前源目录不能执行整理'); return; }
     if (!confirm('确认整理选中的 ' + picked.length + ' 项？文件将移动到媒体库（只移动不删除）并生成 STRM。')) return;
+    const gen = ++manualGen;
     manualResult.innerHTML = loading('正在执行手动整理…');
+    ev.currentTarget.disabled = true;
     try {
       const data = await api('/api/organize/manual/run', postJson({
         sourceCid: manualState.sourceCid, items: picked, origin: location.origin
       }));
+      if (seq !== routeSeq || gen !== manualGen) return;
       manualResult.innerHTML = '<div class="plan-lines">' + data.results.map(r =>
         esc(r.entryName || '') + (r.title ? ' → 《' + esc(r.title) + '》' : '') + '：' + esc(r.result)
         + (r.strm != null ? '（STRM ' + r.strm + ' 个）' : '') + (r.reason ? '（' + esc(r.reason) + '）' : '')).join('<br>') + '</div>';
       toast('手动整理执行完毕');
       loadRecords();
-    } catch (e) { manualResult.innerHTML = '<div class="empty">' + esc(e.message) + '</div>'; }
+    } catch (e) {
+      if (seq === routeSeq && gen === manualGen) manualResult.innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
+    } finally {
+      const btn = document.getElementById('manual-run');
+      if (btn) btn.disabled = false;
+    }
   });
   (async () => {
     const data = await api('/api/organize/manual/browse?cid=0').catch(() => null);
+    if (seq !== routeSeq) return;
     if (data && data.defaultSourceCid) manualBrowse(data.defaultSourceCid, data.defaultSourceName || '待整理', true);
     else manualBrowse('0', '网盘根目录', true);
   })();
@@ -1159,16 +1276,6 @@ function renderMarkdown(md) {
     out.push('<p>' + mdInline(para.join('')) + '</p>');
   }
   return out.join('\n');
-}
-async function copyText(text) {
-  try { await navigator.clipboard.writeText(text); return true; } catch { /* 局域网 http 无 clipboard API，走兜底 */ }
-  const ta = document.createElement('textarea');
-  ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
-  document.body.appendChild(ta); ta.select();
-  let ok = false;
-  try { ok = document.execCommand('copy'); } catch { ok = false; }
-  ta.remove();
-  return ok;
 }
 async function renderPlugins() {
   const seq = routeSeq;
@@ -1262,9 +1369,10 @@ async function renderPlugins() {
       e.target.disabled = true;
       try {
         const j = await api('/api/plugins/' + p.id + '/' + (on ? 'enable' : 'disable'), { method: 'POST' });
+        if (seq !== routeSeq) return;
         toast(on ? '插件已启用' : '插件已禁用');
         await loadAll();
-        openPluginSettings(installed.find(x => x.id === p.id) || j.plugin);
+        if (seq === routeSeq) openPluginSettings(installed.find(x => x.id === p.id) || j.plugin);
       } catch (err) { toast(err.message); e.target.checked = !on; e.target.disabled = false; }
     });
     modalBody.querySelector('[data-modal-save]')?.addEventListener('click', async e => {
@@ -1305,14 +1413,15 @@ async function renderPlugins() {
         btn.textContent = label;
       });
     });
-    modalBody.querySelector('[data-modal-uninstall]')?.addEventListener('click', async () => {
+    modalBody.querySelector('[data-modal-uninstall]')?.addEventListener('click', async ev => {
       if (!confirm('卸载这个插件？插件文件和它的配置都会删除。')) return;
-      try {
+      await runBusy(ev.currentTarget, async () => {
         await api('/api/plugins/' + p.id, { method: 'DELETE' });
+        if (seq !== routeSeq) return;
         toast('插件已卸载');
         closeModal();
-      } catch (err) { toast(err.message); }
-      loadAll();
+        loadAll();
+      });
     });
   }
 
@@ -1420,20 +1529,23 @@ async function renderPlugins() {
         installBtn.textContent = local ? '升级中…' : '安装中…';
         try {
           const j = await api('/api/plugins/install-online', postJson({ id: pid }));
+          if (seq !== routeSeq) return;
           toast('插件「' + j.plugin.name + '」已' + (local ? '升级' : '安装'));
           await loadAll();
-          openPluginSettings(installed.find(x => x.id === pid) || j.plugin);
+          if (seq === routeSeq) openPluginSettings(installed.find(x => x.id === pid) || j.plugin);
         } catch (err) { toast(err.message); installBtn.disabled = false; installBtn.textContent = label; }
       });
     });
   }
 
+  let loadGen = 0;
   async function loadAll() {
+    const gen = ++loadGen;
     const [localResult, onlineResult] = await Promise.allSettled([
       api('/api/plugins'),
       api('/api/plugins/online?t=' + Date.now())
     ]);
-    if (seq !== routeSeq) return;
+    if (seq !== routeSeq || gen !== loadGen) return;
     installedLoaded = true;
     onlineLoaded = true;
     if (localResult.status === 'fulfilled') { installed = localResult.value.list || []; appVersion = localResult.value.appVersion || appVersion; installedError = ''; }
@@ -1442,11 +1554,13 @@ async function renderPlugins() {
     else onlineError = onlineResult.reason.message;
     renderCards();
   }
-  document.getElementById('plugin-refresh')?.addEventListener('click', () => {
-    cardsBox.innerHTML = loading('正在加载插件…');
-    installedLoaded = false;
-    onlineLoaded = false;
-    loadAll();
+  document.getElementById('plugin-refresh')?.addEventListener('click', async ev => {
+    await runBusy(ev.currentTarget, async () => {
+      cardsBox.innerHTML = loading('正在加载插件…');
+      installedLoaded = false;
+      onlineLoaded = false;
+      await loadAll();
+    });
   });
 
   document.getElementById('plugin-zip')?.addEventListener('change', async e => {
@@ -1459,9 +1573,10 @@ async function renderPlugins() {
       const r = await fetch('/api/plugins/install-zip', { method: 'POST', headers: { 'Content-Type': 'application/zip' }, body: buf });
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(j.error || ('安装失败 ' + r.status));
+      if (seq !== routeSeq) return;
       toast('插件「' + j.plugin.name + '」已安装');
       await loadAll();
-      openPluginSettings(installed.find(x => x.id === j.plugin.id) || j.plugin);
+      if (seq === routeSeq) openPluginSettings(installed.find(x => x.id === j.plugin.id) || j.plugin);
     } catch (err) { toast(err.message); }
     e.target.value = '';
   });
@@ -1544,9 +1659,11 @@ async function renderLogs() {
   function render() {
     const box = document.getElementById('log-list');
     if (!box) return;
-    document.getElementById('log-meta').textContent =
+    const meta = document.getElementById('log-meta');
+    if (meta) meta.textContent =
       '共 ' + total + ' 条，已显示 ' + entries.length + ' 条，最新在上。点击一行展开详情。';
-    document.getElementById('log-more').classList.toggle('hidden', !hasMore);
+    const moreBtn = document.getElementById('log-more');
+    if (moreBtn) moreBtn.classList.toggle('hidden', !hasMore);
     box.innerHTML = entries.length ? entries.map(e => `
         <div class="log-row ${esc(e.level)}" data-id="${e.id}">
           <span class="log-time">${new Date(e.at).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })}</span>
@@ -1561,41 +1678,75 @@ async function renderLogs() {
       if (d) d.classList.toggle('hidden');
     }));
   }
+  let logGen = 0; // 筛选/翻页/自动刷新竞态：只认最后一次请求
+  let logBusy = false;
+  const staleLog = gen => seq !== routeSeq || gen !== logGen || location.hash !== '#/logs';
   async function load() { // 全量刷新：只拉最新一页
-    if (location.hash !== '#/logs') { clearInterval(logTimer); return; }
+    if (location.hash !== '#/logs') { clearTimeout(logTimer); return; }
+    const gen = ++logGen;
     try {
       const data = await api(logUrl('&limit=200'));
+      if (staleLog(gen)) return;
       entries = data.list; total = data.total; hasMore = data.hasMore; lastId = data.lastId;
       render();
     } catch (e) {
+      if (staleLog(gen)) return;
       const box = document.getElementById('log-list');
       if (box) box.innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
     }
   }
-  async function loadNewer() { // 自动刷新：只拉比当前更新的，拼到顶部
-    if (location.hash !== '#/logs') { clearInterval(logTimer); return; }
+  async function loadNewer() { // 自动刷新：只拉比当前更新的，拼到顶部；无新条目不整表重渲染
+    if (location.hash !== '#/logs' || seq !== routeSeq) { clearTimeout(logTimer); return; }
     if (!lastId) return load();
+    if (logBusy) return;
+    logBusy = true;
+    const gen = logGen;
     try {
       const data = await api(logUrl('&limit=200&sinceId=' + lastId));
-      if (data.list.length) {
-        const seen = new Set(entries.map(e => e.id));
-        entries = data.list.filter(e => !seen.has(e.id)).concat(entries);
-      }
+      if (staleLog(gen)) return;
+      const seen = new Set(entries.map(e => e.id));
+      const fresh = (data.list || []).filter(e => !seen.has(e.id));
+      const changed = fresh.length > 0 || data.total !== total;
+      if (fresh.length) entries = fresh.concat(entries);
       total = data.total; lastId = data.lastId;
-      render();
+      if (changed) render();
+      else {
+        const meta = document.getElementById('log-meta');
+        if (meta) meta.textContent = '共 ' + total + ' 条，已显示 ' + entries.length + ' 条，最新在上。点击一行展开详情。';
+      }
     } catch { /* 自动刷新失败静默，下轮重试 */ }
+    finally { logBusy = false; }
   }
   async function loadMore() {
-    if (!entries.length) return;
+    if (!entries.length || logBusy) return;
+    logBusy = true;
+    const gen = logGen;
     const btn = document.getElementById('log-more');
-    btn.disabled = true; btn.textContent = '加载中…';
+    if (btn) { btn.disabled = true; btn.textContent = '加载中…'; }
     try {
       const data = await api(logUrl('&limit=200&beforeId=' + entries[entries.length - 1].id));
-      entries = entries.concat(data.list);
+      if (staleLog(gen)) return;
+      const seen = new Set(entries.map(e => e.id));
+      entries = entries.concat((data.list || []).filter(e => !seen.has(e.id)));
       total = data.total; hasMore = data.hasMore;
       render();
-    } catch (e) { toast(e.message); }
-    btn.disabled = false; btn.textContent = '加载更多';
+    } catch (e) { if (!staleLog(gen)) toast(e.message); }
+    finally {
+      logBusy = false;
+      const b = document.getElementById('log-more');
+      if (b) { b.disabled = false; b.textContent = '加载更多'; }
+    }
+  }
+  // 自动刷新串行调度：上一轮结束才排下一轮，离开页面即停
+  function scheduleLogAuto() {
+    clearTimeout(logTimer);
+    logTimer = setTimeout(async () => {
+      if (seq !== routeSeq || location.hash !== '#/logs') return;
+      const auto = document.getElementById('log-auto');
+      if (!auto || !auto.checked) return;
+      await loadNewer();
+      scheduleLogAuto();
+    }, 3000);
   }
   document.getElementById('log-more')?.addEventListener('click', loadMore);
   const reload = () => load();
@@ -1605,8 +1756,8 @@ async function renderLogs() {
   document.getElementById('log-q')?.addEventListener('input', () => { clearTimeout(qTimer); qTimer = setTimeout(load, 400); });
   document.getElementById('log-refresh')?.addEventListener('click', load);
   document.getElementById('log-auto')?.addEventListener('change', e => {
-    clearInterval(logTimer);
-    if (e.target.checked) logTimer = setInterval(loadNewer, 3000);
+    clearTimeout(logTimer);
+    if (e.target.checked) scheduleLogAuto();
   });
   document.getElementById('log-export')?.addEventListener('click', () => {
     const level = document.getElementById('log-level').value;
@@ -1614,14 +1765,18 @@ async function renderLogs() {
     const q = document.getElementById('log-q').value.trim();
     window.open('/api/logs/export?level=' + level + '&module=' + mod + '&q=' + encodeURIComponent(q), '_blank');
   });
-  document.getElementById('log-clear')?.addEventListener('click', async () => {
+  document.getElementById('log-clear')?.addEventListener('click', async ev => {
     if (!confirm('清空全部日志？')) return;
-    await api('/api/logs/clear', { method: 'POST' });
-    toast('日志已清空');
-    load();
+    await runBusy(ev.currentTarget, async () => {
+      await api('/api/logs/clear', { method: 'POST' });
+      if (seq !== routeSeq) return;
+      toast('日志已清空');
+      entries = []; total = 0; lastId = 0; hasMore = false;
+      load();
+    });
   });
   load();
-  logTimer = setInterval(loadNewer, 3000);
+  scheduleLogAuto();
 }
 
 /* ---------------- 设置（后台）：分组 Tab 配置 ---------------- */
@@ -1629,16 +1784,20 @@ const SETTING_TABS = [
   ['basic', '基本'], ['tmdb', 'TMDB'], ['search', '资源搜索'], ['pan115', '115 网盘'], ['dirs', '网盘目录'],
   ['organize', '整理分类'], ['wash', '洗版'], ['strm', 'STRM 播放'], ['subtitle', '字幕'], ['network', '网络通知'], ['update', '更新']
 ];
+let settingsGen = 0;
 async function renderSettings(initialTab) {
   const seq = routeSeq;
+  const gen = ++settingsGen;
+  const staleSettings = () => seq !== routeSeq || gen !== settingsGen;
   clearInterval(heroTimer);
   if (!authed) { app.innerHTML = '<div class="empty locked">🔒 设置属于后台功能，请先登录。</div>'; openLogin(); return; }
   app.innerHTML = '<h2 class="section-title">设置</h2>' + loading();
   let qrPoll = null;
   try {
     const { settings: s, appVersion } = await api('/api/settings');
-    if (seq !== routeSeq) return;
+    if (staleSettings()) return;
     const { apps, defaultApp } = await api('/api/pan115/qr/apps');
+    if (staleSettings()) return;
     const F = {
       text: (id, label, val, hint, ph) => `<div class="field"><label>${label}</label><input id="${id}" value="${esc(val == null ? '' : val)}" placeholder="${esc(ph || '')}">${hint ? `<div class="hint">${hint}</div>` : ''}</div>`,
       num: (id, label, val, hint) => `<div class="field"><label>${label}</label><input id="${id}" type="number" value="${esc(val == null ? '' : val)}">${hint ? `<div class="hint">${hint}</div>` : ''}</div>`,
@@ -2066,7 +2225,7 @@ async function renderSettings(initialTab) {
         const r = await api('/api/settings', postJson(collectors[btn.dataset.save]()));
         toast('已保存，即时生效');
         if (r.settings && r.settings.siteName) { siteName = r.settings.siteName; applySiteName(); }
-        if (btn.dataset.save === 'basic' || btn.dataset.save === 'pan115') renderSettings();
+        if (seq === routeSeq && (btn.dataset.save === 'basic' || btn.dataset.save === 'pan115')) renderSettings();
       } catch (e) { toast(e.message); }
       btn.disabled = false;
     }));
@@ -2079,7 +2238,9 @@ async function renderSettings(initialTab) {
         await api('/api/catalog/collect', { method: 'POST' });
         for (let i = 0; i < 90; i++) {
           await new Promise(r => setTimeout(r, 2000));
+          if (seq !== routeSeq) return;
           const s = await api('/api/catalog/status');
+          if (seq !== routeSeq) return;
           if (!s.running) {
             const lr = s.lastRun || {};
             out.textContent = '采集完成：共 ' + (lr.total || 0) + ' 部，新增 ' + (lr.added || 0)
@@ -2125,6 +2286,7 @@ async function renderSettings(initialTab) {
       try {
         await api('/api/settings', postJson({ updateSource: val('set-update-source') }));
         const r = await api('/api/update/check');
+        if (seq !== routeSeq) return;
         document.getElementById('update-latest').textContent = 'v' + r.latestVersion + (r.hasUpdate ? '（有新版本）' : '（已是最新）');
         document.getElementById('update-changelog').innerHTML =
           '<h4>更新内容</h4>' + ((r.changelog || []).map(e =>
@@ -2156,6 +2318,7 @@ async function renderSettings(initialTab) {
       const startedAt = Date.now();
       let sawDown = false;
       const poll = async () => {
+        if (seq !== routeSeq) return;
         try {
           const resp = await fetch('/api/site?t=' + Date.now(), { cache: 'no-store' });
           if (resp.ok && (sawDown || Date.now() - startedAt > 6000)) {
@@ -2179,7 +2342,9 @@ async function renderSettings(initialTab) {
       updatePolling = true;
       try {
         for (;;) {
+          if (seq !== routeSeq) return;
           const st = await api('/api/update/status');
+          if (seq !== routeSeq) return;
           showUpdateProgress(st);
           if (st.state === 'done') {
             if (st.restarting) { waitRestartAndReload(); return; }
@@ -2199,8 +2364,7 @@ async function renderSettings(initialTab) {
           await new Promise(r => setTimeout(r, 500));
         }
       } catch (e) {
-        updateText.textContent = e.message;
-        updateBtn.disabled = false;
+        if (seq === routeSeq) { updateText.textContent = e.message; updateBtn.disabled = false; }
       } finally { updatePolling = false; }
     }
     updateBtn?.addEventListener('click', async () => {
@@ -2210,6 +2374,7 @@ async function renderSettings(initialTab) {
       try {
         await api('/api/settings', postJson({ updateSource: val('set-update-source') }));
         const st = await api('/api/update/pull', { method: 'POST' });
+        if (seq !== routeSeq) return;
         showUpdateProgress(st);
         pollUpdateStatus();
       } catch (e) {
@@ -2221,33 +2386,46 @@ async function renderSettings(initialTab) {
     });
     // 进入设置页时若更新正在进行，恢复进度显示
     api('/api/update/status').then(st => {
+      if (seq !== routeSeq) return;
       if (st.state === 'running') { updateBtn.disabled = true; showUpdateProgress(st); pollUpdateStatus(); }
     }).catch(() => {});
-    document.getElementById('set-reset')?.addEventListener('click', async () => {
+    document.getElementById('set-reset')?.addEventListener('click', async ev => {
       if (!confirm('恢复默认设置？凭据、115 账号、管理员密码和目录编号会保留，其余设置重置。')) return;
-      await api('/api/settings/reset', { method: 'POST' });
-      toast('已恢复默认'); renderSettings();
+      await runBusy(ev.currentTarget, async () => {
+        await api('/api/settings/reset', { method: 'POST' });
+        if (seq !== routeSeq) return;
+        toast('已恢复默认'); renderSettings();
+      });
     });
-    document.getElementById('playkey-reveal')?.addEventListener('click', async () => {
-      const r = await api('/api/settings/playkey/reveal', { method: 'POST' });
-      document.getElementById('playkey-value').textContent = r.playKey;
+    document.getElementById('playkey-reveal')?.addEventListener('click', async ev => {
+      await runBusy(ev.currentTarget, async () => {
+        const r = await api('/api/settings/playkey/reveal', { method: 'POST' });
+        if (seq !== routeSeq) return;
+        const el = document.getElementById('playkey-value');
+        if (el) el.textContent = r.playKey;
+      });
     });
     document.getElementById('strm-rewrite')?.addEventListener('click', async (ev) => {
       const btn = ev.currentTarget;
       btn.disabled = true; btn.textContent = '重写中…';
       try {
         const r = await api('/api/settings/strm/rewrite', postJson({ origin: location.origin }));
+        if (seq !== routeSeq) return;
         document.getElementById('strm-rewrite-result').textContent =
           '共 ' + r.total + ' 个，成功 ' + r.ok + '，失败 ' + r.failed + '（' + r.base + '）';
         toast('STRM 地址重写完成：成功 ' + r.ok + ' / ' + r.total);
       } catch (e) { toast(e.message); }
       btn.disabled = false; btn.textContent = '重写全部 STRM 地址';
     });
-    document.getElementById('playkey-rotate')?.addEventListener('click', async () => {
+    document.getElementById('playkey-rotate')?.addEventListener('click', async ev => {
       if (!confirm('轮换播放密钥？新生成的 STRM 将使用新密钥。')) return;
-      const r = await api('/api/settings/playkey/rotate', { method: 'POST' });
-      document.getElementById('playkey-value').textContent = r.playKey;
-      toast('播放密钥已轮换');
+      await runBusy(ev.currentTarget, async () => {
+        const r = await api('/api/settings/playkey/rotate', { method: 'POST' });
+        if (seq !== routeSeq) return;
+        const el = document.getElementById('playkey-value');
+        if (el) el.textContent = r.playKey;
+        toast('播放密钥已轮换');
+      });
     });
 
     document.querySelectorAll('.acct-check').forEach(b => b.addEventListener('click', async () => {
@@ -2255,8 +2433,8 @@ async function renderSettings(initialTab) {
       try {
         const r = await api('/api/pan115/accounts/' + b.dataset.id + '/check', { method: 'POST' });
         toast(r.online ? '该端在线' : '该端已失效：' + (r.error || '请重新登录'));
-      } catch (e) { toast(e.message); }
-      renderSettings();
+      } catch (e) { if (seq === routeSeq) toast(e.message); }
+      if (seq === routeSeq) renderSettings();
     }));
     document.querySelectorAll('.acct-relogin').forEach(b => b.addEventListener('click', () => {
       const sel = document.getElementById('qr-app');
@@ -2264,10 +2442,11 @@ async function renderSettings(initialTab) {
       document.getElementById('qr-start').click();
       document.getElementById('qr-start').scrollIntoView({ behavior: 'smooth', block: 'center' });
     }));
-    document.querySelectorAll('.acct-del').forEach(b => b.addEventListener('click', async () => {
+    document.querySelectorAll('.acct-del').forEach(b => b.addEventListener('click', () => runBusy(b, async () => {
       await api('/api/pan115/accounts/' + b.dataset.id, { method: 'DELETE' });
+      if (seq !== routeSeq) return;
       toast('账号已删除'); renderSettings();
-    }));
+    })));
     document.querySelectorAll('.dim-up, .dim-down').forEach(b => b.addEventListener('click', () => {
       const row = b.closest('.dim-row');
       if (b.classList.contains('dim-up') && row.previousElementSibling) {
@@ -2282,40 +2461,54 @@ async function renderSettings(initialTab) {
       });
     }));
 
-    document.getElementById('qr-start')?.addEventListener('click', async () => {
+    let qrGen = 0;
+    document.getElementById('qr-start')?.addEventListener('click', async ev => {
+      const btn = ev.currentTarget;
+      if (btn.disabled) return;
+      const gen = ++qrGen; // 新一轮扫码作废旧轮询
+      clearTimeout(qrPoll);
       const area = document.getElementById('qr-area');
       const appId = document.getElementById('qr-app').value;
       area.innerHTML = '<div class="qr-placeholder">' + loading('正在向 115 申请二维码…') + '</div>';
-      clearInterval(qrPoll);
+      btn.disabled = true;
       try {
         const token = await api('/api/pan115/qr/token', postJson({ app: appId }));
+        if (seq !== routeSeq || gen !== qrGen) return;
         area.innerHTML = `<div class="qr-card">
           <img class="qr-img" src="${esc(token.imageUrl)}" alt="115 登录二维码">
           <div class="muted" id="qr-status">请用 115 手机 App 扫码（${esc(token.appLabel)}）</div></div>`;
-        qrPoll = setInterval(async () => {
-          if (!document.getElementById('qr-status')) { clearInterval(qrPoll); return; }
+        btn.disabled = false;
+        // 串行轮询：上一轮状态请求结束才排下一轮，离开页面/新一轮扫码即停
+        const poll = async () => {
+          if (seq !== routeSeq || gen !== qrGen || !document.getElementById('qr-status')) return;
           try {
             const st = await api('/api/pan115/qr/status', postJson({ uid: token.uid, time: token.time, sign: token.sign, app: appId }));
+            if (seq !== routeSeq || gen !== qrGen) return;
             const el = document.getElementById('qr-status');
             if (el) el.textContent = st.text;
             if (st.status === 2) {
-              clearInterval(qrPoll);
               toast('115 扫码登录成功：' + (st.account ? st.account.label : ''));
               renderSettings();
-            } else if (st.status < 0) {
-              clearInterval(qrPoll);
+              return;
             }
+            if (st.status < 0) return;
           } catch (e) {
+            if (seq !== routeSeq || gen !== qrGen) return;
             const el = document.getElementById('qr-status');
             if (el) el.textContent = e.message;
           }
-        }, 2500);
+          qrPoll = setTimeout(poll, 2500);
+        };
+        qrPoll = setTimeout(poll, 2500);
       } catch (e) {
-        area.innerHTML = '<div class="qr-placeholder">' + esc(e.message) + '</div>';
+        btn.disabled = false;
+        if (seq === routeSeq && gen === qrGen) {
+          area.innerHTML = '<div class="qr-placeholder">' + esc(e.message) + '</div>';
+        }
       }
     });
   } catch (e) {
-    app.innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
+    if (seq === routeSeq) app.innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
   }
 }
 
@@ -2327,21 +2520,34 @@ async function refreshAuth() {
   document.getElementById('auth-btn').textContent = authed ? '退出登录' : '登录';
   document.querySelectorAll('.backend-nav').forEach(el => el.classList.toggle('hidden', !authed));
 }
-document.getElementById('auth-btn')?.addEventListener('click', async () => {
+document.getElementById('auth-btn')?.addEventListener('click', async ev => {
   if (authed) {
-    await api('/api/logout', { method: 'POST' });
-    await refreshAuth(); toast('已退出');
-    location.hash = '#/';
-    route();
+    await runBusy(ev.currentTarget, async () => {
+      await api('/api/logout', { method: 'POST' });
+      await refreshAuth(); toast('已退出');
+      location.hash = '#/';
+      route();
+    });
   } else openLogin();
 });
 document.getElementById('login-cancel')?.addEventListener('click', closeLogin);
+let loginBusy = false;
 async function doLogin() {
+  if (loginBusy) return;
+  loginBusy = true;
+  const btn = document.getElementById('login-submit');
+  if (btn) btn.disabled = true;
   const pw = document.getElementById('login-password').value;
   try {
     await api('/api/login', postJson({ password: pw }));
     closeLogin(); await refreshAuth(); toast('登录成功'); route();
-  } catch (e) { document.getElementById('login-error').textContent = e.message; }
+  } catch (e) {
+    const el = document.getElementById('login-error');
+    if (el) el.textContent = e.message;
+  } finally {
+    loginBusy = false;
+    if (btn) btn.disabled = false;
+  }
 }
 document.getElementById('login-submit')?.addEventListener('click', doLogin);
 document.getElementById('login-password')?.addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); });
