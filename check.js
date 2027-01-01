@@ -2220,7 +2220,7 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(appJs.includes("location.hash = '#/find'"), '无站内历史时回找片子');
     assert.ok(appJs.includes('pendingScrollRestore') && appJs.includes('scrollPositions'), '返回恢复滚动位置');
     assert.ok(css.includes('.detail-back-row') && css.includes('.detail-back'), '浅色胶囊样式');
-    assert.ok(html.includes('/app.js?v=20270101-2130') && html.includes('/style.css?v=20270101-2130'), '静态版本已更新');
+    assert.ok(html.includes('/app.js?v=20270101-2145') && html.includes('/style.css?v=20270101-2145'), '静态版本已更新');
   });
 
   ok('详情页资源按渠道分区显示（网盘+磁力，行内不显示来源）', () => {
@@ -2934,6 +2934,31 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
       try { await plugins.uninstall(id); } catch { /* 已卸载 */ }
     }
   }
+
+  ok('设置页各 Tab 面板齐全且绑定元素都存在（防 null addEventListener）', async () => {
+    const fs = require('fs'); const path = require('path');
+    const appSrc = fs.readFileSync(path.join(__dirname, 'public/app.js'), 'utf8');
+    const htmlSrc = fs.readFileSync(path.join(__dirname, 'public/index.html'), 'utf8');
+    const tabsM = appSrc.match(/const SETTING_TABS = \[([\s\S]*?)\];/);
+    const tabs = [...tabsM[1].matchAll(/\['(\w+)',/g)].map(m => m[1]);
+    const panels = [...appSrc.matchAll(/data-panel="(\w+)"/g)].map(m => m[1]);
+    assert.deepStrictEqual(panels, tabs, '设置面板与 Tab 一一对应且顺序一致：' + panels.join(','));
+    const setStart = appSrc.indexOf('async function renderSettings');
+    const setSeg = appSrc.slice(setStart);
+    assert.ok(!appSrc.slice(0, setStart).includes('data-panel='), '设置面板不得出现在 renderSettings 之外');
+    const defined = new Set([...appSrc.matchAll(/id="([\w-]+)"/g)].map(m => m[1]));
+    for (const m of appSrc.matchAll(/F\.(?:text|num|pass|check|select|area)\('([\w-]+)'/g)) defined.add(m[1]);
+    for (const m of htmlSrc.matchAll(/id="([\w-]+)"/g)) defined.add(m[1]);
+    const bound = [...setSeg.matchAll(/getElementById\('([\w-]+)'\)\??\.addEventListener/g)].map(m => m[1]);
+    const missing = bound.filter(id => !defined.has(id));
+    assert.deepStrictEqual(missing, [], '设置页绑定的元素必须都存在，缺失：' + missing.join(','));
+    assert.ok(!/getElementById\('[\w-]+'\)\.addEventListener/.test(appSrc), '全站绑定须判空（?.），含设置/插件页');
+    assert.ok(htmlSrc.includes('#/settings/update'), '侧边栏有更新入口兜底');
+    const rc = fs.readFileSync(path.join(__dirname, 'release-check.js'), 'utf8');
+    for (const h of ['#/find', '#/catalog', '#/subs', '#/organize', '#/plugins', '#/logs', '#/settings', '#/settings/update'])
+      assert.ok(rc.includes(h), '发布前检查覆盖 ' + h);
+    assert.ok(fs.readFileSync(path.join(__dirname, 'README.md'), 'utf8').includes('release-check.js'), '发布流程写明发布前检查');
+  });
 
   // 清理自检数据，恢复配置
   db.db.prepare("DELETE FROM organize_records WHERE title_id LIKE '%:99900%'").run();
