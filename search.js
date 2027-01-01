@@ -1,7 +1,7 @@
 'use strict';
 /**
-* 资源搜索：TG 公开频道预览页（t.me/s/<channel>?q=关键词）并发搜索 +
-* 可选 PanSou API。结果统一分类、去重、按画质打分，115 优先。
+* 资源搜索：PanSou API + 资源搜索插件（TG 频道已改为插件，见 plugins-src/telegram）。
+* 结果统一分类、去重、按画质打分，115 优先。
 */
 const config = require('./config');
 const quality = require('./quality');
@@ -21,46 +21,6 @@ async function readTextCapped(r, maxBytes) {
   }
   return Buffer.concat(chunks).toString('utf8');
 }
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36';
-
-function decodeEntities(s) {
-return String(s == null? '': s)
-.replace(/&amp;/gi, '&').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>')
-.replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'")
-.replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)));
-}
-function htmlToText(html) {
-return decodeEntities(String(html == null? '': html)
-.replace(/<br\s*\/?>/gi, '\n').replace(/<\/(?:p|div|pre)>/gi, '\n').replace(/<[^>]+>/g, ''))
-.replace(/\n{3,}/g, '\n\n').trim();
-}
-
-/** 解析 t.me/s/<channel> 预览页 → [{id,text,links:[{href,text}]}] */
-function parseChannelHtml(html) {
-const parts = String(html == null? '': html).split(/<div[^>]*class="[^"]*tgme_widget_message_wrap[^"]*"/i).slice(1);
-const out = [];
-for (const part of parts) {
-try {
-const idMatch = /data-post="[^"]*?\/(\d+)"/i.exec(part) || /data-mid="(\d+)"/i.exec(part);
-if (!idMatch) continue;
-const textMatch = /<div[^>]*class="[^"]*tgme_widget_message_text[^"]*"[^>]*>([\s\S]*?)<\/div>/i.exec(part);
-if (!textMatch) continue;
-const rawHtml = textMatch[1];
-const text = htmlToText(rawHtml).slice(0, 8000);
-const links = [];
-const re = /<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
-let m;
-while ((m = re.exec(rawHtml))) {
-const href = decodeEntities(m[1]);
-if (href.length <= 4096) links.push({ href, text: htmlToText(m[2]).slice(0, 300)});
-if (links.length > 60) break;
-}
-if (text || links.length) out.push({ id: idMatch[1], text, links});
-} catch { /* 单条毒消息跳过 */}
-}
-return out;
-}
-
 const PAN_RULES = [
 ['115', /(?:115\.com|115cdn\.com|anxia\.com)\/s\/([A-Za-z0-9]+)/i],
 ['quark', /pan\.quark\.cn\/s\/([A-Za-z0-9]+)/i],
@@ -130,68 +90,6 @@ name = name.replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}]/gu, '').trim
 return name.slice(0, 120);
 }
 
-/** 从一条 TG 消息提取资源列表 */
-function resourcesFromMessage(msg, source) {
-const out = [];
-const urls = new Set();
-for (const l of msg.links || []) urls.add(l.href);
-const urlRe = /https?:\/\/[^\s<>"'）)]+/gi;
-let m;
-while ((m = urlRe.exec(msg.text || ''))) urls.add(m[0].replace(/[，。！？、；：,.;!?]+$/, ''));
-const magnetRe = /magnet:\?[^\s<>"']+/gi;
-while ((m = magnetRe.exec(msg.text || ''))) urls.add(m[0].replace(/[，。！？、；：,.;!?）)]+$/, ''));
-for (const url of urls) {
-const c = classifyUrl(url);
-if (!c) continue;
-const sizeText = sizeOf(msg.text);
-const q = qualityOf(msg.text, sizeText);
-const dn = c.panType === 'magnet' ? magnetName(url) : '';
-const qm = dn ? qualityOf(dn + ' ' + msg.text, sizeText) : q;
-out.push({
-panType: c.panType,
-url: c.panType === 'magnet' ? url : url.split('#')[0],
-shareCode: c.panType === 'magnet' ? magnetHash(url) : c.shareCode,
-receiveCode: c.panType === 'magnet' ? '' : extractReceiveCode(url, msg.text),
-name: dn || cleanName(msg.text, url),
-sizeText,
-quality: qm.quality,
-score: qm.score,
-displayScore: qm.displayScore, grade: qm.grade, tags: qm.tags,
-summary: qm.summary, cam: qm.cam,
-source
-});
-}
-return out;
-}
-
-const TG_CHANNEL_TIMEOUT_MS = 25000;
-async function fetchChannelSearch(channel, keyword, timeoutMs = TG_CHANNEL_TIMEOUT_MS, fetchImpl = proxyFetch) {
-const url = 'https://t.me/s/' + encodeURIComponent(channel) + '?q=' + encodeURIComponent(keyword);
-let lastReason = '';
-for (let attempt = 1; attempt <= 2; attempt++) {
-const ctl = new AbortController();
-const timer = setTimeout(() => ctl.abort(), timeoutMs);
-try {
-const r = await fetchImpl(url, { headers: { 'User-Agent': UA, 'Accept-Language': 'zh-CN,zh;q=0.9'}, signal: ctl.signal});
-if (!r.ok) {
-lastReason = 'HTTP ' + r.status;
-logger.warn('search', 'TG 频道搜索失败（' + channel + '，域名 t.me，第 ' + attempt + '/2 次）：' + lastReason);
-if (r.status < 500) return [];
-continue;
-}
-const html = await readTextCapped(r, 8 * 1024 * 1024);
-return parseChannelHtml(html);
-} catch (e) {
-lastReason = e.name === 'AbortError'
-? '连接超时（' + Math.round(timeoutMs / 1000) + ' 秒），代理规则可能让 t.me 直连/被拦截，请在代理软件把 t.me、telegram.org 设为走代理'
-: e.message;
-logger.warn('search', 'TG 频道搜索失败（' + channel + '，域名 t.me，第 ' + attempt + '/2 次）：' + lastReason);
-} finally { clearTimeout(timer);}
-if (attempt === 1) await new Promise(r => setTimeout(r, 1000));
-}
-return [];
-}
-
 /** PanSou API（可选）：POST {kw} → 按其公开接口形状宽容解析 */
 async function fetchPansou(keyword) {
 const cfg = config.get();
@@ -244,14 +142,6 @@ return [...seen.values()].sort((a, b) =>
 (PAN_PRIORITY[a.panType]?? 99) - (PAN_PRIORITY[b.panType]?? 99) || b.score - a.score);
 }
 
-function normalizeForMatch(s) {
-return String(s || '').toLowerCase().replace(/[\s·・:：\-—_.,，。!！?？'"《》\[\]()（）]/g, '');
-}
-
-/**
-* 搜索某部片的资源：TG 频道（用户频道 + 盘搜式频道）并发 + PanSou API。
-* 只保留文本与片名相关的消息，避免频道搜索的噪音。
-*/
 function sizeToMB(text) { return quality.sizeToMB(text); }
 /** 插件资源源条目规范化：只收 115 链接与磁力，补齐画质打分字段 */
 function pluginResource(x) {
@@ -273,23 +163,11 @@ function pluginResource(x) {
   };
 }
 
+/** 搜索某部片的资源：PanSou API + 资源搜索插件（TG 频道在插件中心安装启用）并发 */
 async function searchResources(title, year, meta) {
 const cfg = config.get();
 const keyword = title;
-const tgNames = (cfg.tgChannels || []).filter(c => c && c.enabled !== false).map(c => c.name || c);
-const channels = [...new Set([...tgNames, ...(cfg.pansouEnabled ? (cfg.pansouChannels || []) : [])])].filter(Boolean);
-const titleKey = normalizeForMatch(title);
-const jobs = channels.map(async ch => {
-const msgs = await fetchChannelSearch(ch, keyword, Math.max(TG_CHANNEL_TIMEOUT_MS, (cfg.searchTimeoutSec || 15) * 1000));
-const out = [];
-for (const msg of msgs) {
-const head = msg.text.split('\n').slice(0, 2).join('\n');
-if (titleKey && !normalizeForMatch(head).includes(titleKey)) continue;
-out.push(...resourcesFromMessage(msg, 'TG·' + ch));
-}
-return out;
-});
-jobs.push(fetchPansou(keyword));
+const jobs = [fetchPansou(keyword)];
 // 插件资源源（插件中心启用后参与搜索，失败隔离在 plugin.js 内）
 jobs.push(require('./plugin').searchPluginResources({
   title, keyword: title, year: year || null,
@@ -297,10 +175,10 @@ jobs.push(require('./plugin').searchPluginResources({
   titleId: (meta && meta.titleId) || '',
   season: (meta && meta.season) || null, episode: (meta && meta.episode) || null
 }).then(list => list.map(pluginResource).filter(Boolean)));
-logger.info('search', '搜索 115 资源：《' + title + '》频道 ' + channels.length + ' 个' + (cfg.pansouApiUrl ? ' + PanSou API' : ''));
+logger.info('search', '搜索 115 资源：《' + title + '》' + (cfg.pansouApiUrl ? 'PanSou API + ' : '') + '插件资源源');
 const settled = await Promise.allSettled(jobs);
 settled.forEach((r, i) => {
-  if (r.status === 'rejected') logger.warn('search', '资源搜索源失败（' + (channels[i] || 'PanSou') + '）：' + (r.reason && r.reason.message || r.reason));
+  if (r.status === 'rejected') logger.warn('search', '资源搜索源失败（' + (i === 0 ? 'PanSou' : '插件') + '）：' + (r.reason && r.reason.message || r.reason));
 });
 const perSource = Math.max(1, cfg.searchPerSourceLimit || 30);
 let all = settled.flatMap(s => s.status === 'fulfilled' ? s.value.slice(0, perSource) : []);
@@ -322,6 +200,6 @@ return { resources: result, magnets };
 }
 
 module.exports = {
-parseChannelHtml, classifyUrl, extractReceiveCode, qualityOf, sizeOf,
-resourcesFromMessage, dedupeAndSort, only115, searchResources, pluginResource, sizeToMB, magnetHash, magnetName, isMagnet, PAN_LABEL, PAN_PRIORITY, fetchChannelSearch, TG_CHANNEL_TIMEOUT_MS
+classifyUrl, extractReceiveCode, qualityOf, sizeOf,
+dedupeAndSort, only115, searchResources, pluginResource, sizeToMB, magnetHash, magnetName, isMagnet, PAN_LABEL, PAN_PRIORITY
 };
