@@ -254,6 +254,7 @@ const server = http.createServer(async (req, res) => {
           res.end('播放失败：' + e.message);
         } else { try { res.destroy(); } catch { /* ignore */ } }
       }
+      return; // 播放已响应（302/反代/502），不能再落到后续路由重复写头
     }
 
     if (pathname === '/api/update/manifest' || pathname === '/api/update/file') {
