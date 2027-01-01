@@ -10,7 +10,7 @@ const ROOT = __dirname;
 const FILES = [
   'server.js', 'config.js', 'db.js', 'logger.js', 'metadata.js', 'notify.js',
   'organize.js', 'pan115.js', 'pipeline.js', 'quality.js', 'resource-group.js',
-  'search.js', 'strm.js', 'play-proxy.js', 'proxy-fetch.js', 'offline.js', 'manual-organize.js', 'paths.js', 'subtitle.js', 'tmdb.js', 'collector.js', 'plugin.js', 'update.js', 'PLUGIN.md',
+  'search.js', 'strm.js', 'play-proxy.js', 'proxy-fetch.js', 'offline.js', 'manual-organize.js', 'paths.js', 'subtitle.js', 'tmdb.js', 'collector.js', 'plugin.js', 'update.js', 'version.js', 'PLUGIN.md',
   'public/app.js', 'public/style.css', 'public/index.html', 'public/vendor/artplayer.js', 'public/vendor/LICENSE'
 ];
 
