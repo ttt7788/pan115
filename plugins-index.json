@@ -30,16 +30,17 @@
     {
       "id": "recycle-clean",
       "name": "115 回收站清空",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "author": "115影库",
-      "description": "查看并彻底清空 115 网盘回收站，可只清指定文件夹相关条目。清空需要 115 安全密钥（6 位数字），删除后不可恢复。",
+      "description": "查看并彻底清空 115 网盘回收站，可只清指定文件夹相关条目，也可每天定时自动清空。清空需要 115 安全密钥（6 位数字），删除后不可恢复。",
       "permissions": [
         "action",
         "pan115",
-        "config"
+        "config",
+        "schedule"
       ],
       "downloadUrl": "https://raw.githubusercontent.com/ttt7788/pan115/main/plugins-dist/recycle-clean.zip",
-      "minAppVersion": "1.1.0"
+      "minAppVersion": "1.2.0"
     }
   ]
 }
