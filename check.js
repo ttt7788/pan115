@@ -1862,6 +1862,30 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     }
   });
 
+  await okAsync('更新页：清单版本/日志、检查更新只比对不下载（mock）', async () => {
+    const upd = require('./update');
+    const { APP_VERSION } = require('./version');
+    const mo = upd.manifestObject();
+    assert.strictEqual(mo.version, APP_VERSION);
+    assert.ok(Array.isArray(mo.changelog) && mo.changelog[0].version === APP_VERSION && mo.changelog[0].items.length > 0);
+    assert.ok(mo.files.some(f => f.name === 'CHANGELOG.md'));
+    assert.strictEqual(upd.compareVersion('1.3.0', '1.2.9'), 1);
+    assert.strictEqual(upd.compareVersion('1.3.0', '1.3.0'), 0);
+    assert.strictEqual(upd.compareVersion('1.2.0', '1.3.0'), -1);
+    let calls = 0;
+    const mockFetch = async () => { calls++; return { ok: true, status: 200, json: async () => ({
+      version: '9.9.9', changelog: [{ version: '9.9.9', items: ['新功能'] }, { version: APP_VERSION, items: ['旧'] }],
+      files: [{ name: 'server.js', size: 1, sha256: 'x' }] }) }; };
+    const r = await upd.checkUpdate('https://raw.githubusercontent.com/ttt7788/pan115/main', '', { fetchImpl: mockFetch });
+    assert.strictEqual(calls, 1, '检查更新只拉清单');
+    assert.strictEqual(r.hasUpdate, true); assert.strictEqual(r.latestVersion, '9.9.9');
+    assert.strictEqual(r.changelog.length, 1); assert.deepStrictEqual(r.changedFiles, ['server.js']);
+    const fs4 = require('fs'); const path4 = require('path');
+    const appSrc = fs4.readFileSync(path4.join(__dirname, 'public', 'app.js'), 'utf8');
+    assert.ok(appSrc.includes("['update', '更新']") && appSrc.includes('当前版本号') && appSrc.includes('最新版本号') && appSrc.includes('/api/update/check'));
+    assert.ok(appSrc.includes("'#/settings/update'"), '插件提示跳更新页');
+  });
+
   await okAsync('单独测代理：端口/协议/隧道/通畅 + SOCKS5 分阶段与 IPv4 回退（mock）', async () => {
     const pf = require('./proxy-fetch');
     const httpMod = require('http');
@@ -2196,7 +2220,7 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(appJs.includes("location.hash = '#/find'"), '无站内历史时回找片子');
     assert.ok(appJs.includes('pendingScrollRestore') && appJs.includes('scrollPositions'), '返回恢复滚动位置');
     assert.ok(css.includes('.detail-back-row') && css.includes('.detail-back'), '浅色胶囊样式');
-    assert.ok(html.includes('/app.js?v=20270101-2100') && html.includes('/style.css?v=20270101-2100'), '静态版本已更新');
+    assert.ok(html.includes('/app.js?v=20270101-2130') && html.includes('/style.css?v=20270101-2130'), '静态版本已更新');
   });
 
   ok('详情页资源按渠道分区显示（网盘+磁力，行内不显示来源）', () => {
