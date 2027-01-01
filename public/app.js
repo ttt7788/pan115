@@ -210,11 +210,11 @@ function openPlayer(file, titleName, playlist) {
   playerState = { playlist: list, index, title: titleName || '', subtitleIndex: 0 };
   playAt(index);
 }
-document.getElementById('player-close').addEventListener('click', closePlayer);
-document.getElementById('player-modal').addEventListener('click', e => { if (e.target.id === 'player-modal') closePlayer(); });
-document.getElementById('player-next').addEventListener('click', () => playAt(playerState.index + 1));
-document.getElementById('player-auto-next').addEventListener('change', e => savePlayerPrefs({ autoNext: e.target.checked }));
-document.getElementById('player-subtitle').addEventListener('change', e => {
+document.getElementById('player-close')?.addEventListener('click', closePlayer);
+document.getElementById('player-modal')?.addEventListener('click', e => { if (e.target.id === 'player-modal') closePlayer(); });
+document.getElementById('player-next')?.addEventListener('click', () => playAt(playerState.index + 1));
+document.getElementById('player-auto-next')?.addEventListener('change', e => savePlayerPrefs({ autoNext: e.target.checked }));
+document.getElementById('player-subtitle')?.addEventListener('change', e => {
   playerState.subtitleIndex = Number(e.target.value);
   playAt(playerState.index, artPlayer ? artPlayer.currentTime : 0);
 });
@@ -304,7 +304,7 @@ async function renderFind() {
     </section>
     <div id="home-rows">${skeletonRows()}</div>
     <footer class="site-footer">${esc(siteName)} · 搜索 TMDB 海报详情，订阅后自动转存 115、整理分类并生成 STRM</footer>`;
-  document.getElementById('search-form').addEventListener('submit', e => {
+  document.getElementById('search-form')?.addEventListener('submit', e => {
     e.preventDefault();
     const q = document.getElementById('search-input').value.trim();
     if (q) location.hash = '#/search/' + encodeURIComponent(q);
@@ -491,16 +491,16 @@ async function renderCatalog() {
     });
   }
   let qTimer = null;
-  document.getElementById('cat-q').addEventListener('input', e => {
+  document.getElementById('cat-q')?.addEventListener('input', e => {
     clearTimeout(qTimer);
     qTimer = setTimeout(() => {
       st.q = e.target.value.trim(); st.offset = 0;
       load(false).catch(err => { grid.innerHTML = '<div class="empty">' + esc(err.message) + '</div>'; });
     }, 350);
   });
-  document.getElementById('cat-more-btn').addEventListener('click', () =>
+  document.getElementById('cat-more-btn')?.addEventListener('click', () =>
     load(true).catch(e => toast(e.message)));
-  document.getElementById('cat-collect').addEventListener('click', async ev => {
+  document.getElementById('cat-collect')?.addEventListener('click', async ev => {
     const btn = ev.currentTarget;
     btn.disabled = true; btn.textContent = '采集中…';
     try {
@@ -885,10 +885,10 @@ async function doCancelSub(deleteFiles) {
     document.getElementById('cancel-sub-error').textContent = e.message;
   } finally { btns.forEach(b => { b.disabled = false; }); }
 }
-document.getElementById('cancel-sub-only').addEventListener('click', () => doCancelSub(false));
-document.getElementById('cancel-sub-delete').addEventListener('click', () => doCancelSub(true));
-document.getElementById('cancel-sub-close').addEventListener('click', closeCancelSub);
-document.getElementById('cancel-sub-modal').addEventListener('click', e => { if (e.target.id === 'cancel-sub-modal') closeCancelSub(); });
+document.getElementById('cancel-sub-only')?.addEventListener('click', () => doCancelSub(false));
+document.getElementById('cancel-sub-delete')?.addEventListener('click', () => doCancelSub(true));
+document.getElementById('cancel-sub-close')?.addEventListener('click', closeCancelSub);
+document.getElementById('cancel-sub-modal')?.addEventListener('click', e => { if (e.target.id === 'cancel-sub-modal') closeCancelSub(); });
 
 /* ---------------- 整理（后台） ---------------- */
 async function renderOrganize() {
@@ -923,7 +923,7 @@ async function renderOrganize() {
     </div>
     <div class="panel"><h3>整理 / 洗版记录</h3><div id="org-records">${loading()}</div></div>`;
   const result = document.getElementById('org-result');
-  document.getElementById('org-preview').addEventListener('click', async () => {
+  document.getElementById('org-preview')?.addEventListener('click', async () => {
     result.innerHTML = loading('正在扫描待整理并生成计划…');
     try {
       const data = await api('/api/organize/preview');
@@ -942,7 +942,7 @@ async function renderOrganize() {
         </div>`).join('');
     } catch (e) { result.innerHTML = '<div class="empty">' + esc(e.message) + '</div>'; }
   });
-  document.getElementById('org-run').addEventListener('click', async () => {
+  document.getElementById('org-run')?.addEventListener('click', async () => {
     result.innerHTML = loading('正在执行整理…');
     try {
       const data = await api('/api/organize/run', postJson({ origin: location.origin }));
@@ -994,24 +994,24 @@ async function renderOrganize() {
       return null;
     }
   }
-  document.getElementById('manual-up').addEventListener('click', () => {
+  document.getElementById('manual-up')?.addEventListener('click', () => {
     if (manualState.stack.length <= 1) { toast('已在最上层'); return; }
     manualState.stack.pop();
     const top = manualState.stack[manualState.stack.length - 1];
     manualState.stack.pop();
     manualBrowse(top.cid, top.name, true);
   });
-  document.getElementById('manual-root').addEventListener('click', () => {
+  document.getElementById('manual-root')?.addEventListener('click', () => {
     manualState.stack = [];
     manualBrowse('0', '网盘根目录', true);
   });
-  document.getElementById('manual-default').addEventListener('click', async () => {
+  document.getElementById('manual-default')?.addEventListener('click', async () => {
     const data = await api('/api/organize/manual/browse?cid=0').catch(() => null);
     manualState.stack = [];
     if (data && data.defaultSourceCid) manualBrowse(data.defaultSourceCid, data.defaultSourceName || '待整理', true);
     else toast('待整理目录尚未创建，先从根目录逐级选择');
   });
-  document.getElementById('manual-scan').addEventListener('click', async () => {
+  document.getElementById('manual-scan')?.addEventListener('click', async () => {
     manualResult.innerHTML = loading('正在扫描源目录并匹配 TMDB…');
     try {
       const data = await api('/api/organize/manual/scan', postJson({ cid: manualState.sourceCid }));
@@ -1043,7 +1043,7 @@ async function renderOrganize() {
         </div>`).join('');
     } catch (e) { manualResult.innerHTML = '<div class="empty">' + esc(e.message) + '</div>'; }
   });
-  document.getElementById('manual-run').addEventListener('click', async () => {
+  document.getElementById('manual-run')?.addEventListener('click', async () => {
     const picked = [];
     manualResult.querySelectorAll('.manual-check:checked').forEach(box => {
       const i = Number(box.dataset.i);
@@ -1199,24 +1199,6 @@ async function renderPlugins() {
     <div id="plugin-modal" class="modal hidden">
       <div class="modal-card plugin-modal-card">
         <div id="plugin-modal-body"></div>
-      <section class="panel stab-panel hidden" data-panel="update">
-        <h3>更新</h3>
-        <div class="form-grid">
-          <div class="field"><label>当前版本号</label><div class="version-num">v${esc(appVersion || '-')}</div></div>
-          <div class="field"><label>最新版本号</label><div class="version-num" id="update-latest">未检查</div></div>
-        </div>
-        <div id="update-changelog" class="update-changelog"><p class="muted">点「检查更新」查看最新版本与更新内容。</p></div>
-        <div class="form-grid" style="margin-top:8px">
-          ${F.text('set-update-source', '代码更新源地址', s.updateSource || '', '默认从 GitHub 更新，一般不用改')}
-        </div>
-        <button class="ghost-btn" id="code-check" type="button">检查更新</button>
-        <button class="primary-btn" id="code-update" type="button">一键更新</button>
-        <span class="muted" id="code-update-result"></span>
-        <div class="update-progress hidden" id="code-update-progress" aria-live="polite">
-          <div class="update-progress-track"><div class="update-progress-bar" id="code-update-bar"></div></div>
-          <div class="update-progress-text" id="code-update-text">正在检查更新…</div>
-        </div>
-      </section>
 
       </div>
     </div>`;
@@ -1274,8 +1256,8 @@ async function renderPlugins() {
         <button class="ghost-btn danger-text" data-modal-uninstall>卸载</button>
       </div>`;
     modal.classList.remove('hidden');
-    modalBody.querySelector('[data-modal-close]').addEventListener('click', closeModal);
-    modalBody.querySelector('[data-modal-toggle]').addEventListener('change', async e => {
+    modalBody.querySelector('[data-modal-close]')?.addEventListener('click', closeModal);
+    modalBody.querySelector('[data-modal-toggle]')?.addEventListener('change', async e => {
       const on = e.target.checked;
       e.target.disabled = true;
       try {
@@ -1285,7 +1267,7 @@ async function renderPlugins() {
         openPluginSettings(installed.find(x => x.id === p.id) || j.plugin);
       } catch (err) { toast(err.message); e.target.checked = !on; e.target.disabled = false; }
     });
-    modalBody.querySelector('[data-modal-save]').addEventListener('click', async e => {
+    modalBody.querySelector('[data-modal-save]')?.addEventListener('click', async e => {
       const config = {};
       modalBody.querySelectorAll('[data-pcfg]').forEach(el => {
         config[el.dataset.pcfg] = el.dataset.ptype === 'boolean' ? el.checked
@@ -1323,7 +1305,7 @@ async function renderPlugins() {
         btn.textContent = label;
       });
     });
-    modalBody.querySelector('[data-modal-uninstall]').addEventListener('click', async () => {
+    modalBody.querySelector('[data-modal-uninstall]')?.addEventListener('click', async () => {
       if (!confirm('卸载这个插件？插件文件和它的配置都会删除。')) return;
       try {
         await api('/api/plugins/' + p.id, { method: 'DELETE' });
@@ -1460,14 +1442,14 @@ async function renderPlugins() {
     else onlineError = onlineResult.reason.message;
     renderCards();
   }
-  document.getElementById('plugin-refresh').addEventListener('click', () => {
+  document.getElementById('plugin-refresh')?.addEventListener('click', () => {
     cardsBox.innerHTML = loading('正在加载插件…');
     installedLoaded = false;
     onlineLoaded = false;
     loadAll();
   });
 
-  document.getElementById('plugin-zip').addEventListener('change', async e => {
+  document.getElementById('plugin-zip')?.addEventListener('change', async e => {
     const file = e.target.files && e.target.files[0];
     if (!file) return;
     if (file.size > 10 * 1024 * 1024) { toast('安装包过大（上限 10MB）'); e.target.value = ''; return; }
@@ -1483,7 +1465,7 @@ async function renderPlugins() {
     } catch (err) { toast(err.message); }
     e.target.value = '';
   });
-  document.getElementById('plugin-url-btn').addEventListener('click', async e => {
+  document.getElementById('plugin-url-btn')?.addEventListener('click', async e => {
     const url = document.getElementById('plugin-url').value.trim();
     if (!url) { toast('先填插件包地址'); return; }
     e.target.disabled = true;
@@ -1499,7 +1481,7 @@ async function renderPlugins() {
   const docToggle = document.getElementById('plugin-doc-toggle');
   const docBody = document.getElementById('plugin-doc-body');
   let docLoaded = false;
-  docToggle.addEventListener('click', async () => {
+  docToggle?.addEventListener('click', async () => {
     const opening = docBody.classList.contains('hidden');
     docBody.classList.toggle('hidden', !opening);
     docToggle.textContent = opening ? '收起' : '展开';
@@ -1615,24 +1597,24 @@ async function renderLogs() {
     } catch (e) { toast(e.message); }
     btn.disabled = false; btn.textContent = '加载更多';
   }
-  document.getElementById('log-more').addEventListener('click', loadMore);
+  document.getElementById('log-more')?.addEventListener('click', loadMore);
   const reload = () => load();
-  document.getElementById('log-level').addEventListener('change', reload);
-  document.getElementById('log-module').addEventListener('change', reload);
+  document.getElementById('log-level')?.addEventListener('change', reload);
+  document.getElementById('log-module')?.addEventListener('change', reload);
   let qTimer = null;
-  document.getElementById('log-q').addEventListener('input', () => { clearTimeout(qTimer); qTimer = setTimeout(load, 400); });
-  document.getElementById('log-refresh').addEventListener('click', load);
-  document.getElementById('log-auto').addEventListener('change', e => {
+  document.getElementById('log-q')?.addEventListener('input', () => { clearTimeout(qTimer); qTimer = setTimeout(load, 400); });
+  document.getElementById('log-refresh')?.addEventListener('click', load);
+  document.getElementById('log-auto')?.addEventListener('change', e => {
     clearInterval(logTimer);
     if (e.target.checked) logTimer = setInterval(loadNewer, 3000);
   });
-  document.getElementById('log-export').addEventListener('click', () => {
+  document.getElementById('log-export')?.addEventListener('click', () => {
     const level = document.getElementById('log-level').value;
     const mod = document.getElementById('log-module').value;
     const q = document.getElementById('log-q').value.trim();
     window.open('/api/logs/export?level=' + level + '&module=' + mod + '&q=' + encodeURIComponent(q), '_blank');
   });
-  document.getElementById('log-clear').addEventListener('click', async () => {
+  document.getElementById('log-clear')?.addEventListener('click', async () => {
     if (!confirm('清空全部日志？')) return;
     await api('/api/logs/clear', { method: 'POST' });
     toast('日志已清空');
@@ -1945,6 +1927,25 @@ async function renderSettings(initialTab) {
         </div>
         <button class="primary-btn save-tab" data-save="network">保存网络通知设置</button>
       </section>
+
+      <section class="panel stab-panel hidden" data-panel="update">
+        <h3>更新</h3>
+        <div class="form-grid">
+          <div class="field"><label>当前版本号</label><div class="version-num">v${esc(appVersion || '-')}</div></div>
+          <div class="field"><label>最新版本号</label><div class="version-num" id="update-latest">未检查</div></div>
+        </div>
+        <div id="update-changelog" class="update-changelog"><p class="muted">点「检查更新」查看最新版本与更新内容。</p></div>
+        <div class="form-grid" style="margin-top:8px">
+          ${F.text('set-update-source', '代码更新源地址', s.updateSource || '', '默认从 GitHub 更新，一般不用改')}
+        </div>
+        <button class="ghost-btn" id="code-check" type="button">检查更新</button>
+        <button class="primary-btn" id="code-update" type="button">一键更新</button>
+        <span class="muted" id="code-update-result"></span>
+        <div class="update-progress hidden" id="code-update-progress" aria-live="polite">
+          <div class="update-progress-track"><div class="update-progress-bar" id="code-update-bar"></div></div>
+          <div class="update-progress-text" id="code-update-text">正在检查更新…</div>
+        </div>
+      </section>
       </div>
     </div>`;
 
@@ -1954,9 +1955,9 @@ async function renderSettings(initialTab) {
       document.querySelectorAll('.stab-panel').forEach(p =>
         p.classList.toggle('hidden', p.dataset.panel !== btn.dataset.tab));
     }));
-    const val = id => document.getElementById(id).value.trim();
-    const num = id => Number(document.getElementById(id).value);
-    const chk = id => document.getElementById(id).checked;
+    const val = id => { const el = document.getElementById(id); return el ? el.value.trim() : ''; };
+    const num = id => { const el = document.getElementById(id); return el ? Number(el.value) : 0; };
+    const chk = id => { const el = document.getElementById(id); return !!(el && el.checked); };
     const lines = id => val(id).split('\n').map(x => x.trim()).filter(Boolean);
     const collectors = {
       basic: () => {
@@ -2069,7 +2070,7 @@ async function renderSettings(initialTab) {
       } catch (e) { toast(e.message); }
       btn.disabled = false;
     }));
-    document.getElementById('catalog-collect').addEventListener('click', async (ev) => {
+    document.getElementById('catalog-collect')?.addEventListener('click', async (ev) => {
       const btn = ev.currentTarget; btn.disabled = true;
       const out = document.getElementById('catalog-collect-result');
       out.textContent = '正在采集 TMDB 最新数据…';
@@ -2090,7 +2091,7 @@ async function renderSettings(initialTab) {
       } catch (e) { out.textContent = e.message; }
       btn.disabled = false;
     });
-    document.getElementById('proxy-test').addEventListener('click', async (ev) => {
+    document.getElementById('proxy-test')?.addEventListener('click', async (ev) => {
       const btn = ev.currentTarget; btn.disabled = true;
       const out = document.getElementById('proxy-test-result');
       out.textContent = '正在测试 TMDB 与 TG 域名…';
@@ -2102,7 +2103,7 @@ async function renderSettings(initialTab) {
       } catch (e) { out.textContent = e.message; }
       btn.disabled = false;
     });
-    document.getElementById('proxy-self-test').addEventListener('click', async (ev) => {
+    document.getElementById('proxy-self-test')?.addEventListener('click', async (ev) => {
       const btn = ev.currentTarget; btn.disabled = true;
       const out = document.getElementById('proxy-self-test-result');
       out.textContent = '正在单独测试代理（端口 + 分阶段握手 + TLS/HTTP，TMDB 与 t.me 分别测，最长约 1 分钟）…';
@@ -2119,7 +2120,7 @@ async function renderSettings(initialTab) {
       document.querySelectorAll('.stab-panel').forEach(p => p.classList.toggle('hidden', p.dataset.panel !== initialTab));
     }
     const checkBtn = document.getElementById('code-check');
-    checkBtn.addEventListener('click', async () => {
+    checkBtn?.addEventListener('click', async () => {
       checkBtn.disabled = true; checkBtn.textContent = '检查中…';
       try {
         await api('/api/settings', postJson({ updateSource: val('set-update-source') }));
@@ -2141,6 +2142,7 @@ async function renderSettings(initialTab) {
     const updateText = document.getElementById('code-update-text');
     let updatePolling = false;
     function showUpdateProgress(st) {
+      if (!updateProgress || !updateBar || !updateText) return;
       updateProgress.classList.remove('hidden');
       const pct = Math.max(0, Math.min(100, Number(st && st.percent) || 0));
       updateBar.style.width = pct + '%';
@@ -2201,7 +2203,7 @@ async function renderSettings(initialTab) {
         updateBtn.disabled = false;
       } finally { updatePolling = false; }
     }
-    updateBtn.addEventListener('click', async () => {
+    updateBtn?.addEventListener('click', async () => {
       // 点击立即反馈，不等接口返回
       updateBtn.disabled = true;
       showUpdateProgress({ state: 'running', percent: 5, message: '正在检查更新…' });
@@ -2221,16 +2223,16 @@ async function renderSettings(initialTab) {
     api('/api/update/status').then(st => {
       if (st.state === 'running') { updateBtn.disabled = true; showUpdateProgress(st); pollUpdateStatus(); }
     }).catch(() => {});
-    document.getElementById('set-reset').addEventListener('click', async () => {
+    document.getElementById('set-reset')?.addEventListener('click', async () => {
       if (!confirm('恢复默认设置？凭据、115 账号、管理员密码和目录编号会保留，其余设置重置。')) return;
       await api('/api/settings/reset', { method: 'POST' });
       toast('已恢复默认'); renderSettings();
     });
-    document.getElementById('playkey-reveal').addEventListener('click', async () => {
+    document.getElementById('playkey-reveal')?.addEventListener('click', async () => {
       const r = await api('/api/settings/playkey/reveal', { method: 'POST' });
       document.getElementById('playkey-value').textContent = r.playKey;
     });
-    document.getElementById('strm-rewrite').addEventListener('click', async (ev) => {
+    document.getElementById('strm-rewrite')?.addEventListener('click', async (ev) => {
       const btn = ev.currentTarget;
       btn.disabled = true; btn.textContent = '重写中…';
       try {
@@ -2241,7 +2243,7 @@ async function renderSettings(initialTab) {
       } catch (e) { toast(e.message); }
       btn.disabled = false; btn.textContent = '重写全部 STRM 地址';
     });
-    document.getElementById('playkey-rotate').addEventListener('click', async () => {
+    document.getElementById('playkey-rotate')?.addEventListener('click', async () => {
       if (!confirm('轮换播放密钥？新生成的 STRM 将使用新密钥。')) return;
       const r = await api('/api/settings/playkey/rotate', { method: 'POST' });
       document.getElementById('playkey-value').textContent = r.playKey;
@@ -2280,7 +2282,7 @@ async function renderSettings(initialTab) {
       });
     }));
 
-    document.getElementById('qr-start').addEventListener('click', async () => {
+    document.getElementById('qr-start')?.addEventListener('click', async () => {
       const area = document.getElementById('qr-area');
       const appId = document.getElementById('qr-app').value;
       area.innerHTML = '<div class="qr-placeholder">' + loading('正在向 115 申请二维码…') + '</div>';
@@ -2325,7 +2327,7 @@ async function refreshAuth() {
   document.getElementById('auth-btn').textContent = authed ? '退出登录' : '登录';
   document.querySelectorAll('.backend-nav').forEach(el => el.classList.toggle('hidden', !authed));
 }
-document.getElementById('auth-btn').addEventListener('click', async () => {
+document.getElementById('auth-btn')?.addEventListener('click', async () => {
   if (authed) {
     await api('/api/logout', { method: 'POST' });
     await refreshAuth(); toast('已退出');
@@ -2333,7 +2335,7 @@ document.getElementById('auth-btn').addEventListener('click', async () => {
     route();
   } else openLogin();
 });
-document.getElementById('login-cancel').addEventListener('click', closeLogin);
+document.getElementById('login-cancel')?.addEventListener('click', closeLogin);
 async function doLogin() {
   const pw = document.getElementById('login-password').value;
   try {
@@ -2341,8 +2343,8 @@ async function doLogin() {
     closeLogin(); await refreshAuth(); toast('登录成功'); route();
   } catch (e) { document.getElementById('login-error').textContent = e.message; }
 }
-document.getElementById('login-submit').addEventListener('click', doLogin);
-document.getElementById('login-password').addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); });
+document.getElementById('login-submit')?.addEventListener('click', doLogin);
+document.getElementById('login-password')?.addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); });
 
 function applySiteName() {
   document.title = siteName;
@@ -2375,7 +2377,7 @@ function route() {
     openLogin();
     return;
   }
-  const page = ['find', 'resources', 'search', 'title'].includes(parts[0]) ? 'find' : parts[0];
+  const page = ['find', 'resources', 'search', 'title'].includes(parts[0]) ? 'find' : (parts[0] === 'settings' && parts[1] === 'update' ? 'update' : parts[0]);
   document.body.classList.toggle('admin-mode', true);
   document.body.classList.toggle('on-home', page === 'find' && ['find', 'resources', ''].includes(parts[0]));
   document.querySelectorAll('#admin-side [data-side]').forEach(a =>
