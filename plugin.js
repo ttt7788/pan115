@@ -1,0 +1,435 @@
+'use strict';
+/**
+ * 插件系统：plugins/ 目录下每个插件一个文件夹（plugin.json + 入口 JS）。
+ * - 插件文件存数据目录（PAN115_DATA_DIR/plugins），一键更新/飞牛升级不覆盖用户插件；
+ *   随包示例插件在代码目录 plugins/example，首次启动种子复制到数据目录，默认禁用。
+ * - 启用状态与插件独立配置存数据库 plugins 表。
+ * - 加载/运行失败隔离：单个插件出错只记日志，不拖垮主程序。
+ * - 开发接口见 PLUGIN.md（apiVersion 1）。
+ */
+const fs = require('fs');
+const path = require('path');
+const zlib = require('zlib');
+const logger = require('./logger');
+const db = require('./db');
+const paths = require('./paths');
+
+const API_VERSION = 1;
+const PLUGINS_DIR = path.join(paths.DATA_ROOT, 'plugins');
+const BUNDLED_DIR = path.join(__dirname, 'plugins');
+const MAX_ZIP_BYTES = 10 * 1024 * 1024;        // 安装包上限 10MB
+const MAX_UNZIP_BYTES = 32 * 1024 * 1024;      // 解压后上限
+const MAX_FILES = 500;
+const SOURCE_TIMEOUT_MS = 30000;
+const LOAD_TIMEOUT_MS = 30000;
+const KNOWN_PERMISSIONS = ['resource', 'network', 'config'];
+const ID_RE = /^[a-z0-9][a-z0-9_-]{1,63}$/;
+
+/** 已加载插件运行时：id -> { manifest, dir, resourceSources:[], deactivate } */
+const loaded = new Map();
+/** 扫描结果缓存（含未启用/加载失败）：id -> info */
+let scanned = new Map();
+
+function ensureDirs() {
+  fs.mkdirSync(PLUGINS_DIR, { recursive: true });
+  // 种子示例插件：数据目录没有才复制（不覆盖用户改动）
+  try {
+    const src = path.join(BUNDLED_DIR, 'example');
+    const dst = path.join(PLUGINS_DIR, 'example');
+    if (PLUGINS_DIR !== BUNDLED_DIR && fs.existsSync(src) && !fs.existsSync(dst)) {
+      fs.cpSync(src, dst, { recursive: true });
+      logger.info('plugin', '示例插件已复制到插件目录（默认禁用）');
+    }
+  } catch (e) { logger.warn('plugin', '示例插件复制失败：' + e.message); }
+}
+
+/** 校验 plugin.json，返回规范化 manifest 或抛错 */
+function validateManifest(raw, dirName) {
+  if (!raw || typeof raw !== 'object') throw new Error('plugin.json 格式不对');
+  const id = String(raw.id || dirName || '').trim();
+  if (!ID_RE.test(id)) throw new Error('插件 id 不合法（小写字母/数字/-/_，2-64 位）：' + id);
+  if (dirName && id !== dirName) throw new Error('插件 id（' + id + '）与文件夹名（' + dirName + '）不一致');
+  const apiVersion = Number(raw.apiVersion || 1);
+  if (apiVersion !== API_VERSION) throw new Error('插件接口版本不兼容：需要 apiVersion ' + API_VERSION + '，插件声明 ' + raw.apiVersion);
+  const permissions = Array.isArray(raw.permissions) ? raw.permissions.map(String) : [];
+  const bad = permissions.filter(p => !KNOWN_PERMISSIONS.includes(p));
+  if (bad.length) throw new Error('未知权限声明：' + bad.join('、') + '（可用：' + KNOWN_PERMISSIONS.join('/') + '）');
+  const entry = String(raw.entry || 'index.js');
+  if (entry.includes('..') || path.isAbsolute(entry) || !/\.js$/i.test(entry)) throw new Error('入口文件不合法：' + entry);
+  const configSchema = Array.isArray(raw.config) ? raw.config.filter(f => f && typeof f.key === 'string' && ID_RE.test(f.key) || (f && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(f.key || '')))
+    .map(f => ({
+      key: String(f.key), label: String(f.label || f.key),
+      type: ['text', 'password', 'number', 'boolean', 'select'].includes(f.type) ? f.type : 'text',
+      default: f.default === undefined ? '' : f.default,
+      options: Array.isArray(f.options) ? f.options.map(String).slice(0, 50) : [],
+      help: String(f.help || '')
+    })) : [];
+  return {
+    id,
+    name: String(raw.name || id).slice(0, 80),
+    version: String(raw.version || '0.0.0').slice(0, 32),
+    author: String(raw.author || '').slice(0, 80),
+    description: String(raw.description || '').slice(0, 500),
+    homepage: /^https:\/\//.test(raw.homepage || '') ? String(raw.homepage) : '',
+    entry, apiVersion, permissions, config: configSchema
+  };
+}
+
+function readManifest(dir, dirName) {
+  const file = path.join(dir, 'plugin.json');
+  if (!fs.existsSync(file)) throw new Error('缺少 plugin.json');
+  let raw;
+  try { raw = JSON.parse(fs.readFileSync(file, 'utf8')); }
+  catch (e) { throw new Error('plugin.json 解析失败：' + e.message); }
+  const manifest = validateManifest(raw, dirName);
+  if (!fs.existsSync(path.join(dir, manifest.entry))) throw new Error('入口文件不存在：' + manifest.entry);
+  return manifest;
+}
+
+/** 扫描插件目录（不加载），返回列表信息 */
+function scan() {
+  ensureDirs();
+  const out = new Map();
+  let names = [];
+  try { names = fs.readdirSync(PLUGINS_DIR); } catch { names = []; }
+  for (const name of names.sort()) {
+    const dir = path.join(PLUGINS_DIR, name);
+    try { if (!fs.statSync(dir).isDirectory()) continue; } catch { continue; }
+    const state = db.getPluginState(name);
+    const info = {
+      id: name, dir, enabled: !!(state && state.enabled),
+      config: (state && state.config) || {},
+      manifest: null, error: '', loaded: loaded.has(name)
+    };
+    try { info.manifest = readManifest(dir, name); }
+    catch (e) { info.error = e.message; }
+    out.set(name, info);
+  }
+  scanned = out;
+  return out;
+}
+
+function publicInfo(info) {
+  const m = info.manifest || {};
+  // 配置回显：password 类型脱敏
+  const config = {};
+  for (const f of m.config || []) {
+    const v = info.config[f.key] === undefined ? f.default : info.config[f.key];
+    config[f.key] = f.type === 'password' && v ? '••••••' : v;
+  }
+  return {
+    id: info.id, name: m.name || info.id, version: m.version || '', author: m.author || '',
+    description: m.description || '', homepage: m.homepage || '', apiVersion: m.apiVersion || API_VERSION,
+    permissions: m.permissions || [], configSchema: m.config || [], config,
+    enabled: info.enabled, loaded: loaded.has(info.id), error: info.error || '',
+    builtin: info.id === 'example'
+  };
+}
+
+function list() {
+  return [...scan().values()].map(publicInfo);
+}
+
+function withTimeout(promise, ms, label) {
+  let timer;
+  return Promise.race([
+    Promise.resolve(promise),
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(label + '超时（' + Math.round(ms / 1000) + ' 秒）')), ms); })
+  ]).finally(() => clearTimeout(timer));
+}
+
+function requirePermission(manifest, perm, what) {
+  if (!manifest.permissions.includes(perm)) {
+    throw new Error('插件「' + manifest.name + '」未声明 ' + perm + ' 权限，不能' + what + '（在 plugin.json permissions 里加上）');
+  }
+}
+
+/** 给插件的 context API（见 PLUGIN.md） */
+function makeContext(info, runtime) {
+  const m = info.manifest;
+  const tag = '插件「' + m.name + '」';
+  return {
+    apiVersion: API_VERSION,
+    plugin: { id: m.id, name: m.name, version: m.version, dir: info.dir },
+    log: {
+      info: (msg, detail) => logger.info('plugin', tag + ' ' + String(msg), detail),
+      warn: (msg, detail) => logger.warn('plugin', tag + ' ' + String(msg), detail),
+      error: (msg, detail) => logger.error('plugin', tag + ' ' + String(msg), detail instanceof Error ? detail : undefined)
+    },
+    config: {
+      get(key) {
+        requirePermission(m, 'config', '读配置');
+        const state = db.getPluginState(m.id);
+        const saved = (state && state.config) || {};
+        if (key === undefined) {
+          const out = {};
+          for (const f of m.config) out[f.key] = saved[f.key] === undefined ? f.default : saved[f.key];
+          return out;
+        }
+        if (saved[key] !== undefined) return saved[key];
+        const field = m.config.find(f => f.key === key);
+        return field ? field.default : undefined;
+      },
+      set(key, value) {
+        requirePermission(m, 'config', '写配置');
+        const state = db.getPluginState(m.id) || { enabled: true, config: {} };
+        const config = { ...(state.config || {}), [key]: value };
+        db.setPluginState(m.id, { enabled: state.enabled, config });
+        info.config = config;
+      }
+    },
+    /** 注册资源搜索源：fn({title, year, mediaType, tmdbId, season, episode, keyword}) -> [{url, name, sizeText, receiveCode}]（115 链接或磁力） */
+    registerResourceSource(name, fn) {
+      requirePermission(m, 'resource', '注册资源搜索源');
+      if (typeof fn !== 'function') throw new Error('资源搜索源必须是函数');
+      runtime.resourceSources.push({ pluginId: m.id, name: String(name || m.name), fn });
+    },
+    /** 网络请求（走统一代理设置） */
+    fetch(url, opts) {
+      requirePermission(m, 'network', '发起网络请求');
+      if (!/^https?:\/\//i.test(String(url || ''))) throw new Error('只允许 http/https 地址');
+      return require('./proxy-fetch').proxyFetch(url, opts || {});
+    }
+  };
+}
+
+async function loadOne(info) {
+  const m = info.manifest;
+  const runtime = { resourceSources: [], deactivate: null };
+  const entryAbs = path.join(info.dir, m.entry);
+  // 重新启用/更新后要拿到新代码：清 require 缓存（只清插件目录内文件）
+  for (const key of Object.keys(require.cache)) {
+    if (key.startsWith(info.dir + path.sep)) delete require.cache[key];
+  }
+  const mod = require(entryAbs);
+  const activate = typeof mod === 'function' ? mod : (mod && mod.activate);
+  if (typeof activate !== 'function') throw new Error('入口没有导出 activate(ctx) 函数');
+  runtime.deactivate = mod && typeof mod.deactivate === 'function' ? mod.deactivate : null;
+  await withTimeout(activate(makeContext(info, runtime)), LOAD_TIMEOUT_MS, '插件「' + m.name + '」启动');
+  loaded.set(m.id, runtime);
+  const caps = runtime.resourceSources.length ? '资源搜索源×' + runtime.resourceSources.length : '';
+  logger.info('plugin', '插件已加载：「' + m.name + '」v' + m.version + (caps ? '（' + caps + '）' : ''));
+}
+
+async function unloadOne(id) {
+  const runtime = loaded.get(id);
+  if (!runtime) return;
+  loaded.delete(id);
+  if (runtime.deactivate) {
+    try { await withTimeout(runtime.deactivate(), 10000, '插件停用'); }
+    catch (e) { logger.warn('plugin', '插件「' + id + '」停用回调失败：' + e.message); }
+  }
+  logger.info('plugin', '插件已停用：' + id);
+}
+
+/** 启动时加载全部已启用插件（逐个隔离，失败只记日志） */
+async function init() {
+  const all = scan();
+  let ok = 0;
+  for (const info of all.values()) {
+    if (!info.enabled) continue;
+    if (info.error) { logger.error('plugin', '插件「' + info.id + '」无法加载：' + info.error); continue; }
+    try { await loadOne(info); ok++; }
+    catch (e) { info.error = e.message; logger.error('plugin', '插件「' + info.id + '」加载失败（已隔离，不影响主程序）：' + e.message, e); }
+  }
+  if (all.size) logger.info('plugin', '插件中心：已安装 ' + all.size + ' 个，已启用并加载 ' + ok + ' 个');
+  return ok;
+}
+
+async function setEnabled(id, enabled) {
+  const all = scan();
+  const info = all.get(id);
+  if (!info) throw new Error('插件不存在：' + id);
+  if (enabled && info.error) throw new Error('插件无法启用：' + info.error);
+  const state = db.getPluginState(id) || { config: {} };
+  db.setPluginState(id, { enabled: !!enabled, config: state.config || {} });
+  info.enabled = !!enabled;
+  if (enabled) {
+    await unloadOne(id);
+    try { await loadOne(info); info.error = ''; }
+    catch (e) {
+      info.error = e.message;
+      db.setPluginState(id, { enabled: false, config: state.config || {} });
+      logger.error('plugin', '插件「' + id + '」启用失败（已隔离）：' + e.message, e);
+      throw new Error('插件启用失败：' + e.message);
+    }
+  } else {
+    await unloadOne(id);
+  }
+  return publicInfo(scan().get(id));
+}
+
+async function saveConfig(id, patch) {
+  const info = scan().get(id);
+  if (!info || !info.manifest) throw new Error('插件不存在或 plugin.json 有误：' + id);
+  const state = db.getPluginState(id) || { enabled: false, config: {} };
+  const config = { ...(state.config || {}) };
+  for (const f of info.manifest.config) {
+    if (!(f.key in (patch || {}))) continue;
+    let v = patch[f.key];
+    if (f.type === 'password' && (v === '••••••' || v === '')) continue; // 脱敏/留空 = 不修改
+    if (f.type === 'number') v = Number(v);
+    if (f.type === 'boolean') v = !!v;
+    if (f.type === 'select' && f.options.length && !f.options.includes(String(v))) throw new Error('配置「' + f.label + '」取值不在选项内');
+    config[f.key] = v;
+  }
+  db.setPluginState(id, { enabled: !!state.enabled, config });
+  logger.info('plugin', '插件配置已保存：「' + info.manifest.name + '」');
+  return publicInfo(scan().get(id));
+}
+
+async function uninstall(id) {
+  if (!ID_RE.test(id)) throw new Error('插件 id 不合法');
+  const info = scan().get(id);
+  if (!info) throw new Error('插件不存在：' + id);
+  await unloadOne(id);
+  fs.rmSync(info.dir, { recursive: true, force: true });
+  db.deletePluginState(id);
+  logger.info('plugin', '插件已卸载：「' + (info.manifest ? info.manifest.name : id) + '」');
+  return { ok: true };
+}
+
+/* ---------------- zip 安装 ---------------- */
+
+/** 解 zip（零依赖）：校验路径穿越/文件数/体积，返回 [{name, data}] */
+function unzipPlugin(buf) {
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 22 - 65536); i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('不是有效的 zip 压缩包');
+  const count = buf.readUInt16LE(eocd + 10);
+  if (count > MAX_FILES) throw new Error('zip 内文件过多（' + count + '），已拒绝');
+  let off = buf.readUInt32LE(eocd + 16);
+  const entries = [];
+  let total = 0;
+  for (let n = 0; n < count; n++) {
+    if (off + 46 > buf.length || buf.readUInt32LE(off) !== 0x02014b50) throw new Error('zip 目录损坏');
+    const method = buf.readUInt16LE(off + 10);
+    const compSize = buf.readUInt32LE(off + 20);
+    const rawSize = buf.readUInt32LE(off + 24);
+    const nameLen = buf.readUInt16LE(off + 28);
+    const extraLen = buf.readUInt16LE(off + 30);
+    const commentLen = buf.readUInt16LE(off + 32);
+    const localOff = buf.readUInt32LE(off + 42);
+    const name = buf.slice(off + 46, off + 46 + nameLen).toString('utf8').replace(/\\/g, '/');
+    off += 46 + nameLen + extraLen + commentLen;
+    if (!name || name.endsWith('/')) continue;
+    // 路径穿越校验：绝对路径、盘符、.. 一律拒绝（不静默跳过，整包拒绝）
+    if (name.startsWith('/') || /^[A-Za-z]:/.test(name) || name.split('/').includes('..')) {
+      throw new Error('zip 内含不安全路径：' + name);
+    }
+    total += rawSize;
+    if (total > MAX_UNZIP_BYTES) throw new Error('zip 解压后体积过大，已拒绝');
+    entries.push({ name, method, compSize, rawSize, localOff });
+  }
+  return entries.map(e => {
+    const nameLen = buf.readUInt16LE(e.localOff + 26);
+    const extraLen = buf.readUInt16LE(e.localOff + 28);
+    const start = e.localOff + 30 + nameLen + extraLen;
+    const comp = buf.slice(start, start + e.compSize);
+    let data;
+    if (e.method === 0) data = Buffer.from(comp);
+    else if (e.method === 8) data = zlib.inflateRawSync(comp, { maxOutputLength: MAX_UNZIP_BYTES });
+    else throw new Error('zip 压缩方式不支持（method=' + e.method + '）：' + e.name);
+    if (data.length !== e.rawSize && e.rawSize) { /* 以实际解压为准，体积已在上面限长 */ }
+    return { name: e.name, data };
+  });
+}
+
+/**
+ * 从 zip Buffer 安装插件。zip 结构：根目录 plugin.json，或单层文件夹内 plugin.json。
+ * 同 id 已存在 = 升级覆盖（保留启用状态与配置，覆盖前先停用）。
+ */
+async function installFromZip(buf) {
+  if (!Buffer.isBuffer(buf) || !buf.length) throw new Error('安装包为空');
+  if (buf.length > MAX_ZIP_BYTES) throw new Error('安装包过大（上限 ' + Math.round(MAX_ZIP_BYTES / 1024 / 1024) + 'MB）');
+  ensureDirs();
+  let files = unzipPlugin(buf);
+  // 去掉公共单层目录前缀（如 my-plugin/plugin.json）
+  const manifestFile = files.find(f => f.name === 'plugin.json')
+    || files.find(f => /^[^/]+\/plugin\.json$/.test(f.name));
+  if (!manifestFile) throw new Error('zip 里没有 plugin.json，不是插件包');
+  const prefix = manifestFile.name.slice(0, -'plugin.json'.length);
+  if (prefix) files = files.filter(f => f.name.startsWith(prefix)).map(f => ({ ...f, name: f.name.slice(prefix.length) }));
+  files = files.filter(f => f.name && !f.name.startsWith('__MACOSX/'));
+  let raw;
+  try { raw = JSON.parse(files.find(f => f.name === 'plugin.json').data.toString('utf8')); }
+  catch (e) { throw new Error('plugin.json 解析失败：' + e.message); }
+  const manifest = validateManifest(raw, null);
+  if (!files.some(f => f.name === manifest.entry)) throw new Error('zip 里缺少入口文件：' + manifest.entry);
+  const dest = path.join(PLUGINS_DIR, manifest.id);
+  const existed = fs.existsSync(dest);
+  await unloadOne(manifest.id);
+  // 先写临时目录校验，再整体替换，避免半成品
+  const tmp = path.join(PLUGINS_DIR, '.install-' + manifest.id + '-' + process.pid);
+  fs.rmSync(tmp, { recursive: true, force: true });
+  try {
+    for (const f of files) {
+      const abs = path.join(tmp, f.name);
+      if (!(abs === tmp || abs.startsWith(tmp + path.sep))) throw new Error('不安全路径：' + f.name);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, f.data);
+    }
+    readManifest(tmp, manifest.id); // 落盘后再校验一遍
+    fs.rmSync(dest, { recursive: true, force: true });
+    fs.renameSync(tmp, dest);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+  const state = db.getPluginState(manifest.id);
+  if (!state) db.setPluginState(manifest.id, { enabled: false, config: {} });
+  logger.info('plugin', '插件已' + (existed ? '升级' : '安装') + '：「' + manifest.name + '」v' + manifest.version + '（' + (state && state.enabled ? '保持启用' : '默认禁用，去插件中心启用') + '）');
+  // 升级前是启用状态的，重新加载新代码；加载失败隔离并关掉启用
+  if (state && state.enabled) {
+    try { await loadOne(scan().get(manifest.id)); }
+    catch (e) {
+      db.setPluginState(manifest.id, { enabled: false, config: state.config || {} });
+      logger.error('plugin', '插件「' + manifest.id + '」升级后加载失败，已禁用：' + e.message, e);
+    }
+  }
+  return publicInfo(scan().get(manifest.id));
+}
+
+/** 从 https URL 安装（限大小、限重定向由 proxyFetch 处理） */
+async function installFromUrl(url) {
+  const u = String(url || '').trim();
+  if (!/^https:\/\//i.test(u)) throw new Error('只允许 https 地址安装插件');
+  const { proxyFetch } = require('./proxy-fetch');
+  const resp = await proxyFetch(u, { signal: AbortSignal.timeout(60000) });
+  if (!resp.ok) throw new Error('下载插件包失败 HTTP ' + resp.status);
+  const len = Number(resp.headers.get('content-length') || 0);
+  if (len > MAX_ZIP_BYTES) throw new Error('安装包过大（上限 ' + Math.round(MAX_ZIP_BYTES / 1024 / 1024) + 'MB）');
+  const buf = Buffer.from(await resp.arrayBuffer());
+  return installFromZip(buf);
+}
+
+/* ---------------- 运行时接入 ---------------- */
+
+/** 全部已启用插件的资源搜索源并发搜索，失败隔离，返回原始条目 [{url,name,sizeText,receiveCode,source}] */
+async function searchPluginResources(query) {
+  const sources = [...loaded.values()].flatMap(r => r.resourceSources);
+  if (!sources.length) return [];
+  const settled = await Promise.allSettled(sources.map(async s => {
+    const found = await withTimeout(s.fn(query), SOURCE_TIMEOUT_MS, '插件资源源「' + s.name + '」');
+    return (Array.isArray(found) ? found : []).slice(0, 100).map(x => ({ ...x, source: '插件·' + s.name }));
+  }));
+  const out = [];
+  settled.forEach((r, i) => {
+    if (r.status === 'fulfilled') {
+      out.push(...r.value);
+      logger.info('plugin', '插件「' + sources[i].name + '」搜索《' + query.title + '》找到 ' + r.value.length + ' 条');
+    } else {
+      logger.warn('plugin', '插件「' + sources[i].name + '」搜索《' + query.title + '》失败（不影响其他来源）：' + (r.reason && r.reason.message || r.reason));
+    }
+  });
+  return out;
+}
+
+module.exports = {
+  API_VERSION, PLUGINS_DIR, KNOWN_PERMISSIONS,
+  init, list, setEnabled, saveConfig, uninstall,
+  installFromZip, installFromUrl,
+  searchPluginResources,
+  validateManifest, unzipPlugin, _loaded: loaded, _unloadOne: unloadOne, _scan: scan
+};
