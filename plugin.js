@@ -2,7 +2,7 @@
 /**
  * 插件系统：plugins/ 目录下每个插件一个文件夹（plugin.json + 入口 JS）。
  * - 插件文件存数据目录（PAN115_DATA_DIR/plugins），一键更新/飞牛升级不覆盖用户插件；
- *   随包示例插件在代码目录 plugins/example，首次启动种子复制到数据目录，默认禁用。
+ *   在线插件从 GitHub 索引（plugins-index.json）下载 zip 安装。
  * - 启用状态与插件独立配置存数据库 plugins 表。
  * - 加载/运行失败隔离：单个插件出错只记日志，不拖垮主程序。
  * - 开发接口见 PLUGIN.md（apiVersion 1）。
@@ -16,7 +16,6 @@ const paths = require('./paths');
 
 const API_VERSION = 1;
 const PLUGINS_DIR = path.join(paths.DATA_ROOT, 'plugins');
-const BUNDLED_DIR = path.join(__dirname, 'plugins');
 const MAX_ZIP_BYTES = 10 * 1024 * 1024;        // 安装包上限 10MB
 const MAX_UNZIP_BYTES = 32 * 1024 * 1024;      // 解压后上限
 const MAX_FILES = 500;
@@ -32,15 +31,15 @@ let scanned = new Map();
 
 function ensureDirs() {
   fs.mkdirSync(PLUGINS_DIR, { recursive: true });
-  // 种子示例插件：数据目录没有才复制（不覆盖用户改动）
+  // 旧版随包示例插件已下线：已安装的自动移除（文件+状态），插件中心不再展示
   try {
-    const src = path.join(BUNDLED_DIR, 'example');
     const dst = path.join(PLUGINS_DIR, 'example');
-    if (PLUGINS_DIR !== BUNDLED_DIR && fs.existsSync(src) && !fs.existsSync(dst)) {
-      fs.cpSync(src, dst, { recursive: true });
-      logger.info('plugin', '示例插件已复制到插件目录（默认禁用）');
+    if (fs.existsSync(dst)) {
+      fs.rmSync(dst, { recursive: true, force: true });
+      db.deletePluginState('example');
+      logger.info('plugin', '旧版示例插件已自动移除');
     }
-  } catch (e) { logger.warn('plugin', '示例插件复制失败：' + e.message); }
+  } catch (e) { logger.warn('plugin', '示例插件移除失败：' + e.message); }
 }
 
 /** 校验 plugin.json，返回规范化 manifest 或抛错 */
@@ -122,7 +121,6 @@ function publicInfo(info) {
     description: m.description || '', homepage: m.homepage || '', apiVersion: m.apiVersion || API_VERSION,
     permissions: m.permissions || [], configSchema: m.config || [], config,
     enabled: info.enabled, loaded: loaded.has(info.id), error: info.error || '',
-    builtin: info.id === 'example'
   };
 }
 
@@ -392,11 +390,11 @@ async function installFromZip(buf) {
 }
 
 /** 从 https URL 安装（限大小、限重定向由 proxyFetch 处理） */
-async function installFromUrl(url) {
+async function installFromUrl(url, fetchImpl) {
   const u = String(url || '').trim();
   if (!/^https:\/\//i.test(u)) throw new Error('只允许 https 地址安装插件');
-  const { proxyFetch } = require('./proxy-fetch');
-  const resp = await proxyFetch(u, { signal: AbortSignal.timeout(60000) });
+  const doFetch = fetchImpl || require('./proxy-fetch').proxyFetch;
+  const resp = await doFetch(u, { signal: AbortSignal.timeout(60000) });
   if (!resp.ok) throw new Error('下载插件包失败 HTTP ' + resp.status);
   const len = Number(resp.headers.get('content-length') || 0);
   if (len > MAX_ZIP_BYTES) throw new Error('安装包过大（上限 ' + Math.round(MAX_ZIP_BYTES / 1024 / 1024) + 'MB）');
@@ -426,10 +424,75 @@ async function searchPluginResources(query) {
   return out;
 }
 
+/* ---------------- 在线插件（GitHub 索引） ---------------- */
+
+const ONLINE_INDEX_URL = 'https://raw.githubusercontent.com/ttt7788/pan115/main/plugins-index.json';
+const ONLINE_DOWNLOAD_PREFIX = 'https://raw.githubusercontent.com/ttt7788/pan115/main/';
+
+/** 版本比较：a>b 返回 1，a<b 返回 -1，相等 0（按点分段数字比较，非数字段按字符串） */
+function compareVersion(a, b) {
+  const pa = String(a || '0').split('.'), pb = String(b || '0').split('.');
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const x = pa[i] || '0', y = pb[i] || '0';
+    const nx = Number(x), ny = Number(y);
+    if (Number.isFinite(nx) && Number.isFinite(ny)) { if (nx !== ny) return nx > ny ? 1 : -1; }
+    else if (x !== y) return x > y ? 1 : -1;
+  }
+  return 0;
+}
+
+/** 规范化在线索引条目（只接受本仓库 raw 下载地址，防索引被篡改指向第三方包） */
+function normalizeOnlineEntry(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = String(raw.id || '').trim();
+  if (!ID_RE.test(id)) return null;
+  const downloadUrl = String(raw.downloadUrl || '').trim();
+  if (!downloadUrl.startsWith(ONLINE_DOWNLOAD_PREFIX) || downloadUrl.includes('..')) return null;
+  return {
+    id,
+    name: String(raw.name || id).slice(0, 80),
+    version: String(raw.version || '0.0.0').slice(0, 32),
+    author: String(raw.author || '').slice(0, 80),
+    description: String(raw.description || '').slice(0, 500),
+    downloadUrl
+  };
+}
+
+/** 拉取在线插件索引并标注本机安装状态（未安装/已安装/可升级） */
+async function onlineList(fetchImpl) {
+  const doFetch = fetchImpl || require('./proxy-fetch').proxyFetch;
+  const resp = await doFetch(ONLINE_INDEX_URL, { signal: AbortSignal.timeout(30000) });
+  if (!resp.ok) throw new Error('在线插件索引拉取失败 HTTP ' + resp.status + '（检查统一代理或稍后再试）');
+  const data = await resp.json().catch(() => null);
+  const entries = (data && Array.isArray(data.plugins) ? data.plugins : [])
+    .map(normalizeOnlineEntry).filter(Boolean);
+  const installed = new Map(list().map(p => [p.id, p]));
+  return entries.map(e => {
+    const cur = installed.get(e.id);
+    return {
+      ...e,
+      installed: !!cur,
+      installedVersion: cur ? cur.version : '',
+      enabled: cur ? !!cur.enabled : false,
+      upgradable: !!cur && compareVersion(e.version, cur.version) > 0
+    };
+  });
+}
+
+/** 按 id 从在线索引安装/升级（下载地址以索引为准，不接受前端传任意地址） */
+async function installOnline(id, fetchImpl) {
+  if (!ID_RE.test(String(id || ''))) throw new Error('插件 id 不合法');
+  const entries = await onlineList(fetchImpl);
+  const entry = entries.find(e => e.id === id);
+  if (!entry) throw new Error('在线索引里没有这个插件：' + id);
+  logger.info('plugin', '在线安装插件：「' + entry.name + '」v' + entry.version);
+  return installFromUrl(entry.downloadUrl, fetchImpl);
+}
+
 module.exports = {
   API_VERSION, PLUGINS_DIR, KNOWN_PERMISSIONS,
   init, list, setEnabled, saveConfig, uninstall,
-  installFromZip, installFromUrl,
+  installFromZip, installFromUrl, onlineList, installOnline, compareVersion, normalizeOnlineEntry, ONLINE_INDEX_URL,
   searchPluginResources,
   validateManifest, unzipPlugin, _loaded: loaded, _unloadOne: unloadOne, _scan: scan
 };
