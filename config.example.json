@@ -16,10 +16,6 @@
   "tmdbRegion": "",
   "tmdbImageBase": "https://image.tmdb.org/t/p",
   "tmdbTimeoutSec": 15,
-  "tgChannels": [],
-  "pansouChannels": [
-    "tgsearchers7"
-  ],
   "pansouEnabled": true,
   "pansouApiUrl": "",
   "searchTimeoutSec": 15,
