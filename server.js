@@ -453,22 +453,50 @@ const server = http.createServer(async (req, res) => {
         if (!t) return sendJson(res, 404, { error: '未找到该条目' });
         title = db.upsertTitle(t);
       }
-      const beforeCodes = new Set(db.listResources(id).map(r => r.shareCode));
-      const found = await search.searchResources(title.title, title.year, { mediaType: title.mediaType, tmdbId: title.tmdbId, titleId: title.id });
-      const found115 = Array.isArray(found) ? found : (found.resources || []);
-      const magnets = Array.isArray(found) ? [] : (found.magnets || []);
-      if (found115.length) db.upsertResources(id, found115);
-      const list = db.listResources(id);
-      // 等待资源的订阅：真有新资源补充进来才自动重试流水线
-      const sub = db.getSubscription(id);
-      if (sub && sub.status === 'waiting' && list.some(r => !r.dead && !beforeCodes.has(r.shareCode))) {
-        setImmediate(() => pipeline.processSubscription(id, originOf(req)).catch(e => logger.error('subscription', '新资源自动重试流水线失败（' + id + '）：' + e.message, e)));
+      const ttlHours = Math.min(720, Math.max(1, Number(config.get().resourceCacheHours) || 24));
+      const refresh = u.searchParams.get('refresh') === '1';
+      let cacheRow = db.getResourceSearchCache(id);
+      let list = db.listResources(id);
+      // 存量兼容：本地库已有资源但还没有缓存记录，按已有资源直接显示（时间取最新入库时间）
+      if (!cacheRow && list.length) {
+        const channels = {};
+        for (const r of list) channels[r.source || '其他渠道'] = (channels[r.source || '其他渠道'] || 0) + 1;
+        cacheRow = { searchedAt: Math.max(...list.map(r => r.createdAt || 0)) || Date.now(), channels, magnets: [] };
       }
-      const items = publicResources(list, title);
+      let magnets;
+      let fromCache = false;
+      if (cacheRow && !refresh) {
+        // 搜过就直接显示缓存，不再自动全渠道搜索；过期也先显示，页面提示可重新搜索
+        fromCache = true;
+        magnets = Array.isArray(cacheRow.magnets) ? cacheRow.magnets : [];
+        logger.info('search', '《' + title.title + '》资源走缓存（上次搜索 ' + new Date(cacheRow.searchedAt).toLocaleString('zh-CN', { hour12: false }) + '），未重新搜索');
+      } else {
+        const beforeCodes = new Set(list.map(r => r.shareCode));
+        const found = await search.searchResources(title.title, title.year,
+          { mediaType: title.mediaType, tmdbId: title.tmdbId, titleId: title.id, force: refresh });
+        const found115 = Array.isArray(found) ? found : (found.resources || []);
+        magnets = Array.isArray(found) ? [] : (found.magnets || []);
+        if (found115.length) db.upsertResources(id, found115);
+        list = db.listResources(id);
+        const channels = {};
+        for (const r of found115) channels[r.source || '其他渠道'] = (channels[r.source || '其他渠道'] || 0) + 1;
+        if (magnets.length) channels['磁力'] = magnets.length;
+        cacheRow = db.setResourceSearchCache(id, channels, magnets);
+        // 等待资源的订阅：真有新资源补充进来才自动重试流水线
+        const sub = db.getSubscription(id);
+        if (sub && sub.status === 'waiting' && list.some(r => !r.dead && !beforeCodes.has(r.shareCode))) {
+          setImmediate(() => pipeline.processSubscription(id, originOf(req)).catch(e => logger.error('subscription', '新资源自动重试流水线失败（' + id + '）：' + e.message, e)));
+        }
+      }
+      const items = publicResources(list, title); // 坏链标记实时读库，缓存显示与坏链状态同步
       const groups = resourceGroup.groupResources(items, title, config.get().wash);
-      logger.info('search', '《' + title.title + '》资源识别分组：' + items.length + ' 条 → ' + groups.length + ' 组（'
-        + groups.map(g => g.kind === 'pack' ? '整包' : g.kind === 'episodes' ? g.label : '单条').join('、') + '）');
-      return sendJson(res, 200, { total: items.length, items, groups, magnets });
+      const cache = {
+        searchedAt: cacheRow ? cacheRow.searchedAt : Date.now(),
+        ttlHours, fromCache,
+        expired: !cacheRow || (Date.now() - cacheRow.searchedAt > ttlHours * 3600 * 1000),
+        channels: cacheRow ? (cacheRow.channels || {}) : {}
+      };
+      return sendJson(res, 200, { total: items.length, items, groups, magnets, cache });
     }
 
     /* 以下需要登录 */
