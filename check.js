@@ -28,13 +28,15 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     <a href="https://pan.quark.cn/s/qk999">夸克</a></div></div></div>
   <div class="tgme_widget_message_wrap" data-post="testchan/1"><div data-post="chan/102">
     <div class="tgme_widget_message_text">诛仙 全集 1080p 提取码：ab34 https://115.com/s/swdef456</div></div></div>`;
-  const msgs = search.parseChannelHtml(html);
-  ok('解析 TG 预览页消息', () => assert.strictEqual(msgs.length, 2));
-  const res = msgs.flatMap(m => search.resourcesFromMessage(m, 'TG·test'));
-  ok('提取 115/夸克资源与提取码', () => {
+  const tgPlugin = require('./plugins-src/telegram/index.js');
+  const msgs = tgPlugin._test.parseChannelHtml(html);
+  ok('插件：解析 TG 预览页消息', () => assert.strictEqual(msgs.length, 2));
+  const res = msgs.flatMap(m => tgPlugin._test.resourcesFromMessage(m, true))
+    .map(x => search.pluginResource(x)).filter(Boolean);
+  ok('插件：提取 115 资源与提取码（夸克忽略）', () => {
     const a = res.find(r => r.shareCode === 'swabc123');
     assert.ok(a && a.panType === '115' && a.receiveCode === 'xy12');
-    assert.ok(res.find(r => r.panType === 'quark'));
+    assert.ok(!res.find(r => r.panType === 'quark'));
     const b = res.find(r => r.shareCode === 'swdef456');
     assert.ok(b && b.receiveCode === 'ab34');
   });
@@ -44,7 +46,7 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
   ok('去重且 115 优先排序', () => {
     const list = search.dedupeAndSort([...res, ...res]);
     assert.strictEqual(list[0].panType, '115');
-    assert.strictEqual(list.length, 3);
+    assert.strictEqual(list.length, 2);
   });
   ok('只展示/只存 115 过滤', () => {
     const filtered = search.only115(res);
@@ -69,7 +71,7 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(search.isMagnet(magnet));
     assert.ok(!search.isMagnet('magnet:?xt=urn:btih:xyz'));
     const msg = { text: '测试片 2160p 12GB\n' + magnet, links: [] };
-    const list = search.resourcesFromMessage(msg, 'TG·test');
+    const list = tgPlugin._test.resourcesFromMessage(msg, true).map(x => search.pluginResource(x)).filter(Boolean);
     const m = list.find(r => r.panType === 'magnet');
     assert.ok(m && m.shareCode === hash && m.name.includes('2160p') && m.displayScore != null);
     assert.strictEqual(search.dedupeAndSort([m, m]).length, 1);
@@ -497,7 +499,7 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.strictEqual(config.validatePatch({ network: { proxy: 'env' } }), null);
     assert.strictEqual(config.validatePatch({ siteName: '测试站', wash: { sizeStrategy: 'smaller' } }), null);
   });
-  ok('TG 频道启用开关与旧格式兼容', () => {
+  ok('旧 TG 频道配置格式兼容（迁移解析）', () => {
     const list = config.normalizeChannels(['oldchan', { name: '@newchan', enabled: false }, { name: 'oldchan' }]);
     assert.deepStrictEqual(list, [{ name: 'oldchan', enabled: true }, { name: 'newchan', enabled: false }]);
   });
@@ -1624,27 +1626,30 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
       target.close(); socksSrv.close();
     }
   });
-  await okAsync('TG 频道搜索失败重试 1 次 + 单频道超时 25 秒（mock）', async () => {
-    const searchMod = require('./search');
-    assert.strictEqual(searchMod.TG_CHANNEL_TIMEOUT_MS, 25000);
+  await okAsync('插件：TG 频道搜索失败重试 1 次（mock）', async () => {
+    const tg = require('./plugins-src/telegram/index.js');
     let calls = 0;
-    const html = '<div class="tgme_widget_message_wrap" data-post="testchan/1"><div class="tgme_widget_message_text">测试 https://115.com/s/abc?password=1234</div></div>';
-    const flaky = async () => {
-      calls++;
-      if (calls === 1) throw new Error('连接超时');
-      return { ok: true, status: 200, text: async () => html };
+    const html = '<div class="tgme_widget_message_wrap" data-post="testchan/1"><div class="tgme_widget_message_text">测试 https://115.com/s/abc?password=xy12</div></div>';
+    const ctx = {
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+      fetch: async () => {
+        calls++;
+        if (calls === 1) throw new Error('连接超时');
+        return { ok: true, status: 200, text: async () => html };
+      }
     };
-    const msgs = await searchMod.fetchChannelSearch('testchan', '测试', 1000, flaky);
+    const msgs = await tg._test.fetchChannelSearch(ctx, 'testchan', '测试', 1000);
     assert.strictEqual(calls, 2);
     assert.strictEqual(msgs.length, 1);
     let calls2 = 0;
-    const alwaysFail = async () => { calls2++; throw new Error('连接超时'); };
-    const none = await searchMod.fetchChannelSearch('testchan', '测试', 1000, alwaysFail);
+    ctx.fetch = async () => { calls2++; throw new Error('连接超时'); };
+    const none = await tg._test.fetchChannelSearch(ctx, 'testchan', '测试', 1000);
     assert.strictEqual(calls2, 2);
     assert.deepStrictEqual(none, []);
     const serverSrc = require('fs').readFileSync(require('path').join(__dirname, 'server.js'), 'utf8');
     assert.ok(serverSrc.includes("'https://telegram.org/'") && serverSrc.includes('20000'));
     assert.ok(serverSrc.includes('t.me、telegram.org 设为走代理'));
+    assert.ok(!require('./search').fetchChannelSearch, '主程序不再内置 TG 频道搜索');
   });
 
   await okAsync('一键更新后自动重启决策（mock）', async () => {
@@ -2148,7 +2153,7 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(appJs.includes("location.hash = '#/find'"), '无站内历史时回找片子');
     assert.ok(appJs.includes('pendingScrollRestore') && appJs.includes('scrollPositions'), '返回恢复滚动位置');
     assert.ok(css.includes('.detail-back-row') && css.includes('.detail-back'), '浅色胶囊样式');
-    assert.ok(html.includes('/app.js?v=20270101-1630') && html.includes('/style.css?v=20270101-1630'), '静态版本已更新');
+    assert.ok(html.includes('/app.js?v=20270101-1900') && html.includes('/style.css?v=20270101-1900'), '静态版本已更新');
   });
 
   ok('资源行不显示来源文字（网盘/分组/磁力）', () => {
@@ -2288,6 +2293,10 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
       const onlineIndex = JSON.parse(fsMod.readFileSync(pathMod.join(__dirname, 'plugins-index.json'), 'utf8'));
       assert.ok(onlineIndex.plugins.some(x => x.id === 'gying' && x.downloadUrl.endsWith('plugins-dist/gying.zip')), '在线索引含 Gying');
       assert.ok(fsMod.existsSync(pathMod.join(__dirname, 'plugins-dist/gying.zip')), 'Gying 在线安装包存在');
+      assert.ok(onlineIndex.plugins.some(x => x.id === 'telegram' && x.downloadUrl.endsWith('plugins-dist/telegram.zip')), '在线索引含 TG 频道搜索');
+      assert.ok(fsMod.existsSync(pathMod.join(__dirname, 'plugins-dist/telegram.zip')), 'TG 插件在线安装包存在');
+      assert.ok(!appJs.includes('chan-add') && !appJs.includes('set-pansou-ch'), '设置中心已去掉 TG/盘搜频道配置区');
+      assert.ok(appJs.includes("f.type === 'textarea'"), '插件配置支持多行文本（频道列表）');
     });
     await okAsync('插件：Gying 插件加载与 mock 搜索解析（115/磁力/提取码）', async () => {
       const gyingDir = pathMod.join(__dirname, 'plugins-src/gying');
@@ -2387,8 +2396,57 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
       assert.ok(logs.some(m => m.includes('详情 1 条') && m.includes('115 2 条')), '详情链接阶段日志');
       assert.deepStrictEqual(gying._test.keywordsFor('饥饿游戏：收获日出'), ['饥饿游戏：收获日出', '饥饿游戏', '饥饿游戏收获日出']);
     });
+    await okAsync('插件：TG 频道搜索加载与 mock 搜索（频道解析/115/磁力/相关性过滤）', async () => {
+      const tgDir = pathMod.join(__dirname, 'plugins-src/telegram');
+      const manifest = JSON.parse(fsMod.readFileSync(pathMod.join(tgDir, 'plugin.json'), 'utf8'));
+      assert.strictEqual(manifest.id, 'telegram');
+      assert.ok(manifest.config.some(c => c.key === 'channels' && c.type === 'textarea'), '频道列表多行配置');
+      const tg = require(pathMod.join(tgDir, 'index.js'));
+      assert.deepStrictEqual(
+        tg._test.parseChannels('QukanMovie\n@Lsp115\nhttps://t.me/s/tgsearchers7\nt.me/abc_chan, QukanMovie\n!!bad'),
+        ['QukanMovie', 'Lsp115', 'tgsearchers7', 'abc_chan'], '频道名/@/链接解析去重');
+      let sourceFn = null;
+      const cfg = { channels: 'testchan', includeMagnet: true, timeoutSec: 12 };
+      const html = '<div class="tgme_widget_message_wrap" data-post="testchan/1"><div class="tgme_widget_message_text">自检片 2026 2160p 18GB 提取码：ab34 https://115.com/s/swtg1234</div></div>'
+        + '<div class="tgme_widget_message_wrap" data-post="testchan/2"><div class="tgme_widget_message_text">别的片 1080p https://115.com/s/swother1</div></div>';
+      const ctx = {
+        registerResourceSource: (name, fn) => { sourceFn = fn; },
+        config: { get: k => cfg[k], set: () => {} },
+        log: { info: () => {}, warn: () => {}, error: () => {} },
+        fetch: async (url) => {
+          assert.ok(String(url).startsWith('https://t.me/s/testchan?q='), '走公开频道预览页');
+          return { ok: true, status: 200, text: async () => html };
+        }
+      };
+      tg.activate(ctx);
+      const out = await sourceFn({ title: '自检片', keyword: '自检片', year: 2026, mediaType: 'movie' });
+      assert.strictEqual(out.length, 1, '只留片名相关消息');
+      assert.ok(out[0].url.includes('115.com/s/swtg1234') && out[0].receiveCode === 'ab34' && out[0].sizeText === '18GB');
+    });
+    await okAsync('插件：TG 首次安装自动迁移旧频道配置并启用', async () => {
+      const savedTg = config.get().tgChannels;
+      const savedPansouCh = config.get().pansouChannels;
+      const savedPansouOn = config.get().pansouEnabled;
+      try {
+        config.save({
+          tgChannels: [{ name: 'QukanMovie', enabled: true }, { name: 'disabledchan', enabled: false }],
+          pansouChannels: ['tgsearchers7'], pansouEnabled: true
+        });
+        assert.deepStrictEqual(plugins._migrateLegacyTgChannels(), ['QukanMovie', 'tgsearchers7']);
+        const zip = fsMod.readFileSync(pathMod.join(__dirname, 'plugins-dist/telegram.zip'));
+        const info = await plugins.installFromZip(zip);
+        assert.strictEqual(info.id, 'telegram');
+        assert.strictEqual(info.enabled, true, '迁移后自动启用');
+        assert.strictEqual(info.config.channels, 'QukanMovie\ntgsearchers7', '旧频道写入插件配置');
+        await plugins.uninstall('telegram');
+        assert.strictEqual(db.getPluginState('telegram'), null);
+      } finally {
+        try { await plugins.uninstall('telegram'); } catch { /* 已卸载 */ }
+        config.save({ tgChannels: savedTg, pansouChannels: savedPansouCh, pansouEnabled: savedPansouOn });
+      }
+    });
   } finally {
-    for (const id of ['check-search', 'check-bad', 'check-evil', 'check-online']) {
+    for (const id of ['check-search', 'check-bad', 'check-evil', 'check-online', 'telegram']) {
       try { await plugins.uninstall(id); } catch { /* 已卸载 */ }
     }
   }
