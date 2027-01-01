@@ -1,0 +1,12 @@
+{
+  "plugins": [
+    {
+      "id": "gying",
+      "name": "Gying 搜索",
+      "version": "1.1.0",
+      "author": "115影库",
+      "description": "搜索 Gying 站点的 115 网盘与磁力资源（移植自 PanSou gying 插件）。需填 Gying 账号密码或 Cookie。",
+      "downloadUrl": "https://raw.githubusercontent.com/ttt7788/pan115/main/plugins-dist/gying.zip"
+    }
+  ]
+}
