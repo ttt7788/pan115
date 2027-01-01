@@ -20,11 +20,12 @@ const MAX_ZIP_BYTES = 10 * 1024 * 1024;        // 安装包上限 10MB
 const MAX_UNZIP_BYTES = 32 * 1024 * 1024;      // 解压后上限
 const MAX_FILES = 500;
 const SOURCE_TIMEOUT_MS = 30000;
+const ACTION_TIMEOUT_MS = 180000; // 工具动作（如清空回收站分批删除）给 3 分钟
 const LOAD_TIMEOUT_MS = 30000;
-const KNOWN_PERMISSIONS = ['resource', 'network', 'config'];
+const KNOWN_PERMISSIONS = ['resource', 'network', 'config', 'action', 'pan115'];
 const ID_RE = /^[a-z0-9][a-z0-9_-]{1,63}$/;
 
-/** 已加载插件运行时：id -> { manifest, dir, resourceSources:[], deactivate } */
+/** 已加载插件运行时：id -> { manifest, dir, resourceSources:[], actions:[], deactivate } */
 const loaded = new Map();
 /** 扫描结果缓存（含未启用/加载失败）：id -> info */
 let scanned = new Map();
@@ -121,6 +122,10 @@ function publicInfo(info) {
     description: m.description || '', homepage: m.homepage || '', apiVersion: m.apiVersion || API_VERSION,
     permissions: m.permissions || [], configSchema: m.config || [], config,
     enabled: info.enabled, loaded: loaded.has(info.id), error: info.error || '',
+    // 工具类插件的动作按钮（仅已加载时有，设置弹窗里展示）
+    actions: loaded.has(info.id)
+      ? loaded.get(info.id).actions.map(a => ({ id: a.id, label: a.label, description: a.description, confirm: a.confirm, danger: a.danger }))
+      : [],
   };
 }
 
@@ -182,6 +187,49 @@ function makeContext(info, runtime) {
       if (typeof fn !== 'function') throw new Error('资源搜索源必须是函数');
       runtime.resourceSources.push({ pluginId: m.id, name: String(name || m.name), fn });
     },
+    /**
+     * 注册工具动作（工具类插件）：设置弹窗显示按钮，点击执行并回显结果。
+     * registerAction('动作名', fn) 或 registerAction({ id, label, description, confirm, danger }, fn)
+     * confirm: true 或确认文案（前端二次确认）；danger: true 时按钮红色。
+     * fn(params) 返回字符串或 { message, ... }，抛错则前端显示错误。
+     */
+    registerAction(nameOrOpts, fn) {
+      requirePermission(m, 'action', '注册工具动作');
+      if (typeof fn !== 'function') throw new Error('工具动作必须是函数');
+      const opts = typeof nameOrOpts === 'string' ? { label: nameOrOpts } : (nameOrOpts || {});
+      const label = String(opts.label || opts.name || m.name).slice(0, 60);
+      const id = String(opts.id || label).trim();
+      if (!id || id.length > 80 || /[\s/]/.test(id)) throw new Error('工具动作 id 不合法：' + id);
+      if (runtime.actions.some(a => a.id === id)) throw new Error('工具动作 id 重复：' + id);
+      runtime.actions.push({
+        pluginId: m.id, id, label,
+        description: String(opts.description || '').slice(0, 200),
+        confirm: opts.confirm === true ? '确定要执行「' + label + '」吗？' : String(opts.confirm || ''),
+        danger: !!opts.danger, fn
+      });
+    },
+    /**
+     * 访问本站已登录的 115 网盘账号（多端任意在线端，插件不用再填 Cookie）。
+     * 只暴露受限方法：列目录、回收站列表/彻底删除。权限 pan115。
+     */
+    pan115: {
+      listDir(cid) {
+        requirePermission(m, 'pan115', '访问 115 网盘');
+        return require('./pan115').listDir(String(cid == null ? 0 : cid));
+      },
+      recycleList(opts) {
+        requirePermission(m, 'pan115', '访问 115 回收站');
+        return require('./pan115').recycleList(opts || {});
+      },
+      recycleListAll(maxItems) {
+        requirePermission(m, 'pan115', '访问 115 回收站');
+        return require('./pan115').recycleListAll(maxItems);
+      },
+      recycleClean(ids, password) {
+        requirePermission(m, 'pan115', '清空 115 回收站');
+        return require('./pan115').recycleClean(ids, password);
+      }
+    },
     /** 网络请求（走统一代理设置） */
     fetch(url, opts) {
       requirePermission(m, 'network', '发起网络请求');
@@ -193,7 +241,7 @@ function makeContext(info, runtime) {
 
 async function loadOne(info) {
   const m = info.manifest;
-  const runtime = { resourceSources: [], deactivate: null };
+  const runtime = { resourceSources: [], actions: [], deactivate: null };
   const entryAbs = path.join(info.dir, m.entry);
   // 重新启用/更新后要拿到新代码：清 require 缓存（只清插件目录内文件）
   for (const key of Object.keys(require.cache)) {
@@ -205,7 +253,10 @@ async function loadOne(info) {
   runtime.deactivate = mod && typeof mod.deactivate === 'function' ? mod.deactivate : null;
   await withTimeout(activate(makeContext(info, runtime)), LOAD_TIMEOUT_MS, '插件「' + m.name + '」启动');
   loaded.set(m.id, runtime);
-  const caps = runtime.resourceSources.length ? '资源搜索源×' + runtime.resourceSources.length : '';
+  const caps = [
+    runtime.resourceSources.length ? '资源搜索源×' + runtime.resourceSources.length : '',
+    runtime.actions.length ? '工具动作×' + runtime.actions.length : ''
+  ].filter(Boolean).join('，');
   logger.info('plugin', '插件已加载：「' + m.name + '」v' + m.version + (caps ? '（' + caps + '）' : ''));
 }
 
@@ -450,6 +501,29 @@ async function searchPluginResources(query) {
   return out;
 }
 
+/**
+ * 执行工具类插件的动作（插件设置弹窗按钮）。插件必须已启用并加载。
+ * 返回动作函数的返回值（字符串或对象），前端回显；失败抛错并记日志。
+ */
+async function runAction(id, actionId, params) {
+  const runtime = loaded.get(id);
+  if (!runtime) throw new Error('插件未启用或未加载，请先启用插件');
+  const action = runtime.actions.find(a => a.id === String(actionId || ''));
+  if (!action) throw new Error('插件没有这个动作：' + actionId);
+  const info = scan().get(id);
+  const name = info && info.manifest ? info.manifest.name : id;
+  logger.info('plugin', '插件「' + name + '」执行动作「' + action.label + '」');
+  try {
+    const result = await withTimeout(action.fn(params || {}), ACTION_TIMEOUT_MS, '插件动作「' + action.label + '」');
+    const message = typeof result === 'string' ? result : (result && result.message) || '执行完成';
+    logger.info('plugin', '插件「' + name + '」动作「' + action.label + '」完成：' + String(message).slice(0, 300));
+    return result == null ? { message } : result;
+  } catch (e) {
+    logger.warn('plugin', '插件「' + name + '」动作「' + action.label + '」失败：' + e.message);
+    throw e;
+  }
+}
+
 /* ---------------- 在线插件（GitHub 索引） ---------------- */
 
 const ONLINE_INDEX_URL = 'https://raw.githubusercontent.com/ttt7788/pan115/main/plugins-index.json';
@@ -480,6 +554,7 @@ function normalizeOnlineEntry(raw) {
     version: String(raw.version || '0.0.0').slice(0, 32),
     author: String(raw.author || '').slice(0, 80),
     description: String(raw.description || '').slice(0, 500),
+    permissions: Array.isArray(raw.permissions) ? raw.permissions.map(String).filter(x => KNOWN_PERMISSIONS.includes(x)) : [],
     downloadUrl
   };
 }
@@ -531,7 +606,7 @@ module.exports = {
   API_VERSION, PLUGINS_DIR, KNOWN_PERMISSIONS,
   init, list, setEnabled, saveConfig, uninstall,
   installFromZip, installFromUrl, onlineList, installOnline, compareVersion, normalizeOnlineEntry, ONLINE_INDEX_URL,
-  searchPluginResources,
+  searchPluginResources, runAction,
   validateManifest, unzipPlugin, _loaded: loaded, _unloadOne: unloadOne, _scan: scan,
   _migrateLegacyTgChannels: migrateLegacyTgChannels
 };
