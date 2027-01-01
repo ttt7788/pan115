@@ -192,17 +192,41 @@ async function pullUpdate(source, key, opts) {
 }
 
 
+/** 约定退出码：飞牛 cmd/main 托管循环见到 75 就重新拉起（更新重启） */
+const RESTART_EXIT_CODE = 75;
+
+/** 是否飞牛 fnOS 环境（cmd/main 注入 PAN115_DATA_DIR，fnOS 本身注入 TRIM_*） */
+function isFnosEnv(e) {
+  return !!(e.PAN115_DATA_DIR || e.TRIM_APPDEST || e.TRIM_PKGVAR || e.TRIM_DATA_SHARE_PATHS || e.TRIM_DATA_ACCESSIBLE_PATHS);
+}
+
+/**
+ * 飞牛 pid 文件路径：优先环境变量，其次 TRIM_PKGVAR，最后按旧版目录约定
+ * （DATA_DIR=${TRIM_PKGVAR}/data、PID_FILE=${TRIM_PKGVAR}/pan115.pid）推导。
+ */
+function derivePidFile(e) {
+  if (e.PAN115_PID_FILE) return e.PAN115_PID_FILE;
+  if (e.TRIM_PKGVAR) return path.join(e.TRIM_PKGVAR, 'pan115.pid');
+  if (e.PAN115_DATA_DIR) return path.join(path.dirname(e.PAN115_DATA_DIR), 'pan115.pid');
+  return null;
+}
+
 /**
  * 更新后自动重启决策（纯函数，供自检）：
  * - 无文件变化 / 已禁用 → 不重启
+ * - 飞牛新版托管（cmd/main 循环，PAN115_SUPERVISED=1）→ 以退出码 75 退出，由托管循环拉起，
+ *   新进程始终在应用中心 pid 记录内，不再 spawn 分离进程（否则应用中心显示未启用、端口被占）
  * - systemd 托管（INVOCATION_ID 存在）→ 直接退出，靠 systemd Restart 拉起，避免双进程
- * - 本地（如 start.bat）→ spawn 分离子进程后父进程退出
+ * - 飞牛旧版（无托管循环）/ 本地（如 start.bat）→ spawn 分离子进程后父进程退出；
+ *   飞牛旧版 spawn 后回写 pid 文件，应用中心状态/stop 仍对得上新进程
  */
 function decideRestart(updated, env) {
   const e = env || process.env;
   if (!updated || !updated.length) return { restart: false, mode: null, reason: 'no-changes' };
   if (e.PAN115_NO_AUTO_RESTART === '1') return { restart: false, mode: null, reason: 'disabled' };
+  if (e.PAN115_SUPERVISED === '1') return { restart: true, mode: 'supervised', reason: 'fnos-supervisor' };
   if (e.INVOCATION_ID) return { restart: true, mode: 'systemd', reason: 'systemd' };
+  if (isFnosEnv(e)) return { restart: true, mode: 'spawn', reason: 'fnos-legacy' };
   return { restart: true, mode: 'spawn', reason: 'local' };
 }
 
@@ -220,9 +244,15 @@ function scheduleRestart(updated, opts) {
   const delayMs = o.delayMs == null ? 1000 : o.delayMs;
   const exitFn = o.exitFn || (code => process.exit(code));
   const log = o.logger || logger;
-  log.info('update', '更新完成，' + Math.round(delayMs / 100) / 10 + ' 秒后自动重启（'
-    + (decision.mode === 'systemd' ? 'systemd 拉起' : '本地拉起新进程') + '）');
+  const modeLabel = decision.mode === 'supervised' ? '飞牛应用中心托管拉起'
+    : decision.mode === 'systemd' ? 'systemd 拉起' : '本地拉起新进程';
+  log.info('update', '更新完成，' + Math.round(delayMs / 100) / 10 + ' 秒后自动重启（' + modeLabel + '）');
   setTimeout(() => {
+    if (decision.mode === 'supervised') {
+      log.info('update', '自动重启：以退出码 ' + RESTART_EXIT_CODE + ' 退出，等待飞牛托管循环拉起');
+      exitFn(RESTART_EXIT_CODE);
+      return;
+    }
     if (decision.mode === 'systemd') {
       log.info('update', '自动重启：退出进程，等待 systemd 拉起');
       exitFn(0);
@@ -230,14 +260,27 @@ function scheduleRestart(updated, opts) {
     }
     try {
       const spawnFn = o.spawnFn || spawn;
+      const env = { ...(o.env || process.env) };
+      // 飞牛旧版无托管循环：把 pid 文件路径传给新进程，后续更新继续回写
+      const pidFile = derivePidFile(env);
+      if (pidFile && !env.PAN115_PID_FILE) env.PAN115_PID_FILE = pidFile;
       const child = spawnFn(process.execPath, [path.join(ROOT, 'server.js')], {
         cwd: ROOT,
-        env: o.env || process.env,
+        env,
         detached: true,
         stdio: 'ignore',
         windowsHide: true
       });
       if (child && typeof child.unref === 'function') child.unref();
+      // 回写 pid 文件：应用中心 status/stop 对准新进程，不再显示未启用/端口被占
+      if (pidFile && child && child.pid) {
+        try {
+          fs.writeFileSync(pidFile, String(child.pid) + '\n');
+          log.info('update', '自动重启：已更新 pid 文件（新进程 pid ' + child.pid + '）');
+        } catch (e) {
+          log.warn('update', '自动重启：pid 文件回写失败（' + e.message + '），应用中心状态可能对不上');
+        }
+      }
       log.info('update', '自动重启：已拉起新进程，旧进程退出');
     } catch (e) {
       restartScheduled = false;
@@ -249,4 +292,4 @@ function scheduleRestart(updated, opts) {
   return decision;
 }
 
-module.exports = { manifest, readFile, pullUpdate, startUpdate, getUpdateStatus, resetUpdateStatus, FILES, decideRestart, scheduleRestart };
+module.exports = { manifest, readFile, pullUpdate, startUpdate, getUpdateStatus, resetUpdateStatus, FILES, decideRestart, scheduleRestart, RESTART_EXIT_CODE, derivePidFile };
