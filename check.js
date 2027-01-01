@@ -197,6 +197,161 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     db.deleteSubscription(sub.id);
   });
 
+  console.log('卡片订阅自动查找资源（mock 搜索，不真连 TG/115）');
+  const origSearchResources = search.searchResources;
+  const mkCardTitle = (id, title) => ({ id, tmdbId: Number(id.split(':')[1]), mediaType: 'movie', title, year: 2026, poster: null, backdrop: null, overview: '简介', rating: 8, genres: [], extra: { genreIds: [18], originalLanguage: 'zh', cast: [], imdbId: '' } });
+  const cleanupCard = t => {
+    const s = db.getSubscription(t.id);
+    if (s) db.deleteSubscription(s.id);
+    strm.removeStrmFiles(t.id);
+    db.db.prepare('DELETE FROM resources WHERE title_id=?').run(t.id);
+    db.db.prepare('DELETE FROM titles WHERE id=?').run(t.id);
+  };
+  await okAsync('卡片订阅本地无资源 → 自动搜索入库（磁力不进）→ 转存完成', async () => {
+    const t = mkCardTitle('movie:999010', '卡片订阅片');
+    cleanupCard(t); db.upsertTitle(t);
+    let searchCalls = 0, searchedTitle = '', searchedYear = null;
+    search.searchResources = async (title, year) => {
+      searchCalls++; searchedTitle = title; searchedYear = year;
+      return {
+        resources: [
+          { panType: '115', url: 'https://115.com/s/cardcode', shareCode: 'cardcode', receiveCode: '', name: '卡片订阅片 1080p', quality: '1080p', score: 300, source: 'TG·mock' },
+          { panType: 'magnet', url: 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567', shareCode: '0123456789abcdef0123456789abcdef01234567', name: '卡片订阅片磁力', score: 999, source: 'TG·mock' }
+        ],
+        magnets: [{ hash: '0123456789abcdef0123456789abcdef01234567', name: '卡片订阅片磁力' }]
+      };
+    };
+    try {
+      const sub = db.createSubscription(t.id);
+      await pipeline.processSubscription(t.id, 'http://127.0.0.1:3200');
+      const after = db.getSubscription(t.id);
+      assert.strictEqual(searchCalls, 1, '本地无资源应自动搜索一次');
+      assert.strictEqual(searchedTitle, '卡片订阅片');
+      assert.strictEqual(searchedYear, 2026);
+      assert.strictEqual(after.status, 'done', JSON.stringify(after.detail.events));
+      assert.ok(after.detail.events.some(e => e.msg.includes('自动查找找到')), '日志应记录自动查找');
+      const stored = db.listResources(t.id);
+      assert.strictEqual(stored.length, 1, '只把 115 入库，磁力不进自动转存');
+      assert.strictEqual(stored[0].shareCode, 'cardcode');
+      void sub;
+    } finally { search.searchResources = origSearchResources; cleanupCard(t); }
+  });
+  await okAsync('已有候选不重复搜索（详情页订阅不双搜）', async () => {
+    const t = mkCardTitle('movie:999011', '已有资源片');
+    cleanupCard(t); db.upsertTitle(t);
+    db.upsertResources(t.id, [{ panType: '115', url: 'https://115.com/s/havecode', shareCode: 'havecode', receiveCode: '', name: '已有资源片 1080p', quality: '1080p', score: 300, source: 'TG·mock' }]);
+    let searchCalls = 0;
+    search.searchResources = async () => { searchCalls++; return { resources: [], magnets: [] }; };
+    try {
+      db.createSubscription(t.id);
+      await pipeline.processSubscription(t.id, 'http://127.0.0.1:3200');
+      assert.strictEqual(searchCalls, 0, '已有候选不应再搜索');
+      assert.strictEqual(db.getSubscription(t.id).status, 'done');
+    } finally { search.searchResources = origSearchResources; cleanupCard(t); }
+  });
+  await okAsync('搜不到资源 → waiting + 长间隔定时再找，取消订阅清定时器', async () => {
+    const t = mkCardTitle('movie:999012', '未上映片');
+    cleanupCard(t); db.upsertTitle(t);
+    process.env.PAN115_SEARCH_AGAIN_MS = '60000';
+    search.searchResources = async () => ({ resources: [], magnets: [] });
+    try {
+      const sub = db.createSubscription(t.id);
+      const before = Date.now();
+      await pipeline.processSubscription(t.id, 'http://127.0.0.1:3200');
+      const after = db.getSubscription(t.id);
+      assert.strictEqual(after.status, 'waiting');
+      assert.ok(after.detail.lastError.includes('自动再找'), after.detail.lastError);
+      assert.ok(after.detail.nextSearchAt >= before + 59000 && after.detail.nextSearchAt <= Date.now() + 61000, '应按长间隔安排再找');
+      assert.ok(pipeline.hasRetryTimer(t.id), '应已安排定时再找');
+      assert.strictEqual(db.listResources(t.id).filter(r => r.dead).length, 0, '搜不到不误标坏链');
+      await pipeline.cancelSubscription(sub.id, { deleteFiles: false });
+      assert.ok(!pipeline.hasRetryTimer(t.id), '取消订阅应清掉再找定时器');
+    } finally { search.searchResources = origSearchResources; delete process.env.PAN115_SEARCH_AGAIN_MS; cleanupCard(t); }
+  });
+  await okAsync('搜索失败 → waiting + 定时再找，不误标坏链', async () => {
+    const t = mkCardTitle('movie:999013', '搜索失败片');
+    cleanupCard(t); db.upsertTitle(t);
+    process.env.PAN115_SEARCH_AGAIN_MS = '60000';
+    search.searchResources = async () => { throw new Error('TG 网络不可达'); };
+    try {
+      const sub = db.createSubscription(t.id);
+      await pipeline.processSubscription(t.id, 'http://127.0.0.1:3200');
+      const after = db.getSubscription(t.id);
+      assert.strictEqual(after.status, 'waiting');
+      assert.ok(after.detail.lastError.includes('自动查找资源失败') && after.detail.lastError.includes('自动再找'), after.detail.lastError);
+      assert.ok(pipeline.hasRetryTimer(t.id));
+      await pipeline.cancelSubscription(sub.id, { deleteFiles: false });
+      assert.ok(!pipeline.hasRetryTimer(t.id));
+    } finally { search.searchResources = origSearchResources; delete process.env.PAN115_SEARCH_AGAIN_MS; cleanupCard(t); }
+  });
+  await okAsync('定时再找到期自动重搜，搜到后继续转存完成', async () => {
+    const t = mkCardTitle('movie:999014', '晚到资源片');
+    cleanupCard(t); db.upsertTitle(t);
+    process.env.PAN115_SEARCH_AGAIN_MS = '30';
+    let searchCalls = 0;
+    search.searchResources = async () => {
+      searchCalls++;
+      return searchCalls < 2
+        ? { resources: [], magnets: [] }
+        : { resources: [{ panType: '115', url: 'https://115.com/s/latecode', shareCode: 'latecode', receiveCode: '', name: '晚到资源片 1080p', quality: '1080p', score: 300, source: 'TG·mock' }], magnets: [] };
+    };
+    try {
+      db.createSubscription(t.id);
+      await pipeline.processSubscription(t.id, 'http://127.0.0.1:3200');
+      assert.strictEqual(db.getSubscription(t.id).status, 'waiting', '首次搜不到应等待');
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline && db.getSubscription(t.id).status !== 'done') {
+        await new Promise(r => setTimeout(r, 25));
+      }
+      assert.ok(searchCalls >= 2, '到期应自动再搜');
+      assert.strictEqual(db.getSubscription(t.id).status, 'done', JSON.stringify(db.getSubscription(t.id).detail.events));
+    } finally { search.searchResources = origSearchResources; delete process.env.PAN115_SEARCH_AGAIN_MS; cleanupCard(t); }
+  });
+  await okAsync('重启恢复：无资源 waiting 订阅恢复定时再找（隔离子进程）', async () => {
+    const fs = require('fs'); const os = require('os'); const path = require('path');
+    const { execFileSync } = require('child_process');
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pan115-resume-check-'));
+    const script = `
+      const config = require('./config'); const db = require('./db');
+      const search = require('./search'); const pan = require('./pan115'); const pipeline = require('./pipeline');
+      config.save({ dirCids: { root: '100', pending: '200', library: '300', redundant: '400', existing: '500' },
+        subtitle: { ...(config.get().subtitle || {}), enabled: false } });
+      let searchCalls = 0;
+      search.searchResources = async () => { searchCalls++; return { resources: [{ panType: '115', url: 'https://115.com/s/resumecode', shareCode: 'resumecode', receiveCode: '', name: '恢复片 1080p', quality: '1080p', score: 300, source: 'TG·mock' }], magnets: [] }; };
+      pan.shareInfo = async () => ({ title: '恢复片', fileCount: 1, list: [{}] });
+      pan.shareList = async () => ({ count: 1, list: [{ id: 'sf', name: '恢复片.2026.1080p.mkv', isDir: false }] });
+      let seq = 1000; const dirs = new Map();
+      pan.ensureDir = async (pid, name) => { const k = pid + '/' + name; if (!dirs.has(k)) dirs.set(k, String(++seq)); return { id: dirs.get(k), created: false }; };
+      pan.shareReceive = async () => ({ ok: true });
+      pan.listRecursive = async () => [{ id: 'f1', name: '恢复片.2026.1080p.mkv', size: 5000, pickcode: 'pk', isDir: false }];
+      pan.renameMany = async pairs => ({ renamed: pairs.length });
+      pan.move = async () => ({ moved: 1 });
+      pan.getFileInfo = async id => ({ id, pickcode: 'pk2', name: 'x', isDir: false });
+      db.upsertTitle({ id: 'movie:999015', tmdbId: 999015, mediaType: 'movie', title: '恢复片', year: 2026, extra: { genreIds: [18], originalLanguage: 'zh' } });
+      db.createSubscription('movie:999015');
+      const n = pipeline.resumeOnStartup('http://127.0.0.1:3200');
+      if (n !== 1) { console.error('resume count ' + n); process.exit(2); }
+      if (!pipeline.hasRetryTimer('movie:999015')) { console.error('no timer after resume'); process.exit(3); }
+      const deadline = Date.now() + 5000;
+      (async () => {
+        while (Date.now() < deadline && db.getSubscription('movie:999015').status !== 'done') {
+          await new Promise(r => setTimeout(r, 25));
+        }
+        const st = db.getSubscription('movie:999015').status;
+        if (st !== 'done' || searchCalls < 1) { console.error('status ' + st + ' searchCalls ' + searchCalls); process.exit(4); }
+        console.log('RESUME_OK');
+        process.exit(0);
+      })();
+    `;
+    try {
+      const out = execFileSync(process.execPath, ['-e', script], {
+        cwd: __dirname, timeout: 30000, encoding: 'utf8',
+        env: { ...process.env, PAN115_DATA_DIR: tmp, PAN115_LOG_DIR: path.join(tmp, 'logs'), PAN115_SEARCH_AGAIN_MS: '30' }
+      });
+      assert.ok(out.includes('RESUME_OK'), out);
+    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  });
+
   console.log('指定资源转存（与订阅同一流水线）');
   await okAsync('点低分资源转存 → 指定优先，坏链自动换下一条', async () => {
     const t3 = { id: 'movie:999003', tmdbId: 999003, mediaType: 'movie', title: '指定转存片', year: 2024, poster: null, backdrop: null, overview: '简介', rating: 8, genres: [], extra: { genreIds: [18], originalLanguage: 'zh', cast: [], imdbId: '' } };
