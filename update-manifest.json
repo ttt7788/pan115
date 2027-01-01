@@ -2,8 +2,8 @@
   "files": [
     {
       "name": "server.js",
-      "size": 49230,
-      "sha256": "4fa1045b77d6467d90bd2aaba3100a625d10c337b0ebc175f4643a0a887319d4"
+      "size": 49646,
+      "sha256": "de5ca33b70ac054b702be01d515c53249ce507278ed26e3e937de022e948b415"
     },
     {
       "name": "config.js",
@@ -132,18 +132,18 @@
     },
     {
       "name": "public/app.js",
-      "size": 121915,
-      "sha256": "7c02a64fe7b46cea38cd7b622a18ce10bef54545c44d1eac60e8f0ad45472e37"
+      "size": 126599,
+      "sha256": "63a678c4732566ab504fa395c8d274ad21b8d36008dbf7a149648eb1548ee8ed"
     },
     {
       "name": "public/style.css",
-      "size": 46329,
-      "sha256": "04d416415fee5e77d8b27b51d7c9a1b157238f6daf26638e577ec3d9d67e8e49"
+      "size": 48099,
+      "sha256": "306508be2fd982f9bee78523183d5791a53c2be39b3f0885fb3c2cfd04b9eff8"
     },
     {
       "name": "public/index.html",
       "size": 6676,
-      "sha256": "356f8d475f22efc24ed8af8a6c77899750502baebbb4edf675c1f11a217e2a29"
+      "sha256": "55f24070c3cdf5471f4fe4a84f3214e8c8faa0f5bda43fa55ecbbeb63f3177e9"
     },
     {
       "name": "public/vendor/artplayer.js",
