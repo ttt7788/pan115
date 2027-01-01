@@ -58,7 +58,45 @@ function parseSearchHtml(html) {
   return out;
 }
 
-const LINK115_RE = /(?:115\.com|115cdn\.com|anxia\.com)\/s\/([A-Za-z0-9]+)/i;
+const HOSTS115 = ['115.com', '115cdn.com', 'anxia.com'];
+/** 严格校验 115 分享链接：host 白名单 + /s/<代码> 路径。
+    子串匹配会误收 x115.com、115.com.evil.com 或其他网盘链接里嵌的 115.com/s/... */
+function parse115Share(url) {
+  let u;
+  try { u = new URL(String(url || '')); } catch { return null; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+  const host = u.hostname.toLowerCase();
+  if (!HOSTS115.some(h => host === h || host.endsWith('.' + h))) return null;
+  const m = /^\/s\/([A-Za-z0-9]+)/.exec(u.pathname);
+  return m ? { shareCode: m[1], url: u.toString().split('#')[0] } : null;
+}
+// 详情页平台分区标签：链接离哪个平台标签最近，就归哪个平台
+const PLATFORM_LABELS = [
+  ['115', /115\s*网盘|115\s*分享|115生活/g],
+  ['xunlei', /迅雷|xunlei/gi],
+  ['quark', /夸克|quark/gi],
+  ['baidu', /百度(?:网盘|云)?|baidu/gi],
+  ['aliyun', /阿里(?:云盘)?|aliyun|alipan/gi],
+  ['123', /123\s*(?:云盘|网盘|pan)/gi],
+  ['tianyi', /天翼|cloud\.189/gi],
+  ['uc', /UC\s*网盘/gi],
+  ['pikpak', /pikpak/gi]
+];
+/** 链接在页面中的位置 pos 附近最近的平台标签（±800 字内），无标签返回 '' */
+function nearestPlatform(src, pos) {
+  const from = Math.max(0, pos - 800);
+  const win = src.slice(from, pos + 800);
+  let best = '', bestDist = Infinity;
+  for (const [type, re] of PLATFORM_LABELS) {
+    re.lastIndex = 0;
+    let m;
+    while ((m = re.exec(win))) {
+      const dist = Math.abs(from + m.index - pos);
+      if (dist < bestDist) { bestDist = dist; best = type; }
+    }
+  }
+  return best;
+}
 function magnetHash(url) {
   const m = /xt=urn:btih:([A-Za-z0-9]{32,40})/i.exec(String(url || ''));
   return m ? m[1].toLowerCase() : '';
@@ -80,31 +118,44 @@ function sizeOf(text) {
   return m[1] + m[2].toUpperCase().replace(/^G$/, 'GB').replace(/^M$/, 'MB');
 }
 
-/** 解析详情页 → [{url,name,sizeText,receiveCode}]，只收 115/磁力 */
+/** 标题去掉其他网盘字样，避免 115 链接配上「迅雷/夸克」标题误导 */
+function cleanTitle(title) {
+  return String(title || '')
+    .replace(/迅雷|夸克|百度网盘|阿里云盘|天翼云盘|UC网盘|123云盘|pikpak/gi, ' ')
+    .replace(/\s+/g, ' ').trim();
+}
+
+/** 解析详情页 → [{url,name,sizeText,receiveCode}]，只收 115/磁力。
+    严格校验：host 白名单；链接须在 115 平台分区（最近平台标签为 115 或无标签），
+    其他平台分区里的链接一律丢弃；提取码只取链接自身参数或链接附近文本，
+    不再整页抓第一个提取码（曾把迅雷条目的提取码配到 115 链接上）。 */
 function parseDetailHtml(html, fallbackTitle, includeMagnet) {
   const src = decodeEntities(unescapeEmbedded(html));
-  const text = htmlToText(src);
-  const urls = new Set();
+  const found = []; // {url, pos}
   let m;
   const hrefRe = /(?:href|data-url|data-link|data-clipboard-text)=["']([^"']+)["']/gi;
-  while ((m = hrefRe.exec(src))) urls.add(m[1].trim());
+  while ((m = hrefRe.exec(src))) found.push({ url: m[1].trim(), pos: m.index });
   const urlRe = /https?:\/\/[^\s<>"'）)]+/gi;
-  while ((m = urlRe.exec(src))) urls.add(m[0].replace(/[，。！？、；：,.;!?]+$/, ''));
+  while ((m = urlRe.exec(src))) found.push({ url: m[0].replace(/[，。！？、；：,.;!?]+$/, ''), pos: m.index });
   const magnetRe = /magnet:\?[^\s<>"']+/gi;
-  while ((m = magnetRe.exec(src))) urls.add(m[0].replace(/[，。！？、；：,.;!?）)]+$/, ''));
+  while ((m = magnetRe.exec(src))) found.push({ url: m[0].replace(/[，。！？、；：,.;!?）)]+$/, ''), pos: m.index });
   const out = [];
   const seen = new Set();
-  for (const url of urls) {
-    if (LINK115_RE.test(url)) {
-      const clean = url.split('#')[0];
-      const key = '115:' + LINK115_RE.exec(clean)[1];
+  const name = cleanTitle(fallbackTitle);
+  for (const { url, pos } of found) {
+    const share = parse115Share(url);
+    if (share) {
+      const platform = nearestPlatform(src, pos);
+      if (platform && platform !== '115') continue; // 在其他平台分区，不收
+      const key = '115:' + share.shareCode;
       if (seen.has(key)) continue;
       seen.add(key);
+      const nearText = htmlToText(src.slice(pos, pos + 500));
       out.push({
-        url: clean,
-        name: (fallbackTitle || clean).slice(0, 160),
-        sizeText: sizeOf(fallbackTitle) || sizeOf(text),
-        receiveCode: extractReceiveCode(clean, text)
+        url: share.url,
+        name: (name || share.url).slice(0, 160),
+        sizeText: sizeOf(fallbackTitle) || sizeOf(nearText),
+        receiveCode: extractReceiveCode(share.url, nearText)
       });
     } else if (includeMagnet && /^magnet:\?/i.test(url) && magnetHash(url)) {
       const key = 'magnet:' + magnetHash(url);
@@ -112,11 +163,12 @@ function parseDetailHtml(html, fallbackTitle, includeMagnet) {
       seen.add(key);
       out.push({
         url,
-        name: magnetName(url) || (fallbackTitle || url).slice(0, 160),
-        sizeText: sizeOf(fallbackTitle) || sizeOf(text),
+        name: magnetName(url) || (name || url).slice(0, 160),
+        sizeText: sizeOf(fallbackTitle),
         receiveCode: ''
       });
     }
+    // 其他网盘（迅雷/夸克/百度等）一律丢弃
   }
   return out;
 }
@@ -194,7 +246,7 @@ function activate(ctx) {
         try {
           const html = await fetchPage(ctx, site + '/r/' + encodeURIComponent(it.code), 12000);
           for (const res of parseDetailHtml(html, it.title, includeMagnet)) {
-            const key = res.url.startsWith('magnet:') ? 'm:' + magnetHash(res.url) : '115:' + (LINK115_RE.exec(res.url) || [])[1];
+            const key = res.url.startsWith('magnet:') ? 'm:' + magnetHash(res.url) : '115:' + ((parse115Share(res.url) || {}).shareCode || res.url);
             if (seen.has(key)) continue;
             seen.add(key);
             out.push(res);
@@ -212,4 +264,4 @@ function activate(ctx) {
   });
 }
 
-module.exports = { activate, _test: { parseSearchHtml, parseDetailHtml, titleMatches } };
+module.exports = { activate, _test: { parseSearchHtml, parseDetailHtml, titleMatches, parse115Share } };
