@@ -430,6 +430,13 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/plugins' && req.method === 'GET') {
       return sendJson(res, 200, { list: plugins.list(), apiVersion: plugins.API_VERSION });
     }
+    if (pathname === '/api/plugins/doc' && req.method === 'GET') {
+      // 开发文档单一来源：直接读项目 PLUGIN.md，前端渲染，随一键更新同步
+      try {
+        const markdown = fs.readFileSync(path.join(__dirname, 'PLUGIN.md'), 'utf8');
+        return sendJson(res, 200, { markdown });
+      } catch (e) { return sendJson(res, 404, { error: '开发文档 PLUGIN.md 不存在' }); }
+    }
     if (pathname === '/api/plugins/install-zip' && req.method === 'POST') {
       const buf = await readRawBody(req, 10 * 1024 * 1024);
       try {
