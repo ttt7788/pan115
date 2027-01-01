@@ -2102,7 +2102,7 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(appJs.includes("location.hash = '#/find'"), '无站内历史时回找片子');
     assert.ok(appJs.includes('pendingScrollRestore') && appJs.includes('scrollPositions'), '返回恢复滚动位置');
     assert.ok(css.includes('.detail-back-row') && css.includes('.detail-back'), '浅色胶囊样式');
-    assert.ok(html.includes('/app.js?v=20270101-1600') && html.includes('/style.css?v=20270101-1600'), '静态版本已更新');
+    assert.ok(html.includes('/app.js?v=20270101-1610') && html.includes('/style.css?v=20270101-1610'), '静态版本已更新');
   });
 
   ok('资源行不显示来源文字（网盘/分组/磁力）', () => {
@@ -2228,6 +2228,13 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
       assert.ok(upd.FILES.includes('plugin.js') && upd.FILES.includes('plugins/example/index.js'));
       assert.ok(!upd.FILES.some(f => f.startsWith('plugins/') && !f.startsWith('plugins/example/')), '更新清单不含用户插件');
       assert.ok(fsMod.existsSync(pathMod.join(__dirname, 'PLUGIN.md')), '开发文档存在');
+      const serverJs = fsMod.readFileSync(pathMod.join(__dirname, 'server.js'), 'utf8');
+      const css = fsMod.readFileSync(pathMod.join(__dirname, 'public/style.css'), 'utf8');
+      assert.ok(serverJs.includes("'/api/plugins/doc'") && serverJs.includes("'PLUGIN.md'"), '后端读 PLUGIN.md 提供开发文档接口');
+      assert.ok(appJs.includes('开发文档') && appJs.includes('/api/plugins/doc') && appJs.includes('renderMarkdown'), '插件页有开发文档区域并渲染');
+      assert.ok(appJs.includes('data-doc-copy') && appJs.includes('copyText'), '代码块可复制');
+      assert.ok(css.includes('.doc-body') && css.includes('.doc-code'), '开发文档浅色样式');
+      assert.ok(upd.FILES.includes('PLUGIN.md'), '开发文档随一键更新同步');
       assert.ok(fsMod.existsSync(pathMod.join(__dirname, 'plugins/example/plugin.json')), '示例插件存在');
     });
   } finally {
