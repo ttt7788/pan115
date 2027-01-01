@@ -1832,6 +1832,33 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     db.db.prepare('DELETE FROM titles WHERE id=?').run(t.id);
   });
 
+  await okAsync('播放接口单次响应：GET/HEAD /d/ 302 后不落后续路由重复写头', async () => {
+    const srvSrc = require('fs').readFileSync(require('path').join(__dirname, 'server.js'), 'utf8');
+    assert.ok(srvSrc.includes('播放已响应（302/反代/502），不能再落到后续路由重复写头'));
+    const t = { id: 'movie:999778', tmdbId: 999778, mediaType: 'movie', title: '播放响应片', year: 2026, extra: {} };
+    db.upsertTitle(t);
+    const id = db.addStrmFile({ titleId: t.id, fileId: 'fid-play', pickcode: 'pk-play', fileName: '播放响应片.2026.mkv', relPath: '电影/播放响应片.strm', playKey: 'playkey1', season: 0, episode: 0 });
+    const origDownload = pan.downloadUrl;
+    pan.downloadUrl = async () => 'https://cdn.example/movie.mkv';
+    const server = require('./server');
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    try {
+      const port = server.address().port;
+      for (const method of ['GET', 'HEAD']) {
+        const resp = await fetch('http://127.0.0.1:' + port + '/d/' + id + '-playkey1.mkv?/' + encodeURIComponent('播放响应片.2026.mkv'),
+          { method, redirect: 'manual', headers: { 'User-Agent': 'trim_player' } });
+        assert.strictEqual(resp.status, 302, method + ' 应 302');
+        assert.strictEqual(resp.headers.get('location'), 'https://cdn.example/movie.mkv');
+        await resp.text();
+      }
+    } finally {
+      await new Promise(r => server.close(r));
+      pan.downloadUrl = origDownload;
+      db.db.prepare('DELETE FROM strm_files WHERE id=?').run(id);
+      db.db.prepare('DELETE FROM titles WHERE id=?').run(t.id);
+    }
+  });
+
   // 清理自检数据，恢复配置
   db.db.prepare("DELETE FROM organize_records WHERE title_id LIKE '%:99900%'").run();
   strm.removeStrmFiles(testTitle.id);
