@@ -102,8 +102,40 @@ CREATE TABLE IF NOT EXISTS plugins (
   updated_at INTEGER
 );
 `);
+// 存量库迁移：catalog 国家代码列（JSON 数组，如 ["CN","US"]）
+try { db.exec("ALTER TABLE catalog ADD COLUMN countries TEXT DEFAULT '[]'"); } catch { /* 已有列 */ }
 
 const now = () => Date.now();
+
+/* 国家代码 -> 中文名（TMDB origin_country / production_countries 常用） */
+const COUNTRY_NAMES = { CN:'中国', HK:'中国香港', TW:'中国台湾', US:'美国', GB:'英国', JP:'日本', KR:'韩国',
+  FR:'法国', DE:'德国', IT:'意大利', ES:'西班牙', IN:'印度', TH:'泰国', RU:'俄罗斯', CA:'加拿大',
+  AU:'澳大利亚', NZ:'新西兰', BR:'巴西', MX:'墨西哥', AR:'阿根廷', SE:'瑞典', NO:'挪威', DK:'丹麦',
+  FI:'芬兰', NL:'荷兰', BE:'比利时', CH:'瑞士', AT:'奥地利', IE:'爱尔兰', PT:'葡萄牙', PL:'波兰',
+  CZ:'捷克', HU:'匈牙利', GR:'希腊', TR:'土耳其', IR:'伊朗', IQ:'伊拉克', IL:'以色列', EG:'埃及',
+  ZA:'南非', NG:'尼日利亚', KE:'肯尼亚', ID:'印度尼西亚', MY:'马来西亚', SG:'新加坡', PH:'菲律宾',
+  VN:'越南', MM:'缅甸', KH:'柬埔寨', LA:'老挝', MN:'蒙古', KZ:'哈萨克斯坦', UA:'乌克兰', RO:'罗马尼亚',
+  BG:'保加利亚', HR:'克罗地亚', RS:'塞尔维亚', SK:'斯洛伐克', SI:'斯洛文尼亚', LT:'立陶宛', LV:'拉脱维亚',
+  EE:'爱沙尼亚', IS:'冰岛', CL:'智利', CO:'哥伦比亚', PE:'秘鲁', VE:'委内瑞拉', CU:'古巴', PR:'波多黎各',
+  PK:'巴基斯坦', BD:'孟加拉国', LK:'斯里兰卡', NP:'尼泊尔', AF:'阿富汗', SA:'沙特阿拉伯', AE:'阿联酋',
+  QA:'卡塔尔', KW:'科威特', JO:'约旦', LB:'黎巴嫩', SY:'叙利亚', MA:'摩洛哥', DZ:'阿尔及利亚', TN:'突尼斯' };
+const COUNTRY_CODE_BY_NAME = {};
+for (const [code, name] of Object.entries(COUNTRY_NAMES)) COUNTRY_CODE_BY_NAME[name] = code;
+Object.assign(COUNTRY_CODE_BY_NAME, { '中国大陆':'CN', '美国合众国':'US', '大韩民国':'KR', '俄罗斯联邦':'RU' });
+/** 从 extra 提取国家代码：优先 countryCodes，其次 countries 中文名/代码反查 */
+function countryCodesOf(extra) {
+  const out = new Set();
+  for (const c of (extra && extra.countryCodes) || []) {
+    const code = String(c || '').toUpperCase();
+    if (/^[A-Z]{2}$/.test(code)) out.add(code);
+  }
+  for (const c of (extra && extra.countries) || []) {
+    const s = String(c || '').trim();
+    if (/^[A-Za-z]{2}$/.test(s)) out.add(s.toUpperCase());
+    else if (COUNTRY_CODE_BY_NAME[s]) out.add(COUNTRY_CODE_BY_NAME[s]);
+  }
+  return [...out];
+}
 
 /** 空值判定：null/undefined/空串/空数组/空对象不覆盖已有详情数据 */
 function isEmptyVal(v) {
@@ -147,6 +179,11 @@ function upsertTitle(t) {
       merged.poster || null, merged.backdrop || null, merged.overview || null, merged.rating,
       JSON.stringify(merged.genres || []), merged.seasons ? JSON.stringify(merged.seasons) : null,
       JSON.stringify(merged.extra || {}), now());
+  // 详情补齐国家时回填采集库（存量无国家数据的片子打开详情即补上）
+  const codes = countryCodesOf(merged.extra);
+  if (codes.length) {
+    try { db.prepare('UPDATE catalog SET countries=? WHERE title_id=?').run(JSON.stringify(codes), t.id); } catch { /* 无 catalog 行忽略 */ }
+  }
   return getTitle(t.id);
 }
 
@@ -360,13 +397,16 @@ function upsertCatalogTitle(t, source) {
   const sources = row ? safeJson(row.sources || '[]', []) : [];
   if (source && !sources.includes(source)) sources.push(source);
   const ts = now();
-  db.prepare(`INSERT INTO catalog(title_id,sources,popularity,release_date,first_seen_at,last_seen_at)
-    VALUES(?,?,?,?,?,?)
+  const codes = countryCodesOf(merged.extra);
+  db.prepare(`INSERT INTO catalog(title_id,sources,popularity,release_date,first_seen_at,last_seen_at,countries)
+    VALUES(?,?,?,?,?,?,?)
     ON CONFLICT(title_id) DO UPDATE SET sources=excluded.sources,popularity=excluded.popularity,
       release_date=CASE WHEN excluded.release_date<>'' THEN excluded.release_date ELSE release_date END,
+      countries=CASE WHEN excluded.countries<>'[]' THEN excluded.countries ELSE countries END,
       last_seen_at=excluded.last_seen_at`)
     .run(t.id, JSON.stringify(sources), Number((t.extra && t.extra.popularity) || 0),
-      String((t.extra && t.extra.releaseDate) || ''), row ? row.first_seen_at : ts, ts);
+      String((t.extra && t.extra.releaseDate) || ''), row ? row.first_seen_at : ts, ts,
+      JSON.stringify(codes));
   return { isNew: !row };
 }
 
@@ -381,7 +421,7 @@ function addCatalogSource(titleId, source) {
   return true;
 }
 
-function catalogWhere({ type, genre, year, q } = {}) {
+function catalogWhere({ type, genre, year, country, q } = {}) {
   const cond = [], args = [];
   if (type === 'movie' || type === 'tv') { cond.push('t.media_type=?'); args.push(type); }
   if (genre) {
@@ -389,10 +429,23 @@ function catalogWhere({ type, genre, year, q } = {}) {
     args.push('%"name":"' + String(genre).replace(/[\\%_"]/g, c => '\\' + c) + '"%');
   }
   if (year && /^\d{4}$/.test(String(year))) { cond.push('t.year=?'); args.push(Number(year)); }
+  if (country && /^[A-Za-z]{2}$/.test(String(country))) {
+    cond.push("c.countries LIKE ? ESCAPE '\\'");
+    args.push('%"' + String(country).toUpperCase() + '"%');
+  }
   if (q) {
-    const kw = '%' + String(q).replace(/[\\%_]/g, c => '\\' + c) + '%';
-    cond.push("(t.title LIKE ? ESCAPE '\\' OR t.original_title LIKE ? ESCAPE '\\')");
-    args.push(kw, kw);
+    // 模糊查找：按空白分词，每词须命中片名/原名/别名；词内子序列匹配（输入部分字也能找，如「复联」→复仇者联盟）
+    const escLike = s => s.replace(/[\\%_]/g, c => '\\' + c);
+    const tokens = String(q).trim().split(/\s+/).filter(Boolean).slice(0, 6);
+    for (const token of tokens) {
+      const sub = '%' + escLike(token) + '%';
+      const chars = [...token.replace(/[\s·・:：\-—_]/g, '')];
+      const seq = chars.length > 1 ? '%' + chars.map(escLike).join('%') + '%' : sub;
+      cond.push("(t.title LIKE ? ESCAPE '\\' OR t.original_title LIKE ? ESCAPE '\\'"
+        + " OR t.title LIKE ? ESCAPE '\\' OR t.original_title LIKE ? ESCAPE '\\'"
+        + " OR t.extra LIKE ? ESCAPE '\\')");
+      args.push(sub, sub, seq, seq, '%"alternativeTitles":%' + sub + '%');
+    }
   }
   return { sql: cond.length ? ' WHERE ' + cond.join(' AND ') : '', args };
 }
@@ -403,14 +456,14 @@ const CATALOG_SORTS = {
   release: 'c.release_date DESC, c.popularity DESC'
 };
 /** 资源库列表：海报墙数据 + 订阅状态 + 筛选面（类型/年份） */
-function listCatalog({ type, genre, year, q, sort, limit = 60, offset = 0 } = {}) {
+function listCatalog({ type, genre, year, country, q, sort, limit = 60, offset = 0 } = {}) {
   const cap = Math.min(200, Math.max(1, Math.floor(Number(limit)) || 60));
   const off = Math.max(0, Math.floor(Number(offset)) || 0);
-  const w = catalogWhere({ type, genre, year, q });
+  const w = catalogWhere({ type, genre, year, country, q });
   const order = CATALOG_SORTS[sort] || CATALOG_SORTS.popularity;
   const base = ' FROM catalog c JOIN titles t ON t.id=c.title_id LEFT JOIN subscriptions s ON s.title_id=c.title_id';
   const total = Number(db.prepare('SELECT COUNT(*) AS c' + base + w.sql).get(...w.args).c);
-  const rows = db.prepare('SELECT t.*, c.sources, c.popularity, c.release_date, c.first_seen_at, c.last_seen_at, s.status AS sub_status'
+  const rows = db.prepare('SELECT t.*, c.sources, c.popularity, c.release_date, c.first_seen_at, c.last_seen_at, c.countries, s.status AS sub_status'
     + base + w.sql + ' ORDER BY ' + order + ' LIMIT ? OFFSET ?').all(...w.args, cap, off);
   const list = rows.map(r => ({
     ...rowToTitle(r),
@@ -418,6 +471,7 @@ function listCatalog({ type, genre, year, q, sort, limit = 60, offset = 0 } = {}
     popularity: r.popularity || 0,
     releaseDate: r.release_date || '',
     firstSeenAt: r.first_seen_at, lastSeenAt: r.last_seen_at,
+    countries: safeJson(r.countries || '[]', []),
     subscribed: !!r.sub_status, subscriptionStatus: r.sub_status || null
   }));
   // 筛选面：库内实际存在的类型与年份
@@ -427,7 +481,17 @@ function listCatalog({ type, genre, year, q, sort, limit = 60, offset = 0 } = {}
   }
   const years = db.prepare('SELECT DISTINCT t.year AS y FROM catalog c JOIN titles t ON t.id=c.title_id WHERE t.year IS NOT NULL ORDER BY t.year DESC')
     .all().map(r => r.y);
-  return { list, total, genres: [...genreSet].sort(), years };
+  // 国家筛选面：库内实际国家（代码+中文名+数量），按数量降序
+  const countryCount = new Map();
+  for (const r of db.prepare('SELECT countries FROM catalog').all()) {
+    for (const code of safeJson(r.countries || '[]', [])) {
+      if (/^[A-Z]{2}$/.test(code)) countryCount.set(code, (countryCount.get(code) || 0) + 1);
+    }
+  }
+  const countries = [...countryCount.entries()]
+    .map(([code, count]) => ({ code, name: COUNTRY_NAMES[code] || code, count }))
+    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'zh'));
+  return { list, total, genres: [...genreSet].sort(), years, countries };
 }
 function catalogStats() {
   const r = db.prepare('SELECT COUNT(*) AS total, MAX(last_seen_at) AS last_at FROM catalog').get();
