@@ -1658,8 +1658,23 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     // 本地：spawn 新进程
     assert.deepStrictEqual(upd.decideRestart(['server.js'], {}),
       { restart: true, mode: 'spawn', reason: 'local' });
+    // 飞牛新版托管循环：退出码 75 由 cmd/main 拉起，不 spawn 分离进程
+    assert.deepStrictEqual(upd.decideRestart(['server.js'], { PAN115_SUPERVISED: '1', PAN115_DATA_DIR: '/var/apps/pan115/var/data' }),
+      { restart: true, mode: 'supervised', reason: 'fnos-supervisor' });
+    assert.strictEqual(upd.RESTART_EXIT_CODE, 75);
+    // 飞牛旧版（有数据目录/TRIM 变量但无托管）：spawn + 回写 pid 文件
+    assert.deepStrictEqual(upd.decideRestart(['server.js'], { PAN115_DATA_DIR: '/var/apps/pan115/var/data' }),
+      { restart: true, mode: 'spawn', reason: 'fnos-legacy' });
+    assert.deepStrictEqual(upd.decideRestart(['server.js'], { TRIM_PKGVAR: '/var/apps/pan115/var' }),
+      { restart: true, mode: 'spawn', reason: 'fnos-legacy' });
+    // pid 文件推导：环境变量 > TRIM_PKGVAR > 数据目录上级
+    assert.strictEqual(upd.derivePidFile({ PAN115_PID_FILE: '/x/p.pid', TRIM_PKGVAR: '/v' }), '/x/p.pid');
+    assert.strictEqual(upd.derivePidFile({ TRIM_PKGVAR: '/var/apps/pan115/var' }), '/var/apps/pan115/var/pan115.pid');
+    assert.strictEqual(upd.derivePidFile({ PAN115_DATA_DIR: '/var/apps/pan115/var/data' }), '/var/apps/pan115/var/pan115.pid');
+    assert.strictEqual(upd.derivePidFile({}), null);
     // 可禁用
     assert.strictEqual(upd.decideRestart(['server.js'], { PAN115_NO_AUTO_RESTART: '1' }).restart, false);
+    assert.strictEqual(upd.decideRestart(['server.js'], { PAN115_NO_AUTO_RESTART: '1', PAN115_SUPERVISED: '1' }).restart, false);
 
     const fakeLogger = { info() {}, warn() {}, error() {} };
     const wait = ms => new Promise(r => setTimeout(r, ms));
@@ -1691,6 +1706,37 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     await wait(60);
     assert.strictEqual(spawned2, false);
     assert.strictEqual(exitCode2, 0);
+
+    // 飞牛托管模式：不 spawn，以退出码 75 退出等 cmd/main 拉起
+    let spawnedSup = false, exitCodeSup = null;
+    const dSup = upd.scheduleRestart(['server.js'], {
+      env: { PAN115_SUPERVISED: '1', PAN115_DATA_DIR: '/var/apps/pan115/var/data' },
+      delayMs: 5, force: true, logger: fakeLogger,
+      spawnFn: () => { spawnedSup = true; return { unref() {} }; },
+      exitFn: c => { exitCodeSup = c; }
+    });
+    assert.strictEqual(dSup.mode, 'supervised');
+    await wait(60);
+    assert.strictEqual(spawnedSup, false);
+    assert.strictEqual(exitCodeSup, 75);
+
+    // 飞牛旧版 spawn 模式：新进程 pid 回写 pid 文件，路径也传给新进程
+    const fsT = require('fs'), osT = require('os'), pathT = require('path');
+    const tmpVar = fsT.mkdtempSync(pathT.join(osT.tmpdir(), 'pan115-var-'));
+    let spawnEnvLegacy = null, exitCodeLegacy = null;
+    const dLegacy = upd.scheduleRestart(['server.js'], {
+      env: { PAN115_DATA_DIR: pathT.join(tmpVar, 'data') },
+      delayMs: 5, exitDelayMs: 5, force: true, logger: fakeLogger,
+      spawnFn: (cmd, args, opts) => { spawnEnvLegacy = opts.env; return { pid: 424242, unref() {} }; },
+      exitFn: c => { exitCodeLegacy = c; }
+    });
+    assert.strictEqual(dLegacy.mode, 'spawn');
+    assert.strictEqual(dLegacy.reason, 'fnos-legacy');
+    await wait(60);
+    assert.strictEqual(fsT.readFileSync(pathT.join(tmpVar, 'pan115.pid'), 'utf8').trim(), '424242');
+    assert.strictEqual(spawnEnvLegacy.PAN115_PID_FILE, pathT.join(tmpVar, 'pan115.pid'));
+    assert.strictEqual(exitCodeLegacy, 0);
+    fsT.rmSync(tmpVar, { recursive: true, force: true });
 
     // 无变化：不 spawn 不退出
     let touched = false;
