@@ -2,8 +2,8 @@
   "files": [
     {
       "name": "server.js",
-      "size": 49924,
-      "sha256": "eafaa55105282fef602bf5a5faf68b64f05e96ca616f7eaaf66f744cad97f794"
+      "size": 50402,
+      "sha256": "ce1484955ee080e32fe59dfe07a28fe74db10d18c19eeec594282bdaa0d486b5"
     },
     {
       "name": "config.js",
@@ -37,8 +37,8 @@
     },
     {
       "name": "pan115.js",
-      "size": 23353,
-      "sha256": "6a0a0ef20b6fe4dd3c54de2633e790aa71b0d0438e564a78ed34e182e23ac51c"
+      "size": 27412,
+      "sha256": "b6585593c59f13108bf3c2e750e0b65eec0acecc8114ce09dcd9bd6cc8cc6c12"
     },
     {
       "name": "pipeline.js",
@@ -107,8 +107,8 @@
     },
     {
       "name": "plugin.js",
-      "size": 25690,
-      "sha256": "cc74534a92bdedfbb1f55c601fff74c6bff3927bd1f2f9869ff96fd9b9f1b450"
+      "size": 29852,
+      "sha256": "6274e4420ac6b4f16514221f497577442634ca7b02e686107178011cef711acd"
     },
     {
       "name": "update.js",
@@ -117,23 +117,23 @@
     },
     {
       "name": "PLUGIN.md",
-      "size": 6622,
-      "sha256": "206a3822814ebae94b6baa139f7405eba151bc60d37a17ac06d2cc78530f516e"
+      "size": 8759,
+      "sha256": "390a5d5c346c177647125ad912195e1e462091812b354d7f1d9ca6c4ab91dd68"
     },
     {
       "name": "public/app.js",
-      "size": 133671,
-      "sha256": "16ed92de2d234ee6e664562d121317212c37dea25f3e6881028fc2a72ba499b8"
+      "size": 135569,
+      "sha256": "75f9c19e0cae0f2f2cb60ea4da793ea5437496eb9f85a90573a850124757c96d"
     },
     {
       "name": "public/style.css",
-      "size": 50785,
-      "sha256": "c7ac733368557cfb4a543c78b7fee7e69d0fa2911b5b7685bf4c9ffcb15fa1bf"
+      "size": 51223,
+      "sha256": "af24b7d92fa558f7449d46ce82edabc57e4c93caa297ae767ed77ef0166e0986"
     },
     {
       "name": "public/index.html",
       "size": 6676,
-      "sha256": "d8dd61e4d04010510226398bff9d73ed9ac39097bbdd36e67cd96378989ee0d7"
+      "sha256": "ac3cff476237afd968123ded8e5cfa2d155666dc013f2d593c5c832576ae20ae"
     },
     {
       "name": "public/vendor/artplayer.js",
