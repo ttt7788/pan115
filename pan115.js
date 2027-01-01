@@ -104,6 +104,10 @@ async function callOnce(pathname, acct, { method = 'GET', query = null, form = n
  * opts.accountId 指定账号时只用该端（刷新状态用）。
  */
 async function call(pathname, opts = {}) {
+  return (await callWithAccount(pathname, opts)).j;
+}
+/** 同 call，但返回实际使用的登录端（离线 sign/time 必须与后续请求同端） */
+async function callWithAccount(pathname, opts = {}) {
   const accounts = config.orderPan115Accounts(config.pan115Accounts());
   const list = opts.accountId ? accounts.filter(a => a.id === opts.accountId) : accounts;
   if (!list.length) throw makeError('115 未登录，请在设置页扫码登录', 'BAD_COOKIE');
@@ -118,7 +122,7 @@ async function call(pathname, opts = {}) {
         else throw e;
       }
       config.markPan115Account(acct.id, true);
-      return j;
+      return { j, accountId: acct.id };
     } catch (e) {
       lastErr = e;
       const authFail = e.code === 'BAD_COOKIE' || AUTH_ERRNOS.has(Number(e.errno));
@@ -163,18 +167,38 @@ async function listDir(cid, { limit = 0 } = {}) {
   return { count, list: limit ? all.slice(0, limit) : all };
 }
 
-/** 递归列出目录下全部文件（有界） */
-async function listRecursive(cid, maxFiles = 2000) {
+/**
+ * 递归列出目录下全部文件（有界）：文件数、目录数、深度都有上限，
+ * 目录去重防环/重复展开；触顶时记警告并截断，不无限拉取打爆接口。
+ */
+async function listRecursive(cid, maxFiles = 2000, opts = {}) {
+  const maxDirs = Number(opts.maxDirs) > 0 ? Number(opts.maxDirs) : 1000;
+  const maxDepth = Number(opts.maxDepth) > 0 ? Number(opts.maxDepth) : 12;
   const out = [];
-  const queue = [String(cid)];
+  const seenFiles = new Set();
+  const seenDirs = new Set([String(cid)]);
+  const queue = [{ id: String(cid), depth: 0 }];
+  let dirsVisited = 0;
+  let truncated = '';
   while (queue.length && out.length < maxFiles) {
-    const dir = queue.shift();
+    if (dirsVisited >= maxDirs) { truncated = '目录数超过上限 ' + maxDirs; break; }
+    const { id: dir, depth } = queue.shift();
+    dirsVisited++;
     const { list } = await listDir(dir);
     for (const e of list) {
-      if (e.isDir) queue.push(e.id);
-      else { out.push(e); if (out.length >= maxFiles) break; }
+      if (e.isDir) {
+        if (depth + 1 > maxDepth) { truncated = truncated || '目录深度超过上限 ' + maxDepth; continue; }
+        if (seenDirs.has(e.id)) continue;
+        seenDirs.add(e.id);
+        queue.push({ id: e.id, depth: depth + 1 });
+      } else if (!seenFiles.has(e.id)) {
+        seenFiles.add(e.id);
+        out.push(e);
+        if (out.length >= maxFiles) { truncated = truncated || '文件数超过上限 ' + maxFiles; break; }
+      }
     }
   }
+  if (truncated) logger.warn('pan115', '递归列目录已截断（' + truncated + '），已列 ' + dirsVisited + ' 个目录、' + out.length + ' 个文件');
   return out;
 }
 
@@ -211,32 +235,57 @@ async function ensurePath(parts) {
   return { cid: pid, cids };
 }
 
-async function move(targetCid, fileIds) {
-  const ids = (Array.isArray(fileIds) ? fileIds : [fileIds]).map(String).filter(Boolean);
-  if (!ids.length) return { moved: 0 };
-  for (let i = 0; i < ids.length; i += 100) {
-    const form = { pid: String(targetCid || 0) };
-    ids.slice(i, i + 100).forEach((id, k) => { form['fid[' + k + ']'] = id; });
-    await call('/files/move', { method: 'POST', form });
+/** 批量分批执行：去重后逐批尝试，某批失败不放弃其余批次；
+ * 全部成功返回计数；有失败抛错并带已成功数与失败 id（partial），调用方据此报告 */
+async function batchCall(ids, runBatch) {
+  const unique = [...new Set((Array.isArray(ids) ? ids : [ids]).map(String).filter(Boolean))];
+  let done = 0;
+  const failedIds = [];
+  let firstErr = null;
+  for (let i = 0; i < unique.length; i += 100) {
+    const batch = unique.slice(i, i + 100);
+    try {
+      await runBatch(batch);
+      done += batch.length;
+    } catch (e) {
+      if (!firstErr) firstErr = e;
+      failedIds.push(...batch);
+    }
   }
-  return { moved: ids.length };
+  return { unique, done, failedIds, firstErr };
+}
+function partialError(firstErr, done, failedIds, verb) {
+  const e = firstErr;
+  e.partial = { done, failedIds };
+  e.message = verb + '部分成功：已完成 ' + done + ' 个，失败 ' + failedIds.length + ' 个（' + firstErr.message + '）';
+  return e;
+}
+
+async function move(targetCid, fileIds) {
+  const { done, failedIds, firstErr } = await batchCall(fileIds, async batch => {
+    const form = { pid: String(targetCid || 0) };
+    batch.forEach((id, k) => { form['fid[' + k + ']'] = id; });
+    await call('/files/move', { method: 'POST', form });
+  });
+  if (firstErr) throw partialError(firstErr, done, failedIds, '移动');
+  return { moved: done, failed: [] };
 }
 
 /** 删除文件请求表单（fid[0]=...），导出供自检 */
 function buildDeleteForm(fileIds) {
   const form = {};
-  (fileIds || []).map(String).filter(Boolean).forEach((id, k) => { form['fid[' + k + ']'] = id; });
+  [...new Set((fileIds || []).map(String).filter(Boolean))]
+    .forEach((id, k) => { form['fid[' + k + ']'] = id; });
   return form;
 }
 
-/** 删除 115 网盘文件（进回收站）；分批 100 个 */
+/** 删除 115 网盘文件（进回收站）；分批 100 个，去重，部分成功信息见 partialError */
 async function deleteFiles(fileIds) {
-  const ids = [...new Set((Array.isArray(fileIds) ? fileIds : [fileIds]).map(String).filter(Boolean))];
-  if (!ids.length) return { deleted: 0 };
-  for (let i = 0; i < ids.length; i += 100) {
-    await call('/files/delete', { method: 'POST', form: buildDeleteForm(ids.slice(i, i + 100)) });
-  }
-  return { deleted: ids.length };
+  const { done, failedIds, firstErr } = await batchCall(fileIds, async batch => {
+    await call('/files/delete', { method: 'POST', form: buildDeleteForm(batch) });
+  });
+  if (firstErr) throw partialError(firstErr, done, failedIds, '删除');
+  return { deleted: done, failed: [] };
 }
 
 
@@ -551,27 +600,33 @@ function buildOfflineAddForm(magnet, wpPathId, sign, time) {
   return { url: String(magnet), wp_path_id: String(wpPathId || 0), sign: String(sign), time: String(time) };
 }
 async function offlineSpace() {
-  const j = await call('/?ct=offline&ac=space', { base: OFFLINE_BASE });
-  return parseOfflineSpace(j);
+  const { j, accountId } = await callWithAccount('/?ct=offline&ac=space', { base: OFFLINE_BASE });
+  return { ...parseOfflineSpace(j), accountId };
 }
+const isAuthError = e => e && (e.code === 'BAD_COOKIE' || AUTH_ERRNOS.has(Number(e.errno)));
 async function offlineAddTask(magnet, wpPathId) {
-  const { sign, time } = await offlineSpace();
-  let j;
-  try {
-    j = await call('/web/lixian/?ct=lixian&ac=add_task_url', {
-      method: 'POST', base: OFFLINE_BASE,
-      form: buildOfflineAddForm(magnet, wpPathId, sign, time)
-    });
-  } catch (e) {
-    throw makeError(offlineErrorText(Number(e.errno) || 0, e.message), e.code || 'OFFLINE_FAILED', { errno: e.errno });
+  // sign/time 与添加请求必须同一登录端：固定 accountId；该端失效则整轮重取 sign 再试一次
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const { sign, time, accountId } = await offlineSpace();
+    let j;
+    try {
+      j = await call('/web/lixian/?ct=lixian&ac=add_task_url', {
+        method: 'POST', base: OFFLINE_BASE, accountId,
+        form: buildOfflineAddForm(magnet, wpPathId, sign, time)
+      });
+    } catch (e) {
+      if (isAuthError(e) && attempt === 0) continue;
+      throw makeError(offlineErrorText(Number(e.errno) || 0, e.message), e.code || 'OFFLINE_FAILED', { errno: e.errno });
+    }
+    const d = j.data || j;
+    return {
+      ok: true,
+      infoHash: String(d.info_hash || d.hash || '').toLowerCase(),
+      name: String(d.name || d.file_name || ''),
+      taskId: String(d.task_id || d.id || '')
+    };
   }
-  const d = j.data || j;
-  return {
-    ok: true,
-    infoHash: String(d.info_hash || d.hash || '').toLowerCase(),
-    name: String(d.name || d.file_name || ''),
-    taskId: String(d.task_id || d.id || '')
-  };
+  throw makeError('115 登录已失效，请重新扫码登录', 'BAD_COOKIE');
 }
 function parseOfflineTaskList(j) {
   const d = (j && (j.data || j)) || {};
@@ -587,11 +642,19 @@ function parseOfflineTaskList(j) {
   }));
 }
 async function offlineTaskList() {
-  const { sign, time } = await offlineSpace();
-  const j = await call('/web/lixian/?ct=lixian&ac=task_lists', {
-    base: OFFLINE_BASE, query: { page: 1, sign, time }
-  });
-  return parseOfflineTaskList(j);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const { sign, time, accountId } = await offlineSpace();
+    try {
+      const j = await call('/web/lixian/?ct=lixian&ac=task_lists', {
+        base: OFFLINE_BASE, accountId, query: { page: 1, sign, time }
+      });
+      return parseOfflineTaskList(j);
+    } catch (e) {
+      if (isAuthError(e) && attempt === 0) continue;
+      throw e;
+    }
+  }
+  throw makeError('115 登录已失效，请重新扫码登录', 'BAD_COOKIE');
 }
 /** 任务是否完成：status 2 为完成（115 约定），或进度 100 */
 function offlineTaskDone(t) { return !!t && (t.status === 2 || t.percent >= 100); }
