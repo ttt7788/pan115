@@ -113,6 +113,15 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.strictEqual(search.extractReceiveCode('https://pan.baidu.com/s/1abc#d4e5', ''), 'd4e5');
     assert.strictEqual(search.classifyUrl('magnet:?xt=urn:btih:ABC123').panType, 'magnet');
     assert.strictEqual(search.classifyUrl('https://example.com/s/abc'), null);
+    // host 白名单严格校验：子串冒充 115 的一律不认
+    assert.strictEqual(search.classifyUrl('https://pan.xunlei.com/s/VOabc?pwd=LGSB').panType, 'xunlei');
+    assert.strictEqual(search.classifyUrl('https://x115.com/s/abc123'), null, 'x115.com 不是 115');
+    assert.strictEqual(search.classifyUrl('https://115.com.evil.com/s/abc123'), null, '115.com.evil.com 不是 115');
+    assert.strictEqual(search.classifyUrl('https://pan.xunlei.com/s/VOabc?url=https://115.com/s/swabc').panType, 'xunlei', '迅雷链接里嵌 115 地址仍是迅雷');
+    assert.strictEqual(search.classifyUrl('https://115.com/s/swabc123?password=a1b2').panType, '115');
+    // 插件入库兜底：非 115 非磁力丢弃
+    assert.strictEqual(search.pluginResource({ url: 'https://pan.xunlei.com/s/VOabc?pwd=LGSB', name: '菜鸟老警 全7季 迅雷', source: '老九网盘' }), null, '插件迅雷链接入库被拒');
+    assert.strictEqual(search.pluginResource({ url: 'https://pan.quark.cn/s/xyz', name: '夸克条目', source: '某插件' }), null, '插件夸克链接入库被拒');
   });
 
   console.log('整理计划');
@@ -2867,7 +2876,8 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
         fetch: async (url) => {
           const u = String(url);
           const body = u.includes('/r/AbC123')
-            ? '<h2>网盘资源 (3)</h2><a href="https://115.com/s/swabc123?password=<redacted>">115网盘</a> 提取码：a1b2 '
+            ? '<h2>网盘资源 (4)</h2><div>迅雷网盘 <a href="https://pan.xunlei.com/s/VOxyz?pwd=LGSB">迅雷下载</a> 提取码：LGSB</div>'
+              + '<div>115网盘 <a href="https://115.com/s/swabc123?password=<redacted>">115网盘</a> 提取码：a1b2</div>'
               + '<a href="https://pan.quark.cn/s/xyz">夸克网盘</a> '
               + '<span>magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=自检片</span>'
             : searchHtml;
@@ -2877,9 +2887,23 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
       lj.activate(ctx);
       assert.ok(sourceFn, '注册了搜索源');
       const out = await sourceFn({ title: '自检片', keyword: '自检片', year: 2026, mediaType: 'movie' });
-      assert.strictEqual(out.length, 2, '只收 115+磁力，夸克忽略、旧年份条目不打开');
-      assert.ok(out[0].url.includes('115.com/s/swabc123') && out[0].receiveCode === 'a1b2', '115 链接与提取码');
+      assert.strictEqual(out.length, 2, '只收 115+磁力，迅雷/夸克忽略、旧年份条目不打开');
+      assert.ok(out[0].url.includes('115.com/s/swabc123') && out[0].receiveCode === 'a1b2', '115 链接与提取码（不串迅雷提取码）');
+      assert.ok(!out.some(x => /xunlei|quark/i.test(x.url)), '迅雷/夸克链接不返回');
       assert.ok(out[1].url.startsWith('magnet:?xt=urn:btih:'), '磁力');
+      // 严格校验：冒充 115 的 host、其他平台分区里的链接一律拒
+      assert.strictEqual(lj._test.parse115Share('https://pan.xunlei.com/s/VOabc?pwd=LGSB'), null, '迅雷链接不是 115');
+      assert.strictEqual(lj._test.parse115Share('https://x115.com/s/abc123'), null);
+      assert.strictEqual(lj._test.parse115Share('https://115.com.evil.com/s/abc123'), null);
+      assert.ok(lj._test.parse115Share('https://115.com/s/swabc123'), '真 115 链接通过');
+      const xunleiOnly = lj._test.parseDetailHtml(
+        '<div>迅雷网盘 <a href="https://pan.xunlei.com/s/VOxyz?pwd=LGSB">迅雷下载</a> 提取码：LGSB</div>',
+        '菜鸟老警 全7季 迅雷 英语中字 2018-2025 1080P', true);
+      assert.strictEqual(xunleiOnly.length, 0, '只有迅雷分区的详情页返回 0 条');
+      const stray = lj._test.parseDetailHtml(
+        '<div>迅雷网盘资源 <a href="https://115.com/s/swstray1">下载</a> 提取码：LGSB</div>',
+        '菜鸟老警 全7季 迅雷', true);
+      assert.strictEqual(stray.length, 0, '迅雷分区里的链接不配标题返回');
     });
   } finally {
     for (const id of ['check-search', 'check-bad', 'check-evil', 'check-online', 'telegram', 'check-tool', 'check-tool2', 'check-schedule', 'check-schedule2']) {
