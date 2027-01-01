@@ -45,7 +45,7 @@
     {
       "id": "laojiu",
       "name": "老九网盘",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": "115影库",
       "description": "搜索老九网盘（pan.l9.lc）公开页面的 115 网盘与磁力资源。不用官方 API、免登录，解析搜索页与详情页链接。",
       "downloadUrl": "https://raw.githubusercontent.com/ttt7788/pan115/main/plugins-dist/laojiu.zip",
