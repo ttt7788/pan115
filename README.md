@@ -1,6 +1,6 @@
 # 115影库
 
-精简的 115 网盘影视应用：一个大搜索框，TMDB 找片 → TG + 盘搜只找 115 资源 →
+精简的 115 网盘影视应用：一个大搜索框，TMDB 找片 → 插件（TG 频道/Gying 等）+ 盘搜只找 115 资源 →
 订阅/点链接转存（同一流水线）→ 整理分类 → 生成 STRM（302 反代播放）。
 首页为 Netflix 式 Hero 轮播 + 横向海报行（布局思路借鉴 MIT 项目 Minerchu/dongguaTV，原生实现）。
 
@@ -23,8 +23,7 @@ node check.js                        # 自检（mock，不碰真实网盘）
 | `pan115Cookie` | 旧版手动 115 Cookie（兼容保留）；推荐在设置页扫码多端登录 |
 | `pan115Accounts` | 扫码登录的 115 多端账号（多端同时在线、互不踢下线，自动使用在线端） |
 | `wash` | 洗版策略：多维画质判定（分辨率/HDR/片源/编码/音频/帧率/字幕，`dimensions` 顺序即优先级）、`excludeCam` 排除枪版、体积策略 |
-| `tgChannels` | TG 公开频道名列表（资源搜索来源） |
-| `pansouChannels` | 盘搜式搜索频道（并发搜索，默认 tgsearchers7） |
+| TG 频道 | 已改为插件：插件中心在线安装「TG 频道搜索」，旧 `tgChannels`/`pansouChannels` 配置首次安装自动迁移 |
 | `pansouApiUrl` | 可选 PanSou API 地址，留空关闭，接口不可用自动降级 |
 | `rootDirName` | 115 网盘根目录名，默认「115影库」，首次订阅自动创建 |
 | `publicBaseUrl` | STRM 播放地址前缀，留空用订阅时的访问地址 |
@@ -67,7 +66,7 @@ node check.js                        # 自检（mock，不碰真实网盘）
 
 ## 模块
 
-`server.js` 路由与登录 · `tmdb.js` TMDB · `search.js` TG+盘搜 ·
+`server.js` 路由与登录 · `tmdb.js` TMDB · `search.js` 盘搜+插件搜索聚合 ·
 `pan115.js` 115 接口 · `pipeline.js` 订阅流水线 · `organize.js` 分类命名 ·
 `strm.js` STRM 生成 · `metadata.js` 海报/NFO 补齐 · `subtitle.js` 字幕下载 ·
 `logger.js` 结构化日志 · `db.js` 本地库（复合身份 movie:/tv:） · `public/` 前端
