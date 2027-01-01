@@ -484,10 +484,19 @@ function normalizeOnlineEntry(raw) {
   };
 }
 
-/** 拉取在线插件索引并标注本机安装状态（未安装/已安装/可升级） */
+/** 给 GitHub raw 地址加时间戳防 CDN/代理缓存（新插件发布后索引不更新的常见原因） */
+function cacheBust(url) {
+  return url + (url.includes('?') ? '&' : '?') + 't=' + Date.now();
+}
+const NO_CACHE_HEADERS = { 'Cache-Control': 'no-cache', Pragma: 'no-cache' };
+
+/** 拉取在线插件索引并标注本机安装状态（未安装/已安装/可升级）；每次拉取都防缓存，刷新即最新 */
 async function onlineList(fetchImpl) {
   const doFetch = fetchImpl || require('./proxy-fetch').proxyFetch;
-  const resp = await doFetch(ONLINE_INDEX_URL, { signal: AbortSignal.timeout(30000) });
+  const resp = await doFetch(cacheBust(ONLINE_INDEX_URL), {
+    headers: NO_CACHE_HEADERS,
+    signal: AbortSignal.timeout(30000)
+  });
   if (!resp.ok) throw new Error('在线插件索引拉取失败 HTTP ' + resp.status + '（检查统一代理或稍后再试）');
   const data = await resp.json().catch(() => null);
   const entries = (data && Array.isArray(data.plugins) ? data.plugins : [])
@@ -512,7 +521,10 @@ async function installOnline(id, fetchImpl) {
   const entry = entries.find(e => e.id === id);
   if (!entry) throw new Error('在线索引里没有这个插件：' + id);
   logger.info('plugin', '在线安装插件：「' + entry.name + '」v' + entry.version);
-  return installFromUrl(entry.downloadUrl, fetchImpl);
+  // zip 同样防缓存，避免装到 CDN 里的旧版本包
+  const doFetch = fetchImpl || require('./proxy-fetch').proxyFetch;
+  return installFromUrl(cacheBust(entry.downloadUrl), (url, opts) =>
+    doFetch(url, { ...opts, headers: { ...NO_CACHE_HEADERS, ...(opts && opts.headers) } }));
 }
 
 module.exports = {
