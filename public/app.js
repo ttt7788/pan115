@@ -1210,6 +1210,7 @@ async function renderPlugins() {
   let onlineLoaded = false;
   let installedError = '';
   let onlineError = '';
+  let appVersion = '';
 
   function closeModal() { modal.classList.add('hidden'); modalBody.innerHTML = ''; }
   modal.addEventListener('click', e => { if (e.target === modal) closeModal(); });
@@ -1336,6 +1337,10 @@ async function renderPlugins() {
         : `<span class="plugin-state ${local.enabled ? 'on' : ''}">${local.enabled ? '已启用' : '已禁用'}</span>`)
       : '<span class="plugin-state">未安装</span>';
     const upgradeBadge = upgradable ? `<span class="plugin-state upgrade">可升级 v${esc(remote.version)}</span>` : '';
+    // 主程序版本不足：卡片直接提示先一键更新主程序（后端安装/启用也会拦截并写日志）
+    const minApp = (remote && remote.minAppVersion) || (local && local.minAppVersion) || '';
+    const incompatible = (remote && remote.appCompatible === false) || (local && local.appCompatible === false);
+    const compatBadge = incompatible ? `<span class="plugin-state bad">需主程序 v${esc(minApp || '新版')}</span>` : '';
     const perms = local ? (local.permissions || []) : (remote.permissions || ['resource']);
     return `
       <article class="plugin-card ${local ? 'plugin-card-click' : ''}" data-plugin-card="${esc(p.id)}" ${local ? 'title="点击打开设置"' : ''}>
@@ -1346,7 +1351,7 @@ async function renderPlugins() {
               <strong>${esc(p.name)}</strong>
               <span class="plugin-ver">v${esc(p.version || '-')}</span>
             </div>
-            <div class="plugin-card-sub">${p.author ? `<span>${esc(p.author)}</span>` : ''}${state}${upgradeBadge}</div>
+            <div class="plugin-card-sub">${p.author ? `<span>${esc(p.author)}</span>` : ''}${state}${upgradeBadge}${compatBadge}</div>
           </div>
           ${local ? `<label class="plugin-switch" title="启用/禁用">
             <input type="checkbox" data-plugin-toggle ${local.enabled ? 'checked' : ''}>
@@ -1358,10 +1363,12 @@ async function renderPlugins() {
           ${perms.map(x => `<span class="tag">${esc(PLUGIN_PERM_TEXT[x] || x)}</span>`).join('')}
         </div>
         ${local && local.error ? `<p class="plugin-error">${esc(local.error)}</p>` : ''}
+        ${incompatible && !(local && local.error) ? `<p class="plugin-error">请先一键更新主程序（当前 v${esc(appVersion || '-')}），再安装/更新插件。</p>` : ''}
         <div class="plugin-card-actions">
           ${local ? '<button type="button" class="ghost-btn" data-plugin-settings>设置</button>' : ''}
-          ${!local ? '<button type="button" class="primary-btn" data-plugin-install>安装</button>' : ''}
-          ${upgradable ? `<button type="button" class="primary-btn" data-plugin-install>升级到 v${esc(remote.version)}</button>` : ''}
+          ${!local && !incompatible ? '<button type="button" class="primary-btn" data-plugin-install>安装</button>' : ''}
+          ${upgradable && !incompatible ? `<button type="button" class="primary-btn" data-plugin-install>升级到 v${esc(remote.version)}</button>` : ''}
+          ${incompatible && (!local || upgradable) ? '<button type="button" class="primary-btn" data-plugin-need-update>先更新主程序</button>' : ''}
         </div>
       </article>`;
   }
@@ -1400,6 +1407,11 @@ async function renderPlugins() {
         } catch (err) { toast(err.message); }
         loadAll();
       });
+      const needUpdateBtn = card.querySelector('[data-plugin-need-update]');
+      if (needUpdateBtn) needUpdateBtn.addEventListener('click', () => {
+        toast('请先一键更新主程序，再安装/更新插件');
+        location.hash = '#/settings';
+      });
       const installBtn = card.querySelector('[data-plugin-install]');
       if (installBtn) installBtn.addEventListener('click', async () => {
         const label = installBtn.textContent;
@@ -1423,7 +1435,7 @@ async function renderPlugins() {
     if (seq !== routeSeq) return;
     installedLoaded = true;
     onlineLoaded = true;
-    if (localResult.status === 'fulfilled') { installed = localResult.value.list || []; installedError = ''; }
+    if (localResult.status === 'fulfilled') { installed = localResult.value.list || []; appVersion = localResult.value.appVersion || appVersion; installedError = ''; }
     else installedError = localResult.reason.message;
     if (onlineResult.status === 'fulfilled') { online = onlineResult.value.list || []; onlineError = ''; }
     else onlineError = onlineResult.reason.message;
@@ -1623,7 +1635,7 @@ async function renderSettings() {
   app.innerHTML = '<h2 class="section-title">设置</h2>' + loading();
   let qrPoll = null;
   try {
-    const { settings: s } = await api('/api/settings');
+    const { settings: s, appVersion } = await api('/api/settings');
     if (seq !== routeSeq) return;
     const { apps, defaultApp } = await api('/api/pan115/qr/apps');
     const F = {
@@ -1692,6 +1704,7 @@ async function renderSettings() {
         </div>
         <button class="primary-btn save-tab" data-save="basic">保存基本设置</button>
         <button class="ghost-btn" id="code-update" type="button">一键更新代码</button>
+        <span class="muted">主程序版本 v${esc(appVersion || '-')}</span>
         <span class="muted" id="code-update-result"></span>
         <div class="update-progress hidden" id="code-update-progress" aria-live="polite">
           <div class="update-progress-track"><div class="update-progress-bar" id="code-update-bar"></div></div>
