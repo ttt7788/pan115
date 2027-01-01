@@ -2521,7 +2521,7 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
       id: type + ':' + id, tmdbId: id, mediaType: type, title, originalTitle: title, year,
       poster: 'https://image.tmdb.org/t/p/w500/x.jpg', backdrop: null, overview: '简介' + title,
       rating, genres: genres.map((name, i) => ({ id: i + 1, name })),
-      extra: { popularity: pop, releaseDate: year + '-01-02', genreIds: [] }
+      extra: { popularity: pop, releaseDate: year + '-01-02', genreIds: [], countryCodes: id === 999803 ? ['JP'] : ['CN'] }
     });
     // 已有订阅条目带详情数据，采集刷新不能覆盖演职/季信息
     const exist = mk(999801, 'tv', '采集已有剧', 2026, 10, 8.0, ['剧情']);
@@ -2564,6 +2564,20 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
       const tvs = db.listCatalog({ type: 'tv', q: '采集已有' });
       assert.strictEqual(tvs.list[0].subscribed, true, '已订阅状态显示');
       assert.ok(tvs.genres.includes('剧情') && tvs.years.includes(2026), '筛选面');
+      // 国家筛选：代码存 catalog、中文名筛选面、组合筛选
+      assert.strictEqual(db.listCatalog({ country: 'JP', q: '采集' }).total, 1, '按国家筛选');
+      assert.strictEqual(db.listCatalog({ country: 'CN', type: 'movie', q: '采集' }).total, 1, '国家+类型组合');
+      const facet = db.listCatalog({ q: '采集' }).countries;
+      assert.ok(facet.some(c => c.code === 'CN' && c.name === '中国') && facet.some(c => c.code === 'JP' && c.name === '日本'), '国家筛选面中文名');
+      // 详情回填：存量无国家 -> upsertTitle 带 countries 中文名回填 catalog
+      db.db.prepare("UPDATE catalog SET countries='[]' WHERE title_id='movie:999803'").run();
+      const backfill = db.getTitle('movie:999803');
+      db.upsertTitle({ ...backfill, extra: { ...backfill.extra, countries: ['日本'] } });
+      assert.strictEqual(db.listCatalog({ country: 'JP', q: '采集' }).total, 1, '详情补齐回填国家');
+      // 模糊查找：子序列（部分字）、分词、大小写不敏感
+      assert.strictEqual(db.listCatalog({ q: '采热片' }).total, 1, '子序列模糊');
+      assert.strictEqual(db.listCatalog({ q: '采集 热门' }).total, 1, '分词模糊');
+      assert.strictEqual(db.listCatalog({ q: '采集 不存在词' }).total, 0, '分词须全命中');
       assert.ok(db.catalogStats().total >= 3);
       // 到点判断：开关关不采；开且过点未采则采
       config.save({ catalog: { enabled: false, hour: 0, pages: 1 } });
@@ -2601,7 +2615,7 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(appJs.includes("location.hash = '#/find'"), '无站内历史时回找片子');
     assert.ok(appJs.includes('pendingScrollRestore') && appJs.includes('scrollPositions'), '返回恢复滚动位置');
     assert.ok(css.includes('.detail-back-row') && css.includes('.detail-back'), '浅色胶囊样式');
-    assert.ok(html.includes('/app.js?v=20270101-2300') && html.includes('/style.css?v=20270101-2300'), '静态版本已更新');
+    assert.ok(html.includes('/app.js?v=20270101-2320') && html.includes('/style.css?v=20270101-2320'), '静态版本已更新');
   });
 
   ok('详情页资源按渠道分区显示（网盘+磁力，行内不显示来源）', () => {
