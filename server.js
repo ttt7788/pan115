@@ -365,8 +365,16 @@ const server = http.createServer(async (req, res) => {
     }
     if (pathname === '/api/update/pull' && req.method === 'POST') {
       if (!authed) return sendJson(res, 401, { error: '请先登录' });
-      // 后台执行并立即返回状态，前端轮询 /api/update/status 显示进度；进行中重复点击返回当前状态
       const c = config.get();
+      // 必须先检查到新版本才能更新：未检查/已过期/已是最新一律拒绝（进行中重复点击除外，返回当前状态）
+      if (codeUpdate.getUpdateStatus().state !== 'running') {
+        const gate = codeUpdate.assertCanUpdate(c.updateSource);
+        if (!gate.ok) {
+          logger.warn('update', '一键更新被拒绝：' + gate.error);
+          return sendJson(res, 409, { error: gate.error });
+        }
+      }
+      // 后台执行并立即返回状态，前端轮询 /api/update/status 显示进度；进行中重复点击返回当前状态
       const status = codeUpdate.startUpdate(c.updateSource, updateKey(), {
         onDone: r => {
           const decision = codeUpdate.decideRestart(r.updated);
@@ -481,7 +489,16 @@ const server = http.createServer(async (req, res) => {
         const channels = {};
         for (const r of found115) channels[r.source || '其他渠道'] = (channels[r.source || '其他渠道'] || 0) + 1;
         if (magnets.length) channels['磁力'] = magnets.length;
-        cacheRow = db.setResourceSearchCache(id, channels, magnets);
+        if (found115.length || magnets.length) {
+          // 只缓存有资源的结果
+          cacheRow = db.setResourceSearchCache(id, channels, magnets);
+        } else if (!list.length) {
+          // 本次没搜到、本地也没有存量资源：不写缓存并清掉旧空缓存，下次打开重新搜索
+          db.deleteResourceSearchCache(id);
+          cacheRow = null;
+          logger.info('search', '《' + title.title + '》本次未搜到资源，不缓存，下次打开将重新搜索');
+        }
+        // 本次没搜到新资源但本地有存量资源：保留原缓存（显示的仍是已有资源），不拿空结果覆盖
         // 等待资源的订阅：真有新资源补充进来才自动重试流水线
         const sub = db.getSubscription(id);
         if (sub && sub.status === 'waiting' && list.some(r => !r.dead && !beforeCodes.has(r.shareCode))) {
@@ -491,9 +508,11 @@ const server = http.createServer(async (req, res) => {
       const items = publicResources(list, title); // 坏链标记实时读库，缓存显示与坏链状态同步
       const groups = resourceGroup.groupResources(items, title, config.get().wash);
       const cache = {
-        searchedAt: cacheRow ? cacheRow.searchedAt : Date.now(),
+        // 无缓存（没搜到资源）时 searchedAt 为 null，前端据此提示未缓存、下次自动重新搜索
+        searchedAt: cacheRow ? cacheRow.searchedAt : null,
+        cached: !!cacheRow,
         ttlHours, fromCache,
-        expired: !cacheRow || (Date.now() - cacheRow.searchedAt > ttlHours * 3600 * 1000),
+        expired: !!cacheRow && (Date.now() - cacheRow.searchedAt > ttlHours * 3600 * 1000),
         channels: cacheRow ? (cacheRow.channels || {}) : {}
       };
       return sendJson(res, 200, { total: items.length, items, groups, magnets, cache });
