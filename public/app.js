@@ -1086,7 +1086,7 @@ const LOG_LEVELS = [['all', '全部级别'], ['info', '信息'], ['warn', '警�
 let logTimer = null;
 
 /* ---------------- 插件中心（资源搜索插件） ---------------- */
-const PLUGIN_PERM_TEXT = { resource: '资源搜索', network: '网络请求', config: '插件配置', action: '工具动作', pan115: '115 网盘' };
+const PLUGIN_PERM_TEXT = { resource: '资源搜索', network: '网络请求', config: '插件配置', action: '工具动作', pan115: '115 网盘', schedule: '定时任务' };
 function pluginConfigFieldHtml(p, f) {
   const v = p.config[f.key] === undefined ? f.default : p.config[f.key];
   const id = 'pcfg-' + p.id + '-' + f.key;
