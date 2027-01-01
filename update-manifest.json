@@ -1,6 +1,13 @@
 {
-  "version": "1.6.0",
+  "version": "1.6.1",
   "changelog": [
+    {
+      "version": "1.6.1",
+      "items": [
+        "资源缓存更严谨：只有搜到资源（115 或磁力）才缓存，没搜到不缓存、下次打开自动重新搜索，已有空结果缓存自动清理",
+        "更新更严谨：必须先检查到新版本才能一键更新，未检查或已是最新时按钮禁用，后端同样校验拒绝绕过"
+      ]
+    },
     {
       "version": "1.6.0",
       "items": [
@@ -72,8 +79,8 @@
   "files": [
     {
       "name": "server.js",
-      "size": 57255,
-      "sha256": "d93b51e526bbc5462065a47309eb73ff6f6ab65ce70d8e7a76649e6ecbe9baba"
+      "size": 58443,
+      "sha256": "647647f539c8a3990048a9d6f423dfb6f75ba7bc7cda50b42648af5bac8077dd"
     },
     {
       "name": "config.js",
@@ -82,8 +89,8 @@
     },
     {
       "name": "db.js",
-      "size": 32639,
-      "sha256": "96a0f66d1bba03e0784d2d013a2fc4b13b1ffcdac20d171ec6f1daae5b92492a"
+      "size": 33666,
+      "sha256": "a05c4257f5cd3ffcbdb07bc778ebbef469c8d715acc0a27031e5f7c0b9408092"
     },
     {
       "name": "logger.js",
@@ -112,8 +119,8 @@
     },
     {
       "name": "pipeline.js",
-      "size": 87259,
-      "sha256": "34e9456e3b2f67d8dcffb4090d8b6f24e070b76e3a79186e779404927779dca7"
+      "size": 87430,
+      "sha256": "29e0d31b248ed5066d3b96f27c5ed19e06480cb586f348351f8a1631b6c17202"
     },
     {
       "name": "quality.js",
@@ -137,8 +144,8 @@
     },
     {
       "name": "CHANGELOG.md",
-      "size": 2272,
-      "sha256": "db5cc4f8c962f0e1eb140c4276f719c581520f5fb3a07b8d7ef2c8d7e731accc"
+      "size": 2586,
+      "sha256": "64f91eb565b7dca04edf67b85887a4f38c62bf801c3d94dec1279607fd6f4c6c"
     },
     {
       "name": "play-proxy.js",
@@ -187,13 +194,13 @@
     },
     {
       "name": "update.js",
-      "size": 22864,
-      "sha256": "130927e7e00ba940dcea2065953f9650002422d46a0c948b5a44dc5860009db9"
+      "size": 25034,
+      "sha256": "7080b8a8464cbb8292167c720c0097bbe38af944b6351ca7f9ee2cdbb5467d50"
     },
     {
       "name": "version.js",
       "size": 387,
-      "sha256": "fb3003ead8a79014c47568742d9f5c41f8fd306d9819122c2bae56635ff24f65"
+      "sha256": "4354428c41cc9c572cd3c541db7ef6c270e4463d0a5eaa75c7342520a6104c04"
     },
     {
       "name": "PLUGIN.md",
@@ -202,8 +209,8 @@
     },
     {
       "name": "public/app.js",
-      "size": 149489,
-      "sha256": "0f8e3567204546318ed78563f659ccf03638fb395d03b9312103e8847f325c52"
+      "size": 150973,
+      "sha256": "4949696d733127a0d3076196415c02509f451b1bb625536f9d50fde7e595fcde"
     },
     {
       "name": "public/style.css",
@@ -213,7 +220,7 @@
     {
       "name": "public/index.html",
       "size": 7015,
-      "sha256": "a26334eadf9f642a0878028bf7087658627371ea2384f6c8fae6f5405267e9af"
+      "sha256": "8bd68ff1db0c5976ccb4e49d5ae8e45de2a402c08170c8970e89a858f7be0076"
     },
     {
       "name": "public/vendor/artplayer.js",
