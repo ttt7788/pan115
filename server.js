@@ -444,6 +444,18 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { ok: true, plugin: info });
       } catch (e) { return sendJson(res, 400, { error: e.message }); }
     }
+    if (pathname === '/api/plugins/online' && req.method === 'GET') {
+      try {
+        return sendJson(res, 200, { list: await plugins.onlineList() });
+      } catch (e) { return sendJson(res, 502, { error: e.message }); }
+    }
+    if (pathname === '/api/plugins/install-online' && req.method === 'POST') {
+      const body = await readBody(req);
+      try {
+        const info = await plugins.installOnline(body.id);
+        return sendJson(res, 200, { ok: true, plugin: info });
+      } catch (e) { return sendJson(res, 400, { error: e.message }); }
+    }
     if (pathname === '/api/plugins/install-url' && req.method === 'POST') {
       const body = await readBody(req);
       try {
