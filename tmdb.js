@@ -17,15 +17,16 @@ async function tmdbGet(pathname, params = {}) {
   if (cfg.tmdbReadToken) headers.Authorization = 'Bearer ' + cfg.tmdbReadToken;
   else if (cfg.tmdbAuthMode === 'v4') headers.Authorization = 'Bearer ' + cfg.tmdbApiKey;
   else u.searchParams.set('api_key', cfg.tmdbApiKey);
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), Math.max(3, cfg.tmdbTimeoutSec || 15) * 1000);
     try {
       const r = await proxyFetch(u, { headers, signal: ctl.signal });
       if (!r.ok) {
-        if ((r.status === 429 || r.status >= 500) && attempt === 0) {
-          logger.warn('tmdb', 'TMDB HTTP ' + r.status + '，重试一次：' + pathname);
-          await new Promise(res => setTimeout(res, 800));
+        if ((r.status === 429 || r.status >= 500) && attempt < 2) {
+          const wait = r.status === 429 ? 2000 * (attempt + 1) : 800;
+          logger.warn('tmdb', 'TMDB HTTP ' + r.status + '，' + wait + 'ms 后重试：' + pathname);
+          await new Promise(res => setTimeout(res, wait));
           continue;
         }
         logger.warn('tmdb', 'TMDB 请求失败 HTTP ' + r.status + '：' + pathname);
@@ -34,7 +35,7 @@ async function tmdbGet(pathname, params = {}) {
       return await r.json();
     } catch (e) {
       if (e.code === 'TMDB_HTTP') throw e;
-      if (attempt === 0) { await new Promise(res => setTimeout(res, 800)); continue; }
+      if (attempt < 2) { await new Promise(res => setTimeout(res, 800)); continue; }
       throw Object.assign(new Error(e.name === 'AbortError' ? 'TMDB 请求超时' : 'TMDB 网络请求失败：' + e.message), { code: 'TMDB_NETWORK' });
     } finally { clearTimeout(timer); }
   }
@@ -61,6 +62,7 @@ function normalize(item, forceType) {
       genreIds: item.genre_ids || (item.genres || []).map(g => g.id),
       originalLanguage: item.original_language || '',
       popularity: item.popularity || 0,
+      releaseDate: date || '',
       adult: !!item.adult, voteCount: item.vote_count || 0
     }
   };
@@ -121,4 +123,21 @@ async function seasonDetail(tmdbId, season) {
   };
 }
 
-module.exports = { trending, trendingByType, search, detail, seasonDetail, normalize, imgBase };
+/** 资源采集来源：热门/热映/热播/即将上映等最新榜单 */
+const COLLECT_SOURCES = [
+  { key: 'trending-movie', label: '热门电影', path: '/trending/movie/week', mediaType: 'movie' },
+  { key: 'trending-tv', label: '热门剧集', path: '/trending/tv/week', mediaType: 'tv' },
+  { key: 'movie-popular', label: '电影热门榜', path: '/movie/popular', mediaType: 'movie' },
+  { key: 'movie-now', label: '正在热映', path: '/movie/now_playing', mediaType: 'movie' },
+  { key: 'movie-upcoming', label: '即将上映', path: '/movie/upcoming', mediaType: 'movie' },
+  { key: 'tv-popular', label: '剧集热门榜', path: '/tv/popular', mediaType: 'tv' },
+  { key: 'tv-onair', label: '正在热播', path: '/tv/on_the_air', mediaType: 'tv' },
+  { key: 'tv-today', label: '今日播出', path: '/tv/airing_today', mediaType: 'tv' }
+];
+/** 采集某一榜单的一页，返回规范化条目（走统一代理与限流重试） */
+async function collectPage(source, page) {
+  const j = await tmdbGet(source.path, { page: page || 1 });
+  return (j.results || []).map(x => normalize(x, source.mediaType)).filter(Boolean).filter(adultOk);
+}
+
+module.exports = { trending, trendingByType, search, detail, seasonDetail, normalize, imgBase, COLLECT_SOURCES, collectPage };
