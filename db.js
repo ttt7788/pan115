@@ -119,6 +119,19 @@ const COUNTRY_NAMES = { CN:'中国', HK:'中国香港', TW:'中国台湾', US:'�
   EE:'爱沙尼亚', IS:'冰岛', CL:'智利', CO:'哥伦比亚', PE:'秘鲁', VE:'委内瑞拉', CU:'古巴', PR:'波多黎各',
   PK:'巴基斯坦', BD:'孟加拉国', LK:'斯里兰卡', NP:'尼泊尔', AF:'阿富汗', SA:'沙特阿拉伯', AE:'阿联酋',
   QA:'卡塔尔', KW:'科威特', JO:'约旦', LB:'黎巴嫩', SY:'叙利亚', MA:'摩洛哥', DZ:'阿尔及利亚', TN:'突尼斯' };
+/* TMDB 国家全列表（ISO 3166-1 代码，configuration/countries 同口径）：下拉不依赖库内已有数据 */
+const TMDB_COUNTRY_CODES = ('AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ '
+  + 'CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY '
+  + 'HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ '
+  + 'NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ '
+  + 'TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS XK YE YT ZA ZM ZW').split(' ');
+try {
+  const regionNames = new Intl.DisplayNames(['zh-CN'], { type: 'region' });
+  for (const code of TMDB_COUNTRY_CODES) if (!COUNTRY_NAMES[code]) COUNTRY_NAMES[code] = regionNames.of(code) || code;
+} catch { /* 无 ICU 时用内置常用名，其余显示代码 */ }
+Object.assign(COUNTRY_NAMES, { HK: '中国香港', TW: '中国台湾', MO: '中国澳门' });
+/* 常用国家靠前（数量相同时） */
+const COUNTRY_PRIORITY = ['CN','HK','TW','US','JP','KR','GB','FR','DE','IN','TH','IT','ES','CA','AU','RU'];
 const COUNTRY_CODE_BY_NAME = {};
 for (const [code, name] of Object.entries(COUNTRY_NAMES)) COUNTRY_CODE_BY_NAME[name] = code;
 Object.assign(COUNTRY_CODE_BY_NAME, { '中国大陆':'CN', '美国合众国':'US', '大韩民国':'KR', '俄罗斯联邦':'RU' });
@@ -481,17 +494,39 @@ function listCatalog({ type, genre, year, country, q, sort, limit = 60, offset =
   }
   const years = db.prepare('SELECT DISTINCT t.year AS y FROM catalog c JOIN titles t ON t.id=c.title_id WHERE t.year IS NOT NULL ORDER BY t.year DESC')
     .all().map(r => r.y);
-  // 国家筛选面：库内实际国家（代码+中文名+数量），按数量降序
+  // 国家筛选面：TMDB 国家全列表可选，库内有数量的显示数量（有数量在前，其次常用国家）
   const countryCount = new Map();
   for (const r of db.prepare('SELECT countries FROM catalog').all()) {
     for (const code of safeJson(r.countries || '[]', [])) {
       if (/^[A-Z]{2}$/.test(code)) countryCount.set(code, (countryCount.get(code) || 0) + 1);
     }
   }
-  const countries = [...countryCount.entries()]
-    .map(([code, count]) => ({ code, name: COUNTRY_NAMES[code] || code, count }))
-    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'zh'));
+  const prio = c => { const i = COUNTRY_PRIORITY.indexOf(c); return i < 0 ? 999 : i; };
+  const countries = [...new Set([...TMDB_COUNTRY_CODES, ...countryCount.keys()])]
+    .map(code => ({ code, name: COUNTRY_NAMES[code] || code, count: countryCount.get(code) || 0 }))
+    .sort((a, b) => b.count - a.count || prio(a.code) - prio(b.code) || a.name.localeCompare(b.name, 'zh'));
   return { list, total, genres: [...genreSet].sort(), years, countries };
+}
+/** 存量无国家片子（未回填检查过）：供后台批量按 TMDB 详情补齐 */
+function listCatalogMissingCountries(limit = 500) {
+  const cap = Math.min(5000, Math.max(1, Math.floor(Number(limit)) || 500));
+  return db.prepare(`SELECT t.id, t.tmdb_id, t.media_type, t.title FROM catalog c JOIN titles t ON t.id=c.title_id
+    WHERE (c.countries IS NULL OR c.countries='[]' OR c.countries='')
+      AND t.tmdb_id IS NOT NULL AND t.extra NOT LIKE '%"countryCheckedAt"%'
+    ORDER BY c.popularity DESC LIMIT ?`).all(cap)
+    .map(r => ({ id: r.id, tmdbId: r.tmdb_id, mediaType: r.media_type, title: r.title }));
+}
+function countCatalogMissingCountries() {
+  return Number(db.prepare(`SELECT COUNT(*) AS c FROM catalog c JOIN titles t ON t.id=c.title_id
+    WHERE (c.countries IS NULL OR c.countries='[]' OR c.countries='')
+      AND t.tmdb_id IS NOT NULL AND t.extra NOT LIKE '%"countryCheckedAt"%'`).get().c);
+}
+/** 标记已按 TMDB 详情检查国家（TMDB 也没有国家时不反复查） */
+function markCountryChecked(titleId) {
+  const t = getTitle(titleId);
+  if (!t) return;
+  const extra = { ...(t.extra || {}), countryCheckedAt: now() };
+  db.prepare('UPDATE titles SET extra=? WHERE id=?').run(JSON.stringify(extra), titleId);
 }
 function catalogStats() {
   const r = db.prepare('SELECT COUNT(*) AS total, MAX(last_seen_at) AS last_at FROM catalog').get();
@@ -532,6 +567,6 @@ module.exports = {
   addOrganizeRecord, listOrganizeRecords,
   addStrmFile, getStrmFile, listStrmFiles, listAllStrmFiles, deleteStrmFiles, deleteStrmFile, updateStrmPickcode, updateStrmRelPath,
   insertLogs, queryLogs, exportLogs, clearLogs, cleanupLogs, maxLogId,
-  upsertCatalogTitle, addCatalogSource, listCatalog, catalogStats, getMeta, setMeta,
+  upsertCatalogTitle, addCatalogSource, listCatalog, catalogStats, listCatalogMissingCountries, countCatalogMissingCountries, markCountryChecked, getMeta, setMeta,
   getPluginState, setPluginState, deletePluginState
 };
