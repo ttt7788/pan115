@@ -177,12 +177,12 @@ async function listRecursive(cid, maxFiles = 2000, opts = {}) {
   const out = [];
   const seenFiles = new Set();
   const seenDirs = new Set([String(cid)]);
-  const queue = [{ id: String(cid), depth: 0 }];
+  const queue = [{ id: String(cid), depth: 0, relPath: '' }];
   let dirsVisited = 0;
   let truncated = '';
   while (queue.length && out.length < maxFiles) {
     if (dirsVisited >= maxDirs) { truncated = '目录数超过上限 ' + maxDirs; break; }
-    const { id: dir, depth } = queue.shift();
+    const { id: dir, depth, relPath } = queue.shift();
     dirsVisited++;
     const { list } = await listDir(dir);
     for (const e of list) {
@@ -190,10 +190,11 @@ async function listRecursive(cid, maxFiles = 2000, opts = {}) {
         if (depth + 1 > maxDepth) { truncated = truncated || '目录深度超过上限 ' + maxDepth; continue; }
         if (seenDirs.has(e.id)) continue;
         seenDirs.add(e.id);
-        queue.push({ id: e.id, depth: depth + 1 });
+        // 保留相对路径：多季包靠 Season 文件夹分季，文件本身常只标集数
+        queue.push({ id: e.id, depth: depth + 1, relPath: relPath ? relPath + '/' + e.name : e.name });
       } else if (!seenFiles.has(e.id)) {
         seenFiles.add(e.id);
-        out.push(e);
+        out.push({ ...e, relPath });
         if (out.length >= maxFiles) { truncated = truncated || '文件数超过上限 ' + maxFiles; break; }
       }
     }
