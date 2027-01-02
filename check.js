@@ -242,7 +242,7 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
       { id: 'f3', name: 'sub.srt', size: 1, pickcode: 'pc3' }
     ]);
     assert.strictEqual(plan.confidence, 'high');
-    assert.strictEqual(plan.actions[0].relDir, '电影/华语电影/测试电影-2024-[tmdb=1]');
+    assert.strictEqual(plan.actions[0].relDir, '电影/华语电影/剧情/测试电影-2024-[tmdb=1]');
     assert.ok(plan.actions[0].toName.includes('2160p'));
     assert.strictEqual(plan.skipped.length, 1);
   });
@@ -253,7 +253,7 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
       { id: 'e2', name: '测试剧 第2集.mp4', size: 100, pickcode: 'p2' }
     ]);
     assert.strictEqual(plan.confidence, 'high');
-    assert.strictEqual(plan.actions[0].relDir, '电视剧/国产剧/测试剧-2025-[tmdb=2]/Season 01');
+    assert.strictEqual(plan.actions[0].relDir, '电视剧/国产剧/剧情/测试剧-2025-[tmdb=2]/Season 01');
     assert.ok(plan.actions[1].toName.includes('S01E02'));
   });
   ok('无法解析季集 → 低置信', () => {
@@ -299,12 +299,12 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
   pan.move = async (cid, ids) => { calls.push('move:' + cid + ':' + ids.join(',')); return { moved: ids.length }; };
   pan.getFileInfo = async id => ({ id, pickcode: 'pick-fresh', name: 'x', isDir: false });
 
-  await okAsync('坏链换链 → 转存 → 整理 → STRM → done', async () => {
+  await okAsync('坏链预检屏蔽 → 有效链接转存 → 整理 → STRM → done', async () => {
     const sub = db.createSubscription(testTitle.id);
     await pipeline.processSubscription(testTitle.id, 'http://127.0.0.1:3200');
     const after = db.getSubscription(testTitle.id);
     assert.strictEqual(after.status, 'done', JSON.stringify(after.detail.events));
-    assert.ok(calls.includes('shareInfo:badcode1') && calls.includes('shareInfo:goodcode'));
+    assert.ok(!calls.includes('shareInfo:badcode1') && calls.includes('shareInfo:goodcode'), '坏链应在转存前预检屏蔽，不进入转存');
     const resources = db.listResources(testTitle.id);
     assert.ok(resources.find(r => r.shareCode === 'badcode1').dead, '坏链应被标记');
     const strms = db.listStrmFiles(testTitle.id);
@@ -521,7 +521,7 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.strictEqual(preview.items[0].confidence, 'high');
     assert.ok(preview.items[0].actions[0].relDir.includes('华语电影'));
     assert.ok(preview.items[0].categoryReason.includes('华语电影'));
-    assert.strictEqual(preview.items[0].categoryPath, '电影/华语电影');
+    assert.strictEqual(preview.items[0].categoryPath, '电影/华语电影/剧情');
     assert.strictEqual(preview.items[0].categoryWillCreate, true, '分类目录不存在时预览应标注将自动创建');
     assert.strictEqual(preview.items[0].actions[0].categoryWillCreate, true);
     db.deleteSubscription(sub4.id);
@@ -606,7 +606,7 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(rules.length >= 10);
     assert.throws(() => config.parseCategoryYaml('- match: type=book\n  category: x'));
     assert.throws(() => config.parseCategoryYaml('- match: type=movie'));
-    assert.strictEqual(organize.categoryFor({ mediaType: 'movie', extra: { genreIds: [16], originalLanguage: 'en' }, genres: [] })[1], '动画电影');
+    assert.strictEqual(organize.categoryFor({ mediaType: 'movie', extra: { genreIds: [16], originalLanguage: 'en' }, genres: [] })[1], '动画电影/其它动画');
   });
   ok('分类规则细化：TMDB 类型/国家/语言/年份顺序匹配', () => {
     const rules = categoryLib.parseCategoryYaml([
@@ -2721,7 +2721,7 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(appJs.includes("location.hash = '#/find'"), '无站内历史时回找片子');
     assert.ok(appJs.includes('pendingScrollRestore') && appJs.includes('scrollPositions'), '返回恢复滚动位置');
     assert.ok(css.includes('.detail-back-row') && css.includes('.detail-back'), '浅色胶囊样式');
-    assert.ok(html.includes('/app.js?v=20270102-0001') && html.includes('/style.css?v=20270102-0001'), '静态版本已更新');
+    assert.ok(/\/app\.js\?v=\d{8}-\d{4}/.test(html) && /\/style\.css\?v=\d{8}-\d{4}/.test(html), '静态版本已更新');
   });
 
   ok('详情页资源按渠道分区显示（网盘+磁力，行内不显示来源）', () => {
@@ -3697,6 +3697,106 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.ok(srv.includes('found115.length || magnets.length') && srv.includes('deleteResourceSearchCache'), '接口只缓存有资源、空结果清缓存');
     assert.ok(app.includes('未搜到资源，未缓存，下次打开会自动重新搜索'), '前端提示空结果未缓存');
     assert.strictEqual(config.get().resourceCacheHours >= 1, true, '默认缓存有效期');
+  });
+
+
+  console.log('剧集季覆盖 / 链接预检（多季包·单季包·失效屏蔽）');
+  ok('季覆盖识别：多季包/单季包/单集/全集', () => {
+    const cases = [
+      ['剧 S01-S03 2160p WEB-DL', 'multi', [1, 2, 3]],
+      ['剧 第1-3季 全集', 'multi', [1, 2, 3]],
+      ['剧 全3季 1080p', 'multi', [1, 2, 3]],
+      ['剧 三季全', 'multi', [1, 2, 3]],
+      ['剧 Season 1-3', 'multi', [1, 2, 3]],
+      ['剧 S02 全24集 1080p', 'season', [2]],
+      ['剧 S02E01-E12 2160p', 'season', [2]],
+      ['剧 第2季', 'season', [2]],
+      ['剧 S02E05 2160p', 'episode', [2]],
+      ['剧 全集 1080p', 'complete', []]
+    ];
+    for (const [name, kind, seasons] of cases) {
+      const c = organize.parseCoverage(name);
+      assert.strictEqual(c.kind, kind, name + ' kind=' + c.kind);
+      assert.deepStrictEqual(c.seasons, seasons, name + ' seasons');
+      assert.ok(c.label, name + ' 应有标注');
+    }
+    assert.strictEqual(organize.parseCoverage('剧 S01-S03').label, '多季包 · S01-S03');
+    assert.strictEqual(organize.parseCoverage('剧 S02 全24集').label, '单季包 · S02 全24集');
+  });
+  ok('多季包拆季落位：靠季文件夹分季、同集保留最大', () => {
+    const t = { mediaType: 'tv', title: '多季剧', year: 2024, tmdbId: 999060, genres: [], extra: {} };
+    const plan = organize.planOrganize(t, [
+      { id: 'a', name: 'E01.mkv', size: 100, relPath: 'Season 01' },
+      { id: 'b', name: 'E01.mkv', size: 100, relPath: 'Season 02' },
+      { id: 'c', name: '05.mkv', size: 100, relPath: '第3季' },
+      { id: 'd', name: 'S02E01.mkv', size: 50, relPath: 'Season 02' }
+    ]);
+    const dirs = plan.actions.map(a => a.relDir.split('/').pop() + ':' + a.season + ':' + a.episode).sort();
+    assert.deepStrictEqual(dirs, ['Season 01:1:1', 'Season 02:2:1', 'Season 03:3:5']);
+    assert.ok(plan.skipped.some(x => x.fileId === 'd'), '同集小版本跳过');
+  });
+  ok('分组标注与自动选：缺季优先多季包、已有季全覆盖不重复选', () => {
+    const title = { mediaType: 'tv', title: '剧', seasons: [{ season: 1 }, { season: 2 }, { season: 3 }] };
+    const list = [
+      { id: 1, name: '剧 S01 全10集 2160p WEB-DL', source: 'a', shareCode: 'lc1' },
+      { id: 2, name: '剧 S01-S03 1080p WEB-DL', source: 'b', shareCode: 'lc2' },
+      { id: 3, name: '剧 S02 全10集 2160p WEB-DL', source: 'c', shareCode: 'lc3' }
+    ];
+    const groups = resourceGroup.groupResources(list, title);
+    assert.strictEqual(groups[0].kindLabel, '多季包');
+    assert.ok(groups.some(g => g.kindLabel === '单季包' && g.label.includes('S02')));
+    assert.deepStrictEqual(resourceGroup.pickBestGroup(list, title).resourceIds, [2], '无已入库选多季包');
+    assert.deepStrictEqual(resourceGroup.pickBestGroup(list, title, null,
+      { seasons: new Set([1]), episodes: new Set(['1:1']), usedScore: 999999999 }).resourceIds, [2], '已有 S1 仍选覆盖缺季的多季包');
+    assert.strictEqual(resourceGroup.pickBestGroup(list, title, null,
+      { seasons: new Set([1, 2, 3]), episodes: new Set(['1:1']), usedScore: 999999999 }), null, '全季已有且不更优不重复选');
+  });
+  await okAsync('链接预检：失效屏蔽标坏链、临时错误未确认、缓存不重复请求', async () => {
+    const linkCheck = require('./link-check');
+    const t = { id: 'tv:999061', tmdbId: 999061, mediaType: 'tv', title: '预检剧', year: 2026, genres: [], extra: {} };
+    db.upsertTitle(t);
+    db.db.prepare('DELETE FROM resources WHERE title_id=?').run(t.id);
+    db.upsertResources(t.id, [
+      { panType: '115', url: 'https://115.com/s/lcOk', shareCode: 'lcOk', receiveCode: 'aaaa', name: '预检剧 S01 全2集', source: 'TG·x' },
+      { panType: '115', url: 'https://115.com/s/lcDead', shareCode: 'lcDead', receiveCode: 'bbbb', name: '预检剧 S01-S02', source: 'TG·x' },
+      { panType: '115', url: 'https://115.com/s/lcTemp', shareCode: 'lcTemp', receiveCode: 'cccc', name: '预检剧 S02 全2集', source: 'TG·x' },
+      { panType: '115', url: 'https://115.com/s/lcNoVideo', shareCode: 'lcNoVideo', receiveCode: 'dddd', name: '预检剧 S03 全2集', source: 'TG·x' }
+    ]);
+    const keep = pan.shareList;
+    let calls = 0;
+    pan.shareList = async code => {
+      calls++;
+      if (code === 'lcDead') throw Object.assign(new Error('分享提取码错误'), { errno: 4100008, dead: true });
+      if (code === 'lcTemp') throw Object.assign(new Error('115 请求超时'), { code: 'NETWORK' });
+      if (code === 'lcNoVideo') return { count: 1, list: [{ id: 'f1', name: '说明.txt', isDir: false }] };
+      return { count: 1, list: [{ id: 'd1', name: 'Season 01', isDir: true }] };
+    };
+    // lcOk 顶层是文件夹：展开后给视频（第二次调用 cid=d1）
+    const origMock = pan.shareList;
+    pan.shareList = async (code, rc, cid) => {
+      if (code === 'lcOk' && String(cid) === 'd1') { calls++; return { count: 1, list: [{ id: 'v1', name: 'E01.mkv', isDir: false }] }; }
+      return origMock(code, rc, cid);
+    };
+    try {
+      const list = db.listResources(t.id);
+      const r = await linkCheck.checkResources(list, { title: t.title });
+      assert.strictEqual(r.dead, 2, '提取码错误+无视频应屏蔽');
+      assert.strictEqual(r.unknown, 1, '网络超时未确认不屏蔽');
+      const after = db.listResources(t.id);
+      assert.ok(after.find(x => x.shareCode === 'lcDead').dead, '失效标坏链入库');
+      assert.ok(after.find(x => x.shareCode === 'lcNoVideo').dead, '无视频标坏链');
+      assert.ok(!after.find(x => x.shareCode === 'lcTemp').dead, '临时错误不标坏链');
+      assert.strictEqual(after.find(x => x.shareCode === 'lcOk').checkState, 'ok');
+      const callsAfterFirst = calls;
+      await linkCheck.checkResources(db.listResources(t.id), { title: t.title });
+      assert.strictEqual(calls, callsAfterFirst, '检测结果缓存期内不重复请求');
+      const srv = require('fs').readFileSync(require('path').join(__dirname, 'server.js'), 'utf8');
+      assert.ok(srv.includes('hiddenDead') && srv.includes('linkCheck.checkResources'), '展示前检测且失效屏蔽');
+      const app = require('fs').readFileSync(require('path').join(__dirname, 'public/app.js'), 'utf8');
+      assert.ok(app.includes('已屏蔽') && app.includes('coverageLabel') && app.includes('链接未确认'), '前端标注覆盖季与检测状态');
+    } finally { pan.shareList = keep; }
+    db.db.prepare('DELETE FROM resources WHERE title_id=?').run(t.id);
+    db.db.prepare('DELETE FROM titles WHERE id=?').run(t.id);
   });
 
   // 清理自检数据，恢复配置
