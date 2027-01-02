@@ -1858,6 +1858,7 @@ async function renderSettings(initialTab) {
           <button class="ghost-btn acct-del" data-id="${a.id}">删除</button>
         </div>
       </div>`).join('') || '<p class="muted">还没有 115 账号，用下方扫码登录添加。</p>';
+    const recommendedCategoryYaml = (s.organize && s.organize.recommendedCategoryYaml) || '';
     const dimMeta = {};
     (s.wash.dimensionMeta || []).forEach(d => { dimMeta[d.key] = d; });
     const dimRows = (s.wash.dimensions || []).map((d, i, arr) => {
@@ -1980,8 +1981,40 @@ async function renderSettings(initialTab) {
           ${F.text('set-org-naming', '电影命名模板', s.organize.namingTemplate, '变量：{title} {year} {quality} {tmdb}')}
           ${F.text('set-org-ep-naming', '剧集命名模板', s.organize.episodeNamingTemplate, '变量：{title} {season:02} {episode:02} {quality} {year} {tmdb}')}
           ${F.text('set-org-season', 'Season 目录命名', s.organize.seasonDirTemplate, '变量：{season:02}')}
-          ${F.area('set-org-yaml', '二级分类规则（YAML，顺序匹配）', s.organize.categoryYaml, 14,
-            'type=movie|tv、lang=原语言、genre=类型编号')}
+          ${F.area('set-org-yaml', '二级分类规则（YAML，顺序匹配）', s.organize.categoryYaml, 22,
+            '从上到下逐条匹配，第一条命中的生效；目录不存在时自动创建。保存时校验，写错会指出第几行。')}
+          <div class="field full category-help">
+            <details>
+              <summary>规则字段说明与示例（参考 TMDB 分类）</summary>
+              <ul>
+                <li><code>mediaType</code>（也可写 <code>type</code>）：<code>movie</code> 电影 / <code>tv</code> 剧集，也可直接写「电影」「剧集」。</li>
+                <li><code>genre</code>：TMDB 类型名称或编号，如 动作/28、喜剧/35、动画/16、剧情/18、科幻/878、纪录片/99、儿童/10762、真人秀/10764、脱口秀/10767、动作冒险/10759、科幻奇幻/10765。</li>
+                <li><code>country</code>：国家/地区代码或中文名（TMDB 出品国家），如 CN/中国、HK/中国香港、TW/中国台湾、US/美国、JP/日本、KR/韩国。</li>
+                <li><code>language</code>（也可写 <code>lang</code>）：原语言，如 zh 中文、en 英语、ja 日语、ko 韩语。</li>
+                <li><code>year</code>：年份范围，如 <code>2024</code>、<code>2020-2029</code>、<code>2020-</code>（2020 年及以后）、<code>-1999</code>（1999 年及以前）、<code>>=2020</code>。</li>
+                <li>同一字段多个值用 <code>|</code> 分隔表示任一命中（如 <code>genre=犯罪|悬疑</code>）；不同字段之间须同时满足。最后一行只写 <code>category</code> 是兜底规则。</li>
+                <li><code>category</code> 是媒体库下的目录，用 <code>/</code> 分层（最多 4 层），如 <code>电影/华语电影/动作</code>、<code>电视剧/日韩剧/韩剧</code>。</li>
+              </ul>
+              <pre>- name: 华语动作电影
+  match:
+    mediaType: movie
+    genre: 动作
+    language: zh
+  category: 电影/华语电影/动作
+- match: mediaType=tv, genre=真人秀|脱口秀
+  category: 电视剧/综艺
+- match: mediaType=movie, year=-1979
+  category: 电影/经典电影
+- category: 其它/未分类</pre>
+              <p>推荐规则：电影先分纪录片/动画，再按华语/外语分类型子目录；剧集先分纪录片/新闻/综艺/儿童/国漫/日番，国产剧按类型分，日韩剧分日剧/韩剧，另有欧美剧、泰剧、印度剧与兜底。</p>
+            </details>
+            <div class="category-actions">
+              <button class="ghost-btn" id="set-org-yaml-preview" type="button">预览匹配示例</button>
+              <button class="ghost-btn" id="set-org-yaml-recommended" type="button">恢复推荐规则</button>
+              <span class="muted">恢复只填入文本框，点「保存整理设置」后才生效；你现在的自定义规则不会被自动覆盖。</span>
+            </div>
+            <div id="set-org-yaml-preview-result" class="category-preview"></div>
+          </div>
         </div>
         <button class="primary-btn save-tab" data-save="organize">保存整理设置</button>
       </section>
@@ -2285,6 +2318,32 @@ async function renderSettings(initialTab) {
           if (i === 89) out.textContent = '采集仍在进行，稍后到「资源」页查看';
         }
       } catch (e) { out.textContent = e.message; }
+      btn.disabled = false;
+    });
+    document.getElementById('set-org-yaml-recommended')?.addEventListener('click', () => {
+      const ta = document.getElementById('set-org-yaml');
+      if (!ta || !recommendedCategoryYaml) return;
+      if (!confirm('把分类规则替换为推荐规则？只填入文本框，保存后才生效。')) return;
+      ta.value = recommendedCategoryYaml;
+      const out = document.getElementById('set-org-yaml-preview-result');
+      if (out) out.innerHTML = '';
+      toast('已填入推荐规则，预览确认后保存');
+    });
+    document.getElementById('set-org-yaml-preview')?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget; btn.disabled = true;
+      const out = document.getElementById('set-org-yaml-preview-result');
+      try {
+        const r = await api('/api/settings/category-preview', postJson({
+          categoryYaml: document.getElementById('set-org-yaml').value
+        }));
+        if (seq !== routeSeq) return;
+        out.innerHTML = '<p class="muted">共 ' + r.ruleCount + ' 条规则、' + r.dirs.length + ' 个分类目录。样例匹配结果：</p>'
+          + '<ul>' + r.samples.map(x => '<li>' + esc(x.label) + ' → <strong>' + esc(x.category) + '</strong>'
+            + (x.ruleIndex ? ' <span class="muted">（第 ' + x.ruleIndex + ' 条规则' + (x.ruleName ? '「' + esc(x.ruleName) + '」' : '') + '）</span>' : '') + '</li>').join('') + '</ul>';
+      } catch (e) {
+        if (out) out.innerHTML = '<p class="error">' + esc(e.message) + '</p>';
+        toast(e.message);
+      }
       btn.disabled = false;
     });
     document.getElementById('proxy-test')?.addEventListener('click', async (ev) => {
