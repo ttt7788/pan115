@@ -17,6 +17,7 @@ function updateKey() {
   return crypto.createHash('sha256').update('pan115-update:' + (c.adminPassword || '')).digest('hex');
 } // 播放成功日志去重：id -> 上次记录时间
 const resourceGroup = require('./resource-group');
+const linkCheck = require('./link-check');
 const quality = require('./quality');
 const logger = require('./logger');
 const metadata = require('./metadata');
@@ -169,18 +170,21 @@ function publicTitle(t, authed) {
   return { ...t, subscribed: !!sub, subscriptionStatus: sub ? sub.status : null };
 }
 function publicResources(list, title) {
-  return list.filter(r => r.panType === '115').map(r => {
+  // 失效链接直接屏蔽不展示（检测/转存确认的坏链），只回报屏蔽条数
+  return list.filter(r => r.panType === '115' && !r.dead).map(r => {
     const q = quality.qualityOfResource(r, config.get().wash);
-    const info = title ? resourceGroup.identify(r, title, config.get().wash) : { season: null, episode: null, pack: false };
+    const info = title ? resourceGroup.identify(r, title, config.get().wash) : { season: null, episode: null, seasons: [], pack: false };
     return {
       id: r.id, panType: r.panType, name: r.name, sizeText: r.sizeText,
-      season: info.season, episode: info.episode, pack: info.pack,
+      season: info.season, seasons: info.seasons || [], episode: info.episode, pack: info.pack,
+      packKind: info.packKind || null, coverageKind: info.coverageKind || '', coverageLabel: info.coverageLabel || '',
       quality: q.quality, qualityTags: q.tags, qualityScore: q.displayScore,
       qualityGrade: q.grade, qualitySummary: q.summary, cam: q.cam,
-      score: q.compareScore, source: r.source, dead: r.dead, deadReason: r.deadReason || '',
+      score: q.compareScore, source: r.source, dead: false, deadReason: '',
+      checkState: r.checkState || '', checkReason: r.checkReason || '', checkedAt: r.checkedAt || 0,
       url: r.url, receiveCode: r.receiveCode, shareCode: r.shareCode
     };
-  }).sort((a, b) => (a.dead ? 1 : 0) - (b.dead ? 1 : 0) || b.score - a.score);
+  }).sort((a, b) => b.score - a.score);
 }
 
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
@@ -506,7 +510,10 @@ const server = http.createServer(async (req, res) => {
           setImmediate(() => pipeline.processSubscription(id, originOf(req)).catch(e => logger.error('subscription', '新资源自动重试流水线失败（' + id + '）：' + e.message, e)));
         }
       }
-      const items = publicResources(list, title); // 坏链标记实时读库，缓存显示与坏链状态同步
+      // 展示前检测链接有效性：失效直接屏蔽并标坏链，临时错误标注未确认不屏蔽；结果缓存不重复请求
+      const checkResult = await linkCheck.checkResources(list, { title: title.title, force: refresh });
+      const hiddenDead = list.filter(r => r.dead).length;
+      const items = publicResources(list, title);
       const groups = resourceGroup.groupResources(items, title, config.get().wash);
       const cache = {
         // 无缓存（没搜到资源）时 searchedAt 为 null，前端据此提示未缓存、下次自动重新搜索
@@ -516,7 +523,7 @@ const server = http.createServer(async (req, res) => {
         expired: !!cacheRow && (Date.now() - cacheRow.searchedAt > ttlHours * 3600 * 1000),
         channels: cacheRow ? (cacheRow.channels || {}) : {}
       };
-      return sendJson(res, 200, { total: items.length, items, groups, magnets, cache });
+      return sendJson(res, 200, { total: items.length, items, groups, magnets, cache, hiddenDead, linkCheck: checkResult });
     }
 
     /* 以下需要登录 */
