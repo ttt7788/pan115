@@ -1,6 +1,14 @@
 {
-  "version": "1.6.1",
+  "version": "1.7.0",
   "changelog": [
+    {
+      "version": "1.7.0",
+      "items": [
+        "二级分类规则细化（参考 TMDB 分类）：支持 mediaType、genre 类型名称/编号、country 国家代码/中文名、language 原语言、year 年份范围，顺序匹配、首个命中生效，同字段多值用 | 分隔",
+        "推荐规则做细：电影分纪录片/动画（国漫/日漫），华语/外语下按动作/喜剧/爱情/科幻奇幻等分类型子目录；剧集分纪录片/新闻/综艺/儿童/国漫/日番，国产剧按类型分，日韩剧分日剧/韩剧，另有欧美剧/泰剧/印度剧与兜底，目录自动创建",
+        "设置 → 整理分类新增字段说明与示例、「预览匹配示例」和「恢复推荐规则」；已有自定义规则不会被自动覆盖，保存校验写错会指出第几行"
+      ]
+    },
     {
       "version": "1.6.1",
       "items": [
@@ -79,13 +87,18 @@
   "files": [
     {
       "name": "server.js",
-      "size": 58443,
-      "sha256": "647647f539c8a3990048a9d6f423dfb6f75ba7bc7cda50b42648af5bac8077dd"
+      "size": 58884,
+      "sha256": "3eddc4d543ded2be85f7bc2759be2dad78a36cbae1435adfc6acb5b91e6ecb74"
     },
     {
       "name": "config.js",
-      "size": 32113,
-      "sha256": "ba10c62b068a70316bf416456ffa4295c102b862e8dc8c06f061b54594882f81"
+      "size": 29106,
+      "sha256": "28baf08b1e95b12dbf6a7b5931153c175772fdf176dc52e219dca1140a1f9bec"
+    },
+    {
+      "name": "category.js",
+      "size": 26045,
+      "sha256": "9011f6ad10f4417503185e7bb078a71458d7dcc3bb347c0c96a79b57b95e5c81"
     },
     {
       "name": "db.js",
@@ -109,8 +122,8 @@
     },
     {
       "name": "organize.js",
-      "size": 10577,
-      "sha256": "abe47d63c96458d2cd747d2051cc32e57a77f7bb09dc4de860371eb14bce48b8"
+      "size": 11094,
+      "sha256": "54beb43eca0efd393ece437c117c983b218f615822da42cc216de804a6563d13"
     },
     {
       "name": "pan115.js",
@@ -119,8 +132,8 @@
     },
     {
       "name": "pipeline.js",
-      "size": 87430,
-      "sha256": "29e0d31b248ed5066d3b96f27c5ed19e06480cb586f348351f8a1631b6c17202"
+      "size": 87882,
+      "sha256": "1b4e26716844d522514757ffe6ced7788462d27324852a57d1df4226de3381cf"
     },
     {
       "name": "quality.js",
@@ -144,8 +157,8 @@
     },
     {
       "name": "CHANGELOG.md",
-      "size": 2586,
-      "sha256": "64f91eb565b7dca04edf67b85887a4f38c62bf801c3d94dec1279607fd6f4c6c"
+      "size": 3342,
+      "sha256": "05a219aeff7463201d2a1a435b6c363aba5dbd10ac589f19df4318eebdeccfea"
     },
     {
       "name": "play-proxy.js",
@@ -194,13 +207,13 @@
     },
     {
       "name": "update.js",
-      "size": 25034,
-      "sha256": "7080b8a8464cbb8292167c720c0097bbe38af944b6351ca7f9ee2cdbb5467d50"
+      "size": 25049,
+      "sha256": "08784e90e4753a8cca592ea8c95e335c99d850b1c3a16fdd4dcb322c441c3b02"
     },
     {
       "name": "version.js",
       "size": 387,
-      "sha256": "4354428c41cc9c572cd3c541db7ef6c270e4463d0a5eaa75c7342520a6104c04"
+      "sha256": "006558e888521c401c0a23acecaaf352bc89308e466b5b8feaeca2b5d19069ac"
     },
     {
       "name": "PLUGIN.md",
@@ -209,18 +222,18 @@
     },
     {
       "name": "public/app.js",
-      "size": 150973,
-      "sha256": "4949696d733127a0d3076196415c02509f451b1bb625536f9d50fde7e595fcde"
+      "size": 155524,
+      "sha256": "8da2368150975888dc56dba1520c7ad4c69cf7f7987403b50cece3ee721313ee"
     },
     {
       "name": "public/style.css",
-      "size": 51639,
-      "sha256": "24f24271c85bfa09452d0affe3f83f764e55ca77d89c3f0da6a7ea817053c122"
+      "size": 52653,
+      "sha256": "556f78597a595e18f3aedd64d9d10855a0df15e965bd6d569a313b01cf4bbe0a"
     },
     {
       "name": "public/index.html",
       "size": 7015,
-      "sha256": "8bd68ff1db0c5976ccb4e49d5ae8e45de2a402c08170c8970e89a858f7be0076"
+      "sha256": "1671fddbae92fc6dc2125c88b3bd2ab6056ae6b2049b14308ca294c1225ce567"
     },
     {
       "name": "public/vendor/artplayer.js",
