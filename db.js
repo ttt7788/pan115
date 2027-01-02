@@ -111,6 +111,10 @@ CREATE TABLE IF NOT EXISTS plugins (
 `);
 // 存量库迁移：catalog 国家代码列（JSON 数组，如 ["CN","US"]）
 try { db.exec("ALTER TABLE catalog ADD COLUMN countries TEXT DEFAULT '[]'"); } catch { /* 已有列 */ }
+// 存量库迁移：115 链接展示前检测结果缓存（ok/dead/unknown + 检测时间），避免重复请求
+for (const col of ["checked_at INTEGER DEFAULT 0", "check_state TEXT DEFAULT ''", "check_reason TEXT DEFAULT ''"]) {
+  try { db.exec('ALTER TABLE resources ADD COLUMN ' + col); } catch { /* 已有列 */ }
+}
 
 const now = () => Date.now();
 
@@ -229,7 +233,9 @@ function upsertResources(titleId, list) {
       quality=excluded.quality,score=excluded.score,source=excluded.source,
       receive_code=CASE WHEN excluded.receive_code<>'' THEN excluded.receive_code ELSE receive_code END,
       dead=CASE WHEN excluded.receive_code<>'' AND excluded.receive_code<>receive_code THEN 0 ELSE dead END,
-      dead_reason=CASE WHEN excluded.receive_code<>'' AND excluded.receive_code<>receive_code THEN '' ELSE dead_reason END`);
+      dead_reason=CASE WHEN excluded.receive_code<>'' AND excluded.receive_code<>receive_code THEN '' ELSE dead_reason END,
+      checked_at=CASE WHEN excluded.receive_code<>'' AND excluded.receive_code<>receive_code THEN 0 ELSE checked_at END,
+      check_state=CASE WHEN excluded.receive_code<>'' AND excluded.receive_code<>receive_code THEN '' ELSE check_state END`);
   let n = 0;
   db.exec('BEGIN');
   try {
@@ -243,28 +249,38 @@ function upsertResources(titleId, list) {
   } catch (e) { try { db.exec('ROLLBACK'); } catch { /* 忽略 */ } throw e; }
   return n;
 }
+function rowToResource(r) {
+  return {
+    id: r.id, titleId: r.title_id, panType: r.pan_type, url: r.url, shareCode: r.share_code,
+    receiveCode: r.receive_code, name: r.name, sizeText: r.size_text, quality: r.quality,
+    score: r.score, source: r.source, dead: !!r.dead, deadReason: r.dead_reason, createdAt: r.created_at || 0,
+    checkedAt: r.checked_at || 0, checkState: r.check_state || '', checkReason: r.check_reason || ''
+  };
+}
 function listResources(titleId) {
   return db.prepare("SELECT * FROM resources WHERE title_id=? AND pan_type='115' ORDER BY dead ASC, score DESC, id ASC").all(titleId)
-    .map(r => ({
-      id: r.id, titleId: r.title_id, panType: r.pan_type, url: r.url, shareCode: r.share_code,
-      receiveCode: r.receive_code, name: r.name, sizeText: r.size_text, quality: r.quality,
-      score: r.score, source: r.source, dead: !!r.dead, deadReason: r.dead_reason, createdAt: r.created_at || 0
-    }));
+    .map(rowToResource);
 }
 function getResource(id) {
   const r = db.prepare("SELECT * FROM resources WHERE id=? AND pan_type='115'").get(id);
   if (!r) return null;
-  return {
-    id: r.id, titleId: r.title_id, panType: r.pan_type, url: r.url, shareCode: r.share_code,
-    receiveCode: r.receive_code, name: r.name, sizeText: r.size_text, quality: r.quality,
-    score: r.score, source: r.source, dead: !!r.dead, deadReason: r.dead_reason
-  };
+  return rowToResource(r);
 }
 function markResourceDead(id, reason) {
   db.prepare('UPDATE resources SET dead=1, dead_reason=? WHERE id=?').run(String(reason || '').slice(0, 200), id);
 }
 function clearResourceDead(id) {
-  db.prepare("UPDATE resources SET dead=0, dead_reason='' WHERE id=?").run(id);
+  db.prepare("UPDATE resources SET dead=0, dead_reason='', checked_at=0, check_state='', check_reason='' WHERE id=?").run(id);
+}
+/** 记录链接检测结果；state=dead 时同时标坏链（展示屏蔽、自动选资源跳过） */
+function setResourceCheck(id, state, reason) {
+  if (state === 'dead') {
+    db.prepare('UPDATE resources SET dead=1, dead_reason=?, checked_at=?, check_state=?, check_reason=? WHERE id=?')
+      .run(String(reason || '').slice(0, 200), now(), state, String(reason || '').slice(0, 200), id);
+  } else {
+    db.prepare('UPDATE resources SET checked_at=?, check_state=?, check_reason=? WHERE id=?')
+      .run(now(), state, String(reason || '').slice(0, 200), id);
+  }
 }
 
 /** 缓存是否真有资源：渠道条数合计 >0 或有磁力，任一成立才算有资源 */
@@ -607,5 +623,5 @@ module.exports = {
   addStrmFile, getStrmFile, listStrmFiles, listAllStrmFiles, deleteStrmFiles, deleteStrmFile, updateStrmPickcode, updateStrmRelPath,
   insertLogs, queryLogs, exportLogs, clearLogs, cleanupLogs, maxLogId,
   upsertCatalogTitle, addCatalogSource, listCatalog, catalogStats, listCatalogMissingCountries, countCatalogMissingCountries, markCountryChecked, getMeta, setMeta,
-  getPluginState, setPluginState, deletePluginState, getResourceSearchCache, setResourceSearchCache, deleteResourceSearchCache
+  getPluginState, setPluginState, deletePluginState, getResourceSearchCache, setResourceSearchCache, deleteResourceSearchCache, setResourceCheck
 };
