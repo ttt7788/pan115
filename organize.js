@@ -2,6 +2,7 @@
 /** 自动整理纯逻辑：分类、命名、季集解析、落位计划。只移动不删除。 */
 
 const config = require('./config');
+const categoryLib = require('./category');
 const quality = require('./quality');
 const DEFAULT_VIDEO_EXT = ['mkv', 'mp4', 'avi', 'ts', 'm2ts', 'mov', 'wmv', 'flv', 'rmvb', 'iso', 'mpg', 'mpeg', 'webm'];
 function videoExtSet() {
@@ -22,54 +23,63 @@ function sanitize(name) {
   return String(name || '').replace(/[\\/:*?"<>|]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80) || '未命名';
 }
 
-/** 二级分类：电影/电视剧 之下再分一层 */
+/** 二级分类：按 YAML 规则顺序匹配（mediaType/genre/country/language/year），无命中走内置兜底 */
+function categoryMatch(title) {
+  try {
+    const rules = config.parseCategoryYaml(config.get().organize.categoryYaml);
+    return categoryLib.matchCategory(title, rules);
+  } catch { return null; }
+}
 function categoryReason(title) {
   const [top, sub] = categoryFor(title);
-  const lang = (title.extra && title.extra.originalLanguage) || '';
-  const genres = (title.genres || []).map(g => g.name).filter(Boolean).join('/');
-  return top + ' / ' + sub + '（' + (title.mediaType === 'tv' ? '剧集' : '电影')
-    + (genres ? ' · ' + genres : '') + (lang ? ' · 原语言 ' + lang : '') + '）';
+  const facts = categoryLib.titleFacts(title);
+  const hit = categoryMatch(title);
+  const bits = [title.mediaType === 'tv' ? '剧集' : '电影'];
+  if (facts.genreNames.length) bits.push(facts.genreNames.join('/'));
+  if (facts.countryNames.length) bits.push(facts.countryNames.join('/'));
+  if (facts.language) bits.push('原语言 ' + facts.language);
+  if (facts.year) bits.push(String(facts.year));
+  if (hit && hit.rule.name) bits.push('规则「' + hit.rule.name + '」');
+  return top + ' / ' + sub + '（' + bits.join(' · ') + '）';
 }
 
 function categoryFromYaml(title) {
-  let rules;
-  try { rules = config.parseCategoryYaml(config.get().organize.categoryYaml); } catch { return null; }
-  const genreIds = (title.extra && title.extra.genreIds) || (title.genres || []).map(g => g.id);
-  const lang = (title.extra && title.extra.originalLanguage) || '';
-  for (const r of rules) {
-    if (r.match.type && r.match.type !== title.mediaType) continue;
-    if (r.match.lang && r.match.lang !== lang) continue;
-    if (r.match.genre != null && !genreIds.includes(r.match.genre)) continue;
-    const parts = r.category.split('/').map(x => sanitize(x)).filter(Boolean);
-    if (parts.length) return parts;
-  }
-  return null;
+  const hit = categoryMatch(title);
+  if (!hit) return null;
+  const parts = hit.parts.map(x => sanitize(x)).filter(Boolean);
+  return parts.length ? parts : null;
 }
 
 function categoryFor(title) {
   const fromYaml = categoryFromYaml(title);
   if (fromYaml) return fromYaml.length >= 2 ? [fromYaml[0], fromYaml.slice(1).join('/')] : [fromYaml[0], '其它'];
-  const genreIds = (title.extra && title.extra.genreIds) || (title.genres || []).map(g => g.id);
-  const lang = (title.extra && title.extra.originalLanguage) || '';
-  const has = id => genreIds.includes(id);
+  // 内置兜底（YAML 无命中/不合法时）：国家与原语言一起判断
+  const facts = categoryLib.titleFacts(title);
+  const has = id => facts.genreIds.includes(id);
+  const lang = facts.language;
+  const inCountry = codes => codes.some(c => facts.countries.includes(c));
+  const chinese = lang === 'zh' || inCountry(['CN', 'HK', 'TW']);
   if (title.mediaType === 'movie') {
+    if (has(99)) return ['电影', '纪录片'];
     if (has(16)) return ['电影', '动画电影'];
-    if (lang === 'zh' || lang === 'cn') return ['电影', '华语电影'];
+    if (chinese) return ['电影', '华语电影'];
     return ['电影', '外语电影'];
   }
   if (has(99)) return ['电视剧', '纪录片'];
+  if (has(10763)) return ['电视剧', '新闻'];
   if (has(10764) || has(10767)) return ['电视剧', '综艺'];
-  if (has(16)) return ['电视剧', lang === 'ja' ? '日番' : '国漫'];
-  if (lang === 'zh' || lang === 'cn') return ['电视剧', '国产剧'];
-  if (lang === 'ja' || lang === 'ko') return ['电视剧', '日韩剧'];
-  if (lang === 'en') return ['电视剧', '欧美剧'];
+  if (has(10762)) return ['电视剧', '儿童'];
+  if (has(16)) return ['电视剧', (lang === 'ja' || inCountry(['JP'])) ? '日番' : chinese ? '国漫' : '其它动画'];
+  if (chinese) return ['电视剧', '国产剧'];
+  if (lang === 'ja' || lang === 'ko' || inCountry(['JP', 'KR'])) return ['电视剧', '日韩剧'];
+  if (lang === 'en' || inCountry(['US', 'GB', 'CA', 'AU', 'NZ'])) return ['电视剧', '欧美剧'];
   return ['电视剧', '其它'];
 }
 
 /** 二级分类规则涉及的全部目录（媒体库相对路径，去重）：YAML 规则 + 内置兜底分类 */
 const FALLBACK_CATEGORIES = [
-  '电影/动画电影', '电影/华语电影', '电影/外语电影',
-  '电视剧/纪录片', '电视剧/综艺', '电视剧/日番', '电视剧/国漫',
+  '电影/动画电影', '电影/华语电影', '电影/外语电影', '电影/纪录片',
+  '电视剧/纪录片', '电视剧/新闻', '电视剧/综艺', '电视剧/儿童', '电视剧/日番', '电视剧/国漫', '电视剧/其它动画',
   '电视剧/国产剧', '电视剧/日韩剧', '电视剧/欧美剧', '电视剧/其它'
 ];
 function categoryPaths() {
@@ -192,4 +202,4 @@ function planOrganize(title, files) {
   return { actions, skipped, confidence: low ? 'low' : 'high', reason: low ? '部分文件无法解析季集' : '', category: [top, sub], categoryReason: categoryReason(title) };
 }
 
-module.exports = { categoryFor, categoryFromYaml, categoryReason, categoryPaths, FALLBACK_CATEGORIES, titleDirName, parseEpisode, planOrganize, isVideo, isSubtitle, sanitize, extOf, applyTemplate, seasonDirName, qualityTag };
+module.exports = { categoryFor, categoryFromYaml, categoryMatch, categoryReason, categoryPaths, FALLBACK_CATEGORIES, titleDirName, parseEpisode, planOrganize, isVideo, isSubtitle, sanitize, extOf, applyTemplate, seasonDirName, qualityTag };
