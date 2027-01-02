@@ -37,8 +37,8 @@ node check.js                        # 自检（mock，不碰真实网盘）
 115影库/
 ├── 待整理/        转存先落这里（sub-<订阅id> 子目录）
 ├── 媒体库/
-│   ├── 电影/华语电影|外语电影|动画电影/片名-年份-[tmdb=编号]/
-│   └── 电视剧/国产剧|欧美剧|日韩剧|国漫|日番|综艺|纪录片/剧名-年份-[tmdb=编号]/Season 01/
+│   ├── 电影/华语电影|外语电影（下分动作/喜剧/…）|动画电影|纪录片/片名-年份-[tmdb=编号]/
+│   └── 电视剧/国产剧（下分类型）|欧美剧|日韩剧（日剧/韩剧）|国漫|日番|综艺|纪录片/剧名-年份-[tmdb=编号]/Season 01/
 └── 冗余数据/      洗版时旧版移这里（只移动，不删除）
 ```
 
@@ -67,7 +67,7 @@ node check.js                        # 自检（mock，不碰真实网盘）
 ## 模块
 
 `server.js` 路由与登录 · `tmdb.js` TMDB · `search.js` 盘搜+插件搜索聚合 ·
-`pan115.js` 115 接口 · `pipeline.js` 订阅流水线 · `organize.js` 分类命名 ·
+`pan115.js` 115 接口 · `pipeline.js` 订阅流水线 · `organize.js` 分类命名 · `category.js` 二级分类规则（YAML 顺序匹配） ·
 `strm.js` STRM 生成 · `metadata.js` 海报/NFO 补齐 · `subtitle.js` 字幕下载 ·
 `logger.js` 结构化日志 · `db.js` 本地库（复合身份 movie:/tv:） · `public/` 前端
 
