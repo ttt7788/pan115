@@ -16,6 +16,7 @@ const quality = require('./quality');
 const logger = require('./logger');
 const metadata = require('./metadata');
 const resourceGroup = require('./resource-group');
+const linkCheck = require('./link-check');
 
 const running = new Set();
 const rerunQueue = new Map(); // titleId -> {origin, opts} 运行中再次触发时排队，结束后重跑一次
@@ -170,8 +171,9 @@ function scheduleTimer(titleId, origin, delay, label) {
     retryTimers.delete(titleId);
     const sub = db.getSubscription(titleId);
     // done 但缺集（部分集已入库、缺集待补）同样要能被定时器唤醒补集，不能卡死在 done
-    const doneWithMissing = sub && sub.status === 'done'
-      && sub.detail && Array.isArray(sub.detail.missingEpisodes) && sub.detail.missingEpisodes.length > 0;
+    const doneWithMissing = sub && sub.status === 'done' && sub.detail
+      && ((Array.isArray(sub.detail.missingEpisodes) && sub.detail.missingEpisodes.length > 0)
+        || (Array.isArray(sub.detail.missingSeasons) && sub.detail.missingSeasons.length > 0));
     if (!sub || (sub.status !== 'waiting' && sub.status !== 'failed' && !doneWithMissing)) return;
     logger.info('transfer', label + '（' + titleId + '）');
     processSubscription(titleId, origin).catch(() => {});
@@ -239,6 +241,72 @@ function washDecision({ currentScore, candidateScore, enabled, manual, sameResou
   if (candidateScore > currentScore) return { wash: true, reason: '新资源严格更优，自动洗版' };
   if (candidateScore === currentScore && !keepEarlierOnTie) return { wash: true, reason: '同级且未开启保留先到，自动洗版' };
   return { wash: false, reason: '已有版本不劣于新资源，保留现有' };
+}
+
+/** 已入库季集集合 */
+function existingSeasonInfo(titleId) {
+  const strm = db.listStrmFiles(titleId).filter(f => f.episode > 0);
+  return {
+    seasons: new Set(strm.map(f => f.season)),
+    episodes: new Set(strm.map(f => f.season + ':' + f.episode)),
+    strm
+  };
+}
+/** 标题已知总季数时还缺哪些季（无季信息返回 []，不臆测） */
+function missingSeasonsOf(title, titleId) {
+  if (!title || title.mediaType !== 'tv' || !title.seasons || !title.seasons.length) return [];
+  const have = existingSeasonInfo(titleId).seasons;
+  return title.seasons.map(x => Number(x.season)).filter(n => n > 0 && !have.has(n));
+}
+/**
+ * 多季包/单季包落位前按季过滤：缺季全收、已有季仅在洗版判定通过（手动或严格更优）时替换，
+ * 其余已有季文件跳过不重复落位/生成 STRM。返回 { plan, keptSeasons, washSeasons, skippedExisting }。
+ */
+function filterPlanByExisting(plan, title, detail, cand, manual) {
+  const ex = existingSeasonInfo(title.id);
+  if (!ex.episodes.size) return { plan, keptSeasons: [...new Set(plan.actions.filter(a => a.episode > 0).map(a => a.season))], washSeasons: [], skippedExisting: 0 };
+  const washCfg = config.get().wash;
+  const candScore = effectiveScore(cand);
+  const seasonScore = season => {
+    const by = detail.usedScoreBySeason || {};
+    return by[season] != null ? by[season] : (detail.usedScore != null ? detail.usedScore : null);
+  };
+  const washSeasons = new Set();
+  const kept = [];
+  const skipped = [...(plan.skipped || [])];
+  let skippedExisting = 0;
+  for (const a of plan.actions) {
+    if (a.episode > 0 && ex.episodes.has(a.season + ':' + a.episode)) {
+      const decision = washDecision({
+        currentScore: seasonScore(a.season), candidateScore: candScore,
+        enabled: !!(washCfg && washCfg.enabled), manual: !!manual,
+        sameResource: Number(detail.usedResourceId) === Number(cand.id),
+        keepEarlierOnTie: !washCfg || washCfg.keepEarlierOnTie !== false,
+        existingUnknown: seasonScore(a.season) == null
+      });
+      if (!decision.wash) {
+        skippedExisting++;
+        skipped.push({ fileId: a.fileId, name: a.fromName, reason: '该季集已入库且未达洗版标准，跳过不重复落位' });
+        continue;
+      }
+      washSeasons.add(a.season);
+    }
+    kept.push(a);
+  }
+  // 字幕动作跟随对应集：集被跳过则字幕也跳过
+  const keptEpKeys = new Set(kept.filter(a => a.episode > 0 && !a.subtitle).map(a => a.season + ':' + a.episode));
+  const finalActions = kept.filter(a => {
+    if (a.subtitle && a.episode > 0 && !keptEpKeys.has(a.season + ':' + a.episode)) {
+      skipped.push({ fileId: a.fileId, name: a.fromName, reason: '对应集已跳过，字幕不重复落位' });
+      return false;
+    }
+    return true;
+  });
+  return {
+    plan: { ...plan, actions: finalActions, skipped },
+    keptSeasons: [...new Set(finalActions.filter(a => a.episode > 0).map(a => a.season))],
+    washSeasons: [...washSeasons], skippedExisting
+  };
 }
 
 /**
@@ -887,18 +955,41 @@ async function processSubscription(titleId, origin, opts = {}) {
       setStatus(sub, detail.usedResourceId ? 'done' : 'waiting', detail);
       return;
     }
-    // 资源分组：一键全部转存（手动指定多集）或剧集自动选最佳组（整包优先，其次集数最全单集组）
+    // 转存前检测链接：失效直接屏蔽标坏链，自动选资源只选有效链接；手动指定条不预检（尊重重试）
+    {
+      const preferredSet = new Set([...(preferredId ? [Number(preferredId)] : []), ...preferredIds.map(Number)]);
+      const toCheck = candidates.filter(r => !preferredSet.has(Number(r.id)));
+      if (toCheck.length) {
+        const chk = await linkCheck.checkResources(toCheck, { title: title.title });
+        if (chk.dead) logEvent(detail, '链接检测：' + chk.dead + ' 条失效链接已屏蔽，只从有效链接中选资源');
+        candidates = candidates.filter(r => !r.dead);
+      }
+      if (!candidates.length) {
+        detail.lastError = '检测后暂无有效 115 资源（失效链接已屏蔽），已安排' + humanDelay(searchAgainMs()) + '后自动再找';
+        logger.info('transfer', '《' + title.title + '》' + detail.lastError);
+        logEvent(detail, detail.lastError);
+        if (!detail.usedResourceId || (detail.missingEpisodes || []).length || (detail.missingSeasons || []).length) scheduleSearchAgain(titleId, origin, detail);
+        setStatus(sub, detail.usedResourceId ? 'done' : 'waiting', detail);
+        return;
+      }
+    }
+    // 资源分组：一键全部转存（手动指定多集）或剧集自动选最佳组（按覆盖缺季选多季包/单季包，其次单集组）
     let groupIds = preferredIds.length > 1 ? preferredIds : null;
     let groupManual = !!groupIds;
     if (!groupIds && !preferredId && title.mediaType === 'tv') {
-      const picked = resourceGroup.pickBestGroup(candidates, title, config.get().wash);
+      const exInfo = existingSeasonInfo(title.id);
+      const picked = resourceGroup.pickBestGroup(candidates, title, config.get().wash, {
+        seasons: exInfo.seasons, episodes: exInfo.episodes,
+        seasonScores: detail.usedScoreBySeason || {}, usedScore: detail.usedScore != null ? detail.usedScore : null,
+        washEnabled: !!(config.get().wash && config.get().wash.enabled)
+      });
       if (picked && picked.group.kind === 'episodes' && picked.resourceIds.length > 1) {
         groupIds = picked.resourceIds;
         logger.info('transfer', '《' + title.title + '》自动选单集组：' + picked.group.label + '（' + picked.group.episodesText + '），一键全部转存');
       } else if (picked && picked.group.kind === 'pack') {
         const i = candidates.findIndex(r => Number(r.id) === Number(picked.resourceIds[0]));
         if (i > 0) candidates.unshift(candidates.splice(i, 1)[0]);
-        logger.info('transfer', '《' + title.title + '》自动优先整包资源');
+        logger.info('transfer', '《' + title.title + '》自动优先' + (picked.group.label || '整包') + '资源');
       }
     }
     if (groupIds) {
@@ -991,7 +1082,13 @@ async function processSubscription(titleId, origin, opts = {}) {
       // 自动模式须严格更优；手动指定失败后备选不享受人工洗版，不自动用更差资源洗版。
       const info = resourceGroup.identify(cand, title, config.get().wash);
       const epKey = info.episode != null ? info.season + ':' + info.episode : null;
-      const isMergeEp = !!(epKey && existingStrm.length && !existingEps.has(epKey));
+      const existingSeasons = new Set(existingStrm.filter(f => f.episode > 0).map(f => f.season));
+      const packSeasons = info.pack ? (info.seasons || []) : [];
+      const packNewSeasons = packSeasons.filter(sn => !existingSeasons.has(sn));
+      const packOverlapSeasons = packSeasons.filter(sn => existingSeasons.has(sn));
+      // 多季包/单季包含缺季：合并补季（已有季落位前按季过滤，不重复）；全覆盖已有季才走洗版判定
+      const isPackMerge = !!(info.pack && existingStrm.length && (packNewSeasons.length || !packSeasons.length));
+      const isMergeEp = !!((epKey && existingStrm.length && !existingEps.has(epKey)) || isPackMerge);
       const isWashCand = !isMergeEp && existingStrm.length > 0;
       const candManual = !!preferredId && Number(preferredId) === Number(cand.id);
       let washReason = '首次入库';
@@ -999,8 +1096,10 @@ async function processSubscription(titleId, origin, opts = {}) {
         washReason = '补集/补新季合并落位（不替换已入库集）';
       } else if (isWashCand) {
         const bySeason = detail.usedScoreBySeason || {};
+        const overlapScores = packOverlapSeasons.map(sn => bySeason[sn] != null ? bySeason[sn] : detail.usedScore).filter(v => v != null);
         const currentScore = epKey && bySeason[info.season] != null ? bySeason[info.season]
-          : (detail.usedScore != null ? detail.usedScore : null);
+          : (overlapScores.length ? Math.min(...overlapScores)
+            : (detail.usedScore != null ? detail.usedScore : null));
         const decision = washDecision({
           currentScore, candidateScore: effectiveScore(cand),
           enabled: !!(config.get().wash && config.get().wash.enabled),
@@ -1021,11 +1120,12 @@ async function processSubscription(titleId, origin, opts = {}) {
       }
       detail._washReason = washReason;
       const finishOpts = {
-        merge: isMergeEp,
-        washReplace: isWashCand,
+        merge: isMergeEp && !packOverlapSeasons.length,
+        washReplace: isWashCand || packOverlapSeasons.length > 0,
         washScopeKeys: epKey ? [epKey] : undefined,
-        preserveScore: isWashCand && existingEps.size > 0 && !epKey,
-        seasonScores: epKey ? { [info.season]: effectiveScore(cand) } : undefined
+        preserveScore: existingEps.size > 0 && !epKey,
+        seasonScores: epKey ? { [info.season]: effectiveScore(cand) }
+          : (packSeasons.length ? Object.fromEntries(packSeasons.map(sn => [sn, effectiveScore(cand)])) : undefined)
       };
       const delays = retryDelays();
       for (let attempt = 0; attempt <= delays.length; attempt++) {
@@ -1046,7 +1146,29 @@ async function processSubscription(titleId, origin, opts = {}) {
         if (!videos.length) throw Object.assign(new Error('分享内无视频文件（已转存核对），标记不可用'), { unusable: true });
         phase = 'organize';
         setStatus(sub, 'organizing', detail);
-        const plan = organize.planOrganize(title, files);
+        let plan = organize.planOrganize(title, files);
+        if (title.mediaType === 'tv' && existingStrm.length && plan.actions.some(a => a.episode > 0)) {
+          // 多季包一次转存拆各季落位；已有季未达洗版标准的不重复落位/生成 STRM
+          const filtered = filterPlanByExisting(plan, title, detail, cand, candManual);
+          plan = filtered.plan;
+          if (filtered.skippedExisting) {
+            logEvent(detail, '按季过滤：' + filtered.skippedExisting + ' 集已入库且未达洗版标准，跳过不重复落位；本次落位季：'
+              + (filtered.keptSeasons.map(sn => 'S' + String(sn).padStart(2, '0')).join('、') || '无'));
+            logger.info('organize', '《' + title.title + '》按季过滤跳过已入库集 ' + filtered.skippedExisting + ' 集');
+          }
+          if (filtered.keptSeasons.length) {
+            finishOpts.seasonScores = Object.fromEntries(filtered.keptSeasons.map(sn => [sn, effectiveScore(cand)]));
+          }
+          if (!plan.actions.length) {
+            logEvent(detail, '所选资源覆盖的季集全部已入库，无需重复转存落位');
+            clearPreferred(detail);
+            delete detail._washReason;
+            detail.missingSeasons = missingSeasonsOf(title, title.id);
+            if (detail.missingSeasons.length) scheduleSearchAgain(titleId, origin, detail);
+            setStatus(sub, 'done', detail);
+            return;
+          }
+        }
         if (config.get().organize && config.get().organize.enabled === false) {
           detail.pendingPlan = {
             actions: plan.actions, skipped: plan.skipped, reason: '自动整理已关闭，等待手动整理',
@@ -1083,9 +1205,17 @@ async function processSubscription(titleId, origin, opts = {}) {
           const planEps = new Set(plan.actions.filter(a => a.episode > 0).map(a => a.episode));
           detail.missingEpisodes = detail.missingEpisodes.filter(e => !planEps.has(e));
         }
+        detail.missingSeasons = missingSeasonsOf(title, title.id);
+        if (detail.missingSeasons.length) {
+          logEvent(detail, '还缺季：' + detail.missingSeasons.map(sn => 'S' + String(sn).padStart(2, '0')).join('、')
+            + '，已安排' + humanDelay(searchAgainMs()) + '后自动再找补季');
+          scheduleSearchAgain(titleId, origin, detail);
+        }
         delete detail.lastError;
-        delete detail.nextRetryAt;
-        delete detail.nextSearchAt;
+        if (!detail.missingSeasons || !detail.missingSeasons.length) {
+          delete detail.nextRetryAt;
+          delete detail.nextSearchAt;
+        }
         delete detail._washReason;
         clearPreferred(detail);
         db.updateSubscription(sub.id, 'done', detail);
@@ -1133,6 +1263,11 @@ async function processSubscription(titleId, origin, opts = {}) {
       clearPreferred(detail);
       delete detail._washReason;
       if (washSkipReason) logEvent(detail, washSkipReason);
+      detail.missingSeasons = missingSeasonsOf(title, title.id);
+      if (detail.missingSeasons.length) {
+        logEvent(detail, '还缺季：' + detail.missingSeasons.map(sn => 'S' + String(sn).padStart(2, '0')).join('、') + '，已安排自动再找补季');
+        scheduleSearchAgain(titleId, origin, detail);
+      }
       setStatus(sub, 'done', detail);
       return;
     }
@@ -1497,5 +1632,5 @@ async function cancelSubscriptionInner(sub, deleteFiles) {
 
 module.exports = {
   subscribe, processSubscription, resumeOnStartup, ensureDirs, ensureCategoryPath, ensureAllCategoryDirs, existingCategoryPaths, transferCandidate, applyPlan,
-  washDecision, effectiveScore, qualityInfo, approveReview, skipReview, previewPending, organizePending, processGroupResources, verifyDead, finishOrganize, setStatus, isLocalFsError, cancelSubscription, hasRetryTimer, searchAgainMs, withOrganizeLock, withDirsLock, isTitleRunning, tryAcquireTitle, releaseTitle, clearPreferred
+  washDecision, effectiveScore, qualityInfo, approveReview, skipReview, previewPending, organizePending, processGroupResources, verifyDead, finishOrganize, setStatus, isLocalFsError, cancelSubscription, hasRetryTimer, searchAgainMs, withOrganizeLock, withDirsLock, isTitleRunning, tryAcquireTitle, releaseTitle, clearPreferred, filterPlanByExisting, missingSeasonsOf, existingSeasonInfo
 };
