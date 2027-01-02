@@ -722,3 +722,16 @@ body.admin-mode .hero{width:calc(100vw - 248px);margin:0 calc(50% - (100vw - 248
 .update-changelog{margin:14px 0}.update-changelog ul{margin:6px 0 12px;padding-left:20px;line-height:1.7}
 
 .res-cache-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:0 0 16px;padding:10px 14px;background:var(--surface,#fff);border:1px solid var(--line);border-radius:12px;color:var(--muted);font-size:13px}
+
+/* 设置-整理分类：规则说明/预览 */
+.category-help details{border:1px solid var(--line-soft);border-radius:12px;background:var(--bg-soft);padding:14px 16px}
+.category-help summary{cursor:pointer;font-weight:650;color:var(--text-2)}
+.category-help ul{margin:12px 0 0 18px;line-height:1.85;color:var(--muted);font-size:13.5px}
+.category-help code{background:var(--surface);border:1px solid var(--line-soft);border-radius:6px;padding:1px 6px;font-size:12.5px}
+.category-help pre{margin:14px 0 0;background:var(--surface);border:1px solid var(--line-soft);border-radius:10px;
+  padding:12px 14px;font-size:12.5px;line-height:1.7;overflow-x:auto}
+.category-help details p{margin:12px 0 0;color:var(--muted);font-size:13.5px;line-height:1.8}
+.category-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:14px}
+.category-preview{margin-top:12px;font-size:13.5px;line-height:1.85}
+.category-preview ul{margin:6px 0 0 18px;color:var(--muted)}
+.category-preview strong{color:var(--text)}
