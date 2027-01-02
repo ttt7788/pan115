@@ -678,12 +678,13 @@ async function renderDetail(mediaType, tmdbId) {
   };
   const cacheBar = data => {
     const c = data.cache || {};
+    const hidden = data.hiddenDead ? ' · 已屏蔽 ' + data.hiddenDead + ' 条失效链接' : '';
     // 没搜到资源不缓存：明确提示，下次打开会自动重新搜索
     if (!c.searchedAt) {
-      return '<div class="res-cache-bar"><span>未搜到资源，未缓存，下次打开会自动重新搜索</span>'
+      return '<div class="res-cache-bar"><span>未搜到资源，未缓存，下次打开会自动重新搜索' + hidden + '</span>'
         + '<button class="ghost-btn res-refresh" type="button">重新搜索</button></div>';
     }
-    return `<div class="res-cache-bar"><span>上次搜索：${fmtSearchTime(c.searchedAt)}${c.expired ? ' · 缓存已过期，可重新搜索' : ' · 已缓存，下次打开直接显示'}</span>`
+    return `<div class="res-cache-bar"><span>上次搜索：${fmtSearchTime(c.searchedAt)}${c.expired ? ' · 缓存已过期，可重新搜索' : ' · 已缓存，下次打开直接显示'}${hidden}</span>`
       + '<button class="ghost-btn res-refresh" type="button">重新搜索</button></div>';
   };
   async function loadResources(refresh) {
@@ -717,9 +718,10 @@ async function renderDetail(mediaType, tmdbId) {
             <div class="res-name" title="${esc(r.name)}">${ep && r.episode != null ? '<span class="ep-badge">' + epTag(r.episode) + '</span> ' : ''}${esc(r.name)}</div>
             <div class="res-sub">
               ${r.qualityScore != null ? `<span class="q-score" title="${esc(r.qualitySummary || '')}">综合分 ${r.qualityScore} · ${esc(r.qualityGrade || '')}</span>` : ''}
-              ${(r.qualityTags || []).map(tag => `<span class="q-tag ${r.cam && tag === '枪版' ? 'cam' : ''}">${esc(tag)}</span>`).join('')}
+              ${r.coverageLabel ? `<span class="q-tag pack-tag">${esc(r.coverageLabel)}</span>` : ''}
+              ${(r.qualityTags || []).filter(tag => !/^全\d*集$/.test(tag)).map(tag => `<span class="q-tag ${r.cam && tag === '枪版' ? 'cam' : ''}">${esc(tag)}</span>`).join('')}
               ${r.sizeText ? `<span>${esc(r.sizeText)}</span>` : ''}
-              ${r.dead ? `<span title="${esc(r.deadReason || '')}">坏链${r.deadReason ? '：' + esc(r.deadReason) : ''}</span>` : ''}
+              ${r.checkState === 'ok' ? '<span class="check-ok">已检测可用</span>' : r.checkState === 'unknown' ? `<span class="check-unknown" title="${esc(r.checkReason || '')}">链接未确认</span>` : ''}
             </div>
           </div>
           ${itemActions(r)}
@@ -728,7 +730,7 @@ async function renderDetail(mediaType, tmdbId) {
       if (!g.items || !g.items.length) return '';
       if (g.kind === 'single' || g.items.length === 1 && g.kind !== 'episodes') {
         const r = g.items[0];
-        return itemRow({ ...r, qualityTags: g.kind === 'pack' ? ['整包', ...(r.qualityTags || [])] : r.qualityTags });
+        return itemRow(r);
       }
       const first = g.items.find(i => !i.dead) || g.items[0];
       return `
@@ -739,6 +741,7 @@ async function renderDetail(mediaType, tmdbId) {
               <div class="res-sub">
                 <span class="q-score" title="${esc(g.qualitySummary || '')}">综合分 ${g.displayScore} · ${esc(g.grade || '')}</span>
                 ${(g.qualityTags || []).map(tag => `<span class="q-tag">${esc(tag)}</span>`).join('')}
+                ${g.kindLabel ? `<span class="q-tag pack-tag">${esc(g.kindLabel)}</span>` : ''}
                 <span class="group-eps">${esc(g.label)}：${esc(g.episodesText)}</span>
                 ${g.missing && g.missing.length ? `<span class="group-missing">缺 ${esc(g.missingText)}</span>` : ''}
                 ${g.sizeText ? `<span>共 ${esc(g.sizeText)}</span>` : ''}
@@ -1932,6 +1935,8 @@ async function renderSettings(initialTab) {
           ${F.num('set-search-minsize', '最小体积过滤（MB，0=不过滤）', s.searchMinSizeMB)}
           ${F.num('set-search-limit', '每源结果上限', s.searchPerSourceLimit)}
           ${F.num('set-resource-cache-hours', '资源缓存有效期（小时）', s.resourceCacheHours != null ? s.resourceCacheHours : 24)}
+          ${F.check('set-link-check-on', '展示前检测链接（失效直接屏蔽）', s.linkCheckEnabled !== false)}
+          ${F.num('set-link-check-hours', '链接检测缓存（小时）', s.linkCheckHours != null ? s.linkCheckHours : 24)}
           ${F.area('set-search-exclude', '排除关键词（每行一个）', (s.searchExcludeKeywords || []).join('\n'), 2)}
         </div>
         <button class="primary-btn save-tab" data-save="search">保存搜索设置</button>
@@ -2210,6 +2215,7 @@ async function renderSettings(initialTab) {
         searchTimeoutSec: num('set-search-timeout'),
         searchQualityPreference: val('set-search-quality'), searchMinSizeMB: num('set-search-minsize'),
         searchPerSourceLimit: num('set-search-limit'), resourceCacheHours: num('set-resource-cache-hours'),
+        linkCheckEnabled: chk('set-link-check-on'), linkCheckHours: num('set-link-check-hours'),
         searchExcludeKeywords: lines('set-search-exclude')
       }),
       pan115: () => ({ pan115Cookie: val('set-cookie') }),
