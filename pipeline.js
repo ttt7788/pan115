@@ -304,13 +304,22 @@ async function ensureAllCategoryDirsInner(libraryCid) {
 async function existingCategoryPaths(libraryCid) {
   const existing = new Set();
   if (!libraryCid) return existing;
-  const { list } = await pan.listDir(libraryCid);
-  for (const top of list.filter(e => e.isDir)) {
-    existing.add(top.name);
-    try {
-      const sub = await pan.listDir(top.id);
-      for (const e of sub.list.filter(x => x.isDir)) existing.add(top.name + '/' + e.name);
-    } catch { /* 子目录列取失败时按不存在处理，预览标注将自动创建 */ }
+  // 逐级列到分类规则的最深层（最多 4 层），预览标注与实际建目录口径一致
+  let level = [{ id: libraryCid, path: '' }];
+  for (let depth = 0; depth < 4 && level.length; depth++) {
+    const next = [];
+    for (const dir of level) {
+      try {
+        const { list } = await pan.listDir(dir.id);
+        for (const e of list.filter(x => x.isDir)) {
+          const p = dir.path ? dir.path + '/' + e.name : e.name;
+          // 只深入分类目录（规则目录的前缀），片名目录不再往下列
+          const isCategoryPrefix = organize.categoryPaths().some(cp => cp === p || cp.startsWith(p + '/'));
+          if (isCategoryPrefix) { existing.add(p); next.push({ id: e.id, path: p }); }
+        }
+      } catch { /* 子目录列取失败时按不存在处理，预览标注将自动创建 */ }
+    }
+    level = next;
   }
   return existing;
 }
@@ -1323,7 +1332,7 @@ async function previewPending() {
       categoryPath, categoryWillCreate,
       actions: plan.actions.map(a => ({
         fromName: a.fromName, toName: a.toName, relDir: a.relDir,
-        categoryWillCreate: !existingCats.has(a.relDir.split('/').slice(0, 2).join('/'))
+        categoryWillCreate: categoryWillCreate
       })),
       skipped: plan.skipped
     });
