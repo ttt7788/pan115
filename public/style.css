@@ -735,3 +735,7 @@ body.admin-mode .hero{width:calc(100vw - 248px);margin:0 calc(50% - (100vw - 248
 .category-preview{margin-top:12px;font-size:13.5px;line-height:1.85}
 .category-preview ul{margin:6px 0 0 18px;color:var(--muted)}
 .category-preview strong{color:var(--text)}
+
+.pack-tag{background:#e3efe6;color:#1d5c38;font-weight:600}
+.check-ok{color:#1d7a3a}
+.check-unknown{color:#b26a00}
