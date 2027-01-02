@@ -39,6 +39,8 @@ const DEFAULTS = {
   searchExcludeKeywords: [],
   searchPerSourceLimit: 30,
   resourceCacheHours: 24, // 详情页资源搜索缓存有效期（小时），过期仍先显示缓存并提示可重新搜索
+  linkCheckEnabled: true, // 展示前检测 115 分享有效性，失效直接屏蔽
+  linkCheckHours: 24, // 链接检测结果缓存有效期（小时），期内不重复检测
   // 115 网盘
   pan115Cookie: '', // 旧版单 Cookie（兼容保留，视为「手动 Cookie」账号）
   pan115Accounts: [], // [{id, app, label, cookie, userName, createdAt, lastSeenAt, online}] 多端同时在线，自动选在线端
@@ -326,6 +328,8 @@ function validatePatch(p) {
   if (p.searchMinSizeMB !== undefined && !numIn(p.searchMinSizeMB, 0, 102400)) return '最小体积过滤需在 0–102400 MB';
   if (p.searchPerSourceLimit !== undefined && !numIn(p.searchPerSourceLimit, 1, 200)) return '每源结果上限需在 1–200';
   if (p.resourceCacheHours !== undefined && !numIn(p.resourceCacheHours, 1, 720)) return '资源缓存有效期需在 1–720 小时';
+  if (p.linkCheckEnabled !== undefined && typeof p.linkCheckEnabled !== 'boolean') return '链接检测开关必须是布尔值';
+  if (p.linkCheckHours !== undefined && !numIn(p.linkCheckHours, 1, 720)) return '链接检测缓存需在 1–720 小时';
   if (p.pansouApiUrl !== undefined && p.pansouApiUrl && !isUrl(p.pansouApiUrl)) return 'PanSou API 地址必须是 http(s) URL';
   if (p.publicBaseUrl !== undefined && p.publicBaseUrl && !isUrl(p.publicBaseUrl)) return '对外访问地址必须是 http(s) URL';
   if (p.updateSource !== undefined && p.updateSource && !isUrl(p.updateSource)) return '更新源地址必须是 http(s) URL';
@@ -502,6 +506,7 @@ function masked() {
     searchTimeoutSec: c.searchTimeoutSec, searchQualityPreference: c.searchQualityPreference,
     searchMinSizeMB: c.searchMinSizeMB, searchExcludeKeywords: c.searchExcludeKeywords,
     searchPerSourceLimit: c.searchPerSourceLimit, resourceCacheHours: c.resourceCacheHours,
+    linkCheckEnabled: c.linkCheckEnabled !== false, linkCheckHours: c.linkCheckHours != null ? c.linkCheckHours : 24,
     pan115Configured: pan115Accounts().length > 0,
     pan115Accounts: orderPan115Accounts(pan115Accounts()).map(a => ({
       id: a.id, app: a.app, label: a.label, userName: a.userName || '',
