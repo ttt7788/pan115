@@ -14,6 +14,7 @@ const logger = require('./logger');
 const metadata = require('./metadata');
 const subtitle = require('./subtitle');
 const manualOrganize = require('./manual-organize');
+const categoryLib = require('./category');
 
 let passed = 0;
 function ok(name, fn) { fn(); passed++; console.log('  ✓', name); }
@@ -607,6 +608,50 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
     assert.throws(() => config.parseCategoryYaml('- match: type=movie'));
     assert.strictEqual(organize.categoryFor({ mediaType: 'movie', extra: { genreIds: [16], originalLanguage: 'en' }, genres: [] })[1], '动画电影');
   });
+  ok('分类规则细化：TMDB 类型/国家/语言/年份顺序匹配', () => {
+    const rules = categoryLib.parseCategoryYaml([
+      '- name: 经典华语片',
+      '  match:',
+      '    mediaType: 电影',
+      '    language: 中文',
+      '    year: -1979',
+      '  category: 电影/经典电影',
+      '- match: mediaType=movie, genre=动作|28, country=CN|中国香港, year=2020-2029',
+      '  category: 电影/华语电影/动作',
+      '- match: type=tv, genre=10764|脱口秀',
+      '  category: 电视剧/综艺',
+      '- match: mediaType=tv, country=韩国, lang=ko',
+      '  category: 电视剧/日韩剧/韩剧',
+      '- category: 其它/未分类'
+    ].join('\n'));
+    const hit = t => categoryLib.matchCategory(t, rules).category;
+    assert.strictEqual(hit({ mediaType: 'movie', year: 1975, genres: [{ id: 18, name: '剧情' }], extra: { originalLanguage: 'zh', countryCodes: ['CN'] } }), '电影/经典电影', '年份范围+多行写法优先');
+    assert.strictEqual(hit({ mediaType: 'movie', year: 2024, genres: [{ name: '动作' }], extra: { originalLanguage: 'en', countries: ['中国香港'] } }), '电影/华语电影/动作', '类型名称/国家中文名/多值任一');
+    assert.strictEqual(hit({ mediaType: 'tv', year: 2024, extra: { genreIds: [10767], originalLanguage: 'zh', countryCodes: ['CN'] } }), '电视剧/综艺', '旧 type 写法兼容');
+    assert.strictEqual(hit({ mediaType: 'tv', year: 2024, extra: { genreIds: [18], originalLanguage: 'ko', countryCodes: ['KR'] } }), '电视剧/日韩剧/韩剧');
+    assert.strictEqual(hit({ mediaType: 'movie', year: 2010, extra: { genreIds: [35], originalLanguage: 'fr', countryCodes: ['FR'] } }), '其它/未分类', '兜底规则');
+    // 推荐规则样例预览：主要分支都落到细分类
+    const preview = categoryLib.previewCategoryYaml(config.DEFAULT_CATEGORY_YAML);
+    const byLabel = Object.fromEntries(preview.samples.map(x => [x.label, x.category]));
+    assert.strictEqual(byLabel['华语动作电影'], '电影/华语电影/动作');
+    assert.strictEqual(byLabel['美国科幻电影'], '电影/外语电影/科幻奇幻');
+    assert.strictEqual(byLabel['日本动画电影'], '电影/动画电影/日漫');
+    assert.strictEqual(byLabel['国产悬疑剧'], '电视剧/国产剧/犯罪悬疑');
+    assert.strictEqual(byLabel['韩剧'], '电视剧/日韩剧/韩剧');
+    assert.strictEqual(byLabel['真人秀综艺'], '电视剧/综艺');
+    assert.ok(preview.dirs.length >= 30, '推荐规则目录应做细');
+    const appSrcCat = require('fs').readFileSync(require('path').join(__dirname, 'public', 'app.js'), 'utf8');
+    assert.ok(appSrcCat.includes('恢复推荐规则') && appSrcCat.includes('预览匹配示例')
+      && appSrcCat.includes('规则字段说明与示例'), '设置页含推荐规则/预览/字段说明');
+  });
+  ok('分类规则校验指出行号', () => {
+    assert.throws(() => categoryLib.parseCategoryYaml('- match: mediaType=movie, genre=不存在的类型\n  category: 电影/x'), /第 1 行 genre 不认识/);
+    assert.throws(() => categoryLib.parseCategoryYaml('- match: mediaType=movie\n  category: 电影/x\n- match: country=XX\n  category: 电视剧/y'), /第 3 行 country 不认识/);
+    assert.throws(() => categoryLib.parseCategoryYaml('- match: mediaType=movie, year=2029-2020\n  category: 电影/x'), /第 1 行 year 范围不对/);
+    assert.throws(() => categoryLib.parseCategoryYaml('- match: foo=bar\n  category: 电影/x'), /第 1 行未知条件/);
+    assert.throws(() => categoryLib.parseCategoryYaml('- match: mediaType=movie\n  category: ../x'), /第 2 行 category 不合法/);
+    assert.ok(config.validatePatch({ organize: { categoryYaml: '- match: genre=99999\n  category: 电影/x' } }).includes('第 1 行'), '保存校验带行号');
+  });
   ok('配置校验拦截非法值', () => {
     assert.ok(config.validatePatch({ tmdbLanguage: '中文' }));
     assert.ok(config.validatePatch({ dirCids: { root: 'abc' } }));
@@ -653,6 +698,14 @@ async function okAsync(name, fn) { await fn(); passed++; console.log('  ✓', na
         if (secret) assert.ok(!dump.includes(secret), '设置接口不得下发凭据原文');
       }
       assert.ok(settings.settings.organize.categoryYaml.includes('动画电影'));
+      assert.ok(settings.settings.organize.recommendedCategoryYaml.includes('华语电影/动作'), '设置下发推荐规则');
+      r = await fetch(base + '/api/settings/category-preview', { method: 'POST', headers: H, body: JSON.stringify({ categoryYaml: settings.settings.organize.recommendedCategoryYaml }) });
+      assert.strictEqual(r.status, 200, '分类预览接口可用');
+      const catPreview = await r.json();
+      assert.ok(catPreview.samples.some(x => x.category === '电视剧/日韩剧/韩剧'), '预览样例含韩剧细分类');
+      r = await fetch(base + '/api/settings/category-preview', { method: 'POST', headers: H, body: JSON.stringify({ categoryYaml: '- match: genre=不存在\n  category: 电影/x' }) });
+      assert.strictEqual(r.status, 400, '分类预览非法规则应报错');
+      assert.ok((await r.json()).error.includes('第 1 行'), '预览报错指出行号');
       assert.ok(settings.settings.network && settings.settings.strm && settings.settings.homeSections);
       const site = await (await fetch(base + '/api/site')).json();
       assert.strictEqual(site.siteName, '自检站名');
