@@ -1,6 +1,16 @@
 {
-  "version": "1.7.0",
+  "version": "1.8.0",
   "changelog": [
+    {
+      "version": "1.8.0",
+      "items": [
+        "剧集链接季识别：多季包（S01-S03/第1-3季/全3季）、单季包（S02 全24集）、单集组、整包全集准确标注，展示按季分组",
+        "多季包一次转存按季拆分落位 Season 目录（靠季文件夹分季），已有季不重复落位，洗版按季比较，缺季自动再找补季",
+        "展示前链接检测：分享失效/提取码错误/无视频直接屏蔽并标坏链，临时错误标注未确认不屏蔽，结果缓存不重复请求",
+        "订阅自动选资源只选检测有效链接，按覆盖缺季优先多季包/单季包，坏链自动换下一条保留",
+        "设置 → 资源搜索新增链接检测开关与检测缓存时长"
+      ]
+    },
     {
       "version": "1.7.0",
       "items": [
@@ -87,13 +97,13 @@
   "files": [
     {
       "name": "server.js",
-      "size": 58884,
-      "sha256": "3eddc4d543ded2be85f7bc2759be2dad78a36cbae1435adfc6acb5b91e6ecb74"
+      "size": 59517,
+      "sha256": "740be8ba8560432d43790e019c17c0a9be42ac4b78e667a91a639dc1959bde6f"
     },
     {
       "name": "config.js",
-      "size": 29106,
-      "sha256": "28baf08b1e95b12dbf6a7b5931153c175772fdf176dc52e219dca1140a1f9bec"
+      "size": 29659,
+      "sha256": "68334c4c7bcf09852ee1e8498f3779af5c294ebfabd5b8400a963ea26180e9a7"
     },
     {
       "name": "category.js",
@@ -102,8 +112,8 @@
     },
     {
       "name": "db.js",
-      "size": 33666,
-      "sha256": "a05c4257f5cd3ffcbdb07bc778ebbef469c8d715acc0a27031e5f7c0b9408092"
+      "size": 34763,
+      "sha256": "d864a0afc151a44c796cf31993ecb6d5ed7faf06efe9154ccf19cd00ef976456"
     },
     {
       "name": "logger.js",
@@ -122,18 +132,18 @@
     },
     {
       "name": "organize.js",
-      "size": 11094,
-      "sha256": "54beb43eca0efd393ece437c117c983b218f615822da42cc216de804a6563d13"
+      "size": 18343,
+      "sha256": "ae5ae8aeb831bfe4bc7f819b5a06ad1230ea7ed48d9f15b08248d5683c6fe832"
     },
     {
       "name": "pan115.js",
-      "size": 30479,
-      "sha256": "e90af6f847d9ae585d56e57ee29b3cabe6074e42a632fbb9704495ceb0527bcb"
+      "size": 30667,
+      "sha256": "7738f63593762e97559485513274f672406f782eaf07148e5f4169898d01df2e"
     },
     {
       "name": "pipeline.js",
-      "size": 87882,
-      "sha256": "1b4e26716844d522514757ffe6ced7788462d27324852a57d1df4226de3381cf"
+      "size": 95881,
+      "sha256": "83b528b140197b787631e6f50e47d674cc94d2d51bcee51b0d7dda43ad64f046"
     },
     {
       "name": "quality.js",
@@ -142,13 +152,18 @@
     },
     {
       "name": "resource-group.js",
-      "size": 7270,
-      "sha256": "cc906dc699569ea8678a904eae563523a1de9e489d990e51f48686cf49acb9b6"
+      "size": 10279,
+      "sha256": "a5bb0eff0f9a7140f285c7238ae13a01033e45e81dc56484d30d18514e3d8678"
     },
     {
       "name": "search.js",
       "size": 13916,
       "sha256": "4a0b92ae06c0e260ce4598e1609d4b552eed747bc427f02b94b0fa99403b45e0"
+    },
+    {
+      "name": "link-check.js",
+      "size": 5557,
+      "sha256": "90bafa3cc3eb19803c2d200af22641986e30e756d9059e08d04439316f41b2b0"
     },
     {
       "name": "strm.js",
@@ -157,8 +172,8 @@
     },
     {
       "name": "CHANGELOG.md",
-      "size": 3342,
-      "sha256": "05a219aeff7463201d2a1a435b6c363aba5dbd10ac589f19df4318eebdeccfea"
+      "size": 4020,
+      "sha256": "77951e53b9d94dab021377aefe80ff58306d3c21003cfe310b76326e6fcf7341"
     },
     {
       "name": "play-proxy.js",
@@ -207,13 +222,13 @@
     },
     {
       "name": "update.js",
-      "size": 25049,
-      "sha256": "08784e90e4753a8cca592ea8c95e335c99d850b1c3a16fdd4dcb322c441c3b02"
+      "size": 25066,
+      "sha256": "8998dedaad59ba13e62c7cc2d95ff5c0feaa9a5f4c78476456c91af0cd1fe3dc"
     },
     {
       "name": "version.js",
       "size": 387,
-      "sha256": "006558e888521c401c0a23acecaaf352bc89308e466b5b8feaeca2b5d19069ac"
+      "sha256": "2ab0a27c7b339a6a644490dcb39fc78618e5da72f9bbfa44e8ecb0aa580945e2"
     },
     {
       "name": "PLUGIN.md",
@@ -222,18 +237,18 @@
     },
     {
       "name": "public/app.js",
-      "size": 155524,
-      "sha256": "8da2368150975888dc56dba1520c7ad4c69cf7f7987403b50cece3ee721313ee"
+      "size": 156213,
+      "sha256": "6b720429067d006fe0742b15c9e7b7cbcaa8d174a1e83bd538455412a97c7a23"
     },
     {
       "name": "public/style.css",
-      "size": 52653,
-      "sha256": "556f78597a595e18f3aedd64d9d10855a0df15e965bd6d569a313b01cf4bbe0a"
+      "size": 52769,
+      "sha256": "9671f6eed2752b4bdffdf847847a092da63dd75cf1023e93a9b9f25ee856260e"
     },
     {
       "name": "public/index.html",
       "size": 7015,
-      "sha256": "1671fddbae92fc6dc2125c88b3bd2ab6056ae6b2049b14308ca294c1225ce567"
+      "sha256": "77f22950874bdd74c8096f1bad2dea622618c0de909d86bf04cf8226ed4314f9"
     },
     {
       "name": "public/vendor/artplayer.js",
