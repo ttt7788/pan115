@@ -24,6 +24,7 @@ const offline = require('./offline');
 const manualOrganize = require('./manual-organize');
 const strmLib = require('./strm');
 const collector = require('./collector');
+const categoryLib = require('./category');
 const plugins = require('./plugin');
 const { APP_VERSION } = require('./version');
 const playProxy = require('./play-proxy');
@@ -804,6 +805,14 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/settings' && req.method === 'GET') {
       return sendJson(res, 200, { settings: config.masked(), appVersion: APP_VERSION });
     }
+    if (pathname === '/api/settings/category-preview' && req.method === 'POST') {
+      const body = await readBody(req);
+      try {
+        return sendJson(res, 200, { ok: true, ...categoryLib.previewCategoryYaml(String(body.categoryYaml || '')) });
+      } catch (e) {
+        return sendJson(res, 400, { error: e.message });
+      }
+    }
     if (pathname === '/api/settings/reset' && req.method === 'POST') {
       config.resetDefaults();
       return sendJson(res, 200, { ok: true, settings: config.masked() });
@@ -942,6 +951,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (body.organize && typeof body.organize === 'object') {
         patch.organize = { ...cur.organize, ...body.organize };
+        delete patch.organize.recommendedCategoryYaml;
       }
       if (body.wash && typeof body.wash === 'object') {
         patch.wash = config.normalizeWash({ ...cur.wash, ...body.wash });
