@@ -36,14 +36,25 @@ function baseName(name) {
 function identify(resource, title, wash) {
   const q = quality.qualityOfResource(resource, wash);
   const name = String(resource.name || '');
-  const ep = title && title.mediaType === 'tv' ? organize.parseEpisode(name) : null;
-  // 整包：集数>1（全N集/E01-E24）或集数未知整包（全集/合集，episodeCount=0）
-  const pack = !!(title && title.mediaType === 'tv' && (q.episodeCount > 1 || q.episodeCount === 0));
+  const isTv = !!(title && title.mediaType === 'tv');
+  const coverage = isTv ? organize.parseCoverage(name) : { kind: 'unknown', seasons: [], season: null, episode: null, episodeCount: null, label: '' };
+  // 全集/合集但标题已知总季数：覆盖季按 1..总季数推定，标注仍为整包全集
+  let seasons = coverage.seasons || [];
+  if (isTv && coverage.kind === 'complete' && !seasons.length && title.seasons && title.seasons.length) {
+    seasons = title.seasons.map(x => Number(x.season)).filter(n => n > 0);
+  }
+  const pack = isTv && ['multi', 'season', 'complete'].includes(coverage.kind);
   return {
-    season: ep ? ep.season : null,
-    episode: ep && !pack ? ep.episode : null,
+    season: coverage.season != null ? coverage.season : (seasons.length === 1 ? seasons[0] : null),
+    seasons,
+    episode: coverage.kind === 'episode' ? coverage.episode : null,
+    episodeFrom: coverage.episodeFrom || null,
+    episodeTo: coverage.episodeTo || null,
     pack,
-    episodeCount: q.episodeCount,
+    packKind: pack ? coverage.kind : null, // multi=多季包 season=单季包 complete=整包全集
+    coverageKind: coverage.kind,
+    coverageLabel: coverage.label || '',
+    episodeCount: coverage.episodeCount || q.episodeCount,
     q,
     spec: specKey(q)
   };
@@ -69,7 +80,7 @@ function groupResources(list, title, wash) {
   const groups = new Map();
   for (const r of list || []) {
     const info = identify(r, title, wash);
-    const item = { ...r, season: info.season, episode: info.episode, pack: info.pack };
+    const item = { ...r, season: info.season, seasons: info.seasons, episode: info.episode, pack: info.pack, packKind: info.packKind, coverageKind: info.coverageKind, coverageLabel: info.coverageLabel };
     let key, kind;
     if (info.pack) {
       kind = 'pack';
@@ -83,7 +94,8 @@ function groupResources(list, title, wash) {
     }
     if (!groups.has(key)) {
       groups.set(key, {
-        key, kind, season: info.season, items: [],
+        key, kind, season: info.season, seasons: info.seasons, packKind: info.packKind,
+        coverageKind: info.coverageKind, coverageLabel: info.coverageLabel, items: [],
         displayScore: info.q.displayScore, grade: info.q.grade,
         qualityTags: info.q.tags.filter(t => !/^全\d*集$/.test(t)),
         qualitySummary: info.q.summary, score: info.q.compareScore,
@@ -118,16 +130,20 @@ function groupResources(list, title, wash) {
     g.episodesText = eps.map(epLabel).join('、');
     g.missingText = g.missing.map(epLabel).join('、');
     g.label = g.kind === 'pack'
-      ? '整包' + (g.episodeCount > 1 ? ' · 全' + g.episodeCount + '集' : ' · 全集')
+      ? (g.coverageLabel || ('整包' + (g.episodeCount > 1 ? ' · 全' + g.episodeCount + '集' : ' · 全集')))
       : g.kind === 'episodes'
         ? 'S' + String(g.season || 1).padStart(2, '0') + ' 共 ' + eps.length + ' 集'
         : '';
+    g.kindLabel = g.kind === 'pack'
+      ? (g.packKind === 'multi' ? '多季包' : g.packKind === 'season' ? '单季包' : '整包')
+      : g.kind === 'episodes' ? '单集组' : '';
     return g;
   });
   const kindRank = { pack: 0, episodes: 1, single: 2 };
   out.sort((a, b) =>
     (a.dead ? 1 : 0) - (b.dead ? 1 : 0)
     || kindRank[a.kind] - kindRank[b.kind]
+    || (b.seasons ? b.seasons.length : 0) - (a.seasons ? a.seasons.length : 0)
     || b.displayScore - a.displayScore
     || b.episodes.length - a.episodes.length
     || b.score - a.score);
@@ -135,25 +151,52 @@ function groupResources(list, title, wash) {
 }
 
 /**
- * 订阅自动选最佳（剧集）：整包优先，其次集数最全的单集组（同分比集数），
- * 避免只转一集就完成。返回 { group, resourceIds } 或 null。
- * candidates 为可用（非坏链、非枪版已过滤）资源列表。
+ * 订阅自动选最佳（剧集）：按覆盖季选——多季包/单季包优先覆盖缺季最多的，
+ * 已有季全覆盖且画质不严格更优的包跳过（不重复转存）；其次单集组（缺集多者优先）。
+ * existing: { seasons:Set|[], episodes:Set('季:集'), seasonScores:{季:分}, usedScore, washEnabled }
+ * candidates 为可用（非坏链、已检测有效优先）资源列表。
  */
-function pickBestGroup(candidates, title, wash) {
+function pickBestGroup(candidates, title, wash, existing) {
   if (!title || title.mediaType !== 'tv' || !candidates.length) return null;
   const groups = groupResources(candidates, title, wash).filter(g => !g.dead && g.resourceIds.length);
   if (!groups.length) return null;
-  const pack = groups.find(g => g.kind === 'pack');
-  if (pack) return { group: pack, resourceIds: pack.resourceIds.slice(0, 1) };
+  const exSeasons = new Set(existing && existing.seasons ? [...existing.seasons].map(Number) : []);
+  const exEps = new Set(existing && existing.episodes ? [...existing.episodes] : []);
+  const seasonScore = s => {
+    const by = (existing && existing.seasonScores) || {};
+    return by[s] != null ? by[s] : (existing && existing.usedScore != null ? existing.usedScore : null);
+  };
+  const washOn = !existing || existing.washEnabled !== false;
+  const packs = groups.filter(g => g.kind === 'pack').map(g => {
+    const seasons = g.seasons || [];
+    const newSeasons = seasons.filter(s => !exSeasons.has(s));
+    // 全集季未知：按缺季数估值（无已入库按覆盖全部季估）
+    const unknownValue = !seasons.length ? Math.max(1, (title.seasons ? title.seasons.length : 1) - exSeasons.size) : 0;
+    const washSeasons = seasons.filter(s => exSeasons.has(s) && washOn
+      && seasonScore(s) != null && g.score > seasonScore(s));
+    return { g, newCount: seasons.length ? newSeasons.length : unknownValue, washSeasons };
+  }).filter(x => !exSeasons.size || x.newCount > 0 || x.washSeasons.length);
+  if (packs.length) {
+    packs.sort((a, b) => b.newCount - a.newCount
+      || (b.g.seasons.length - a.g.seasons.length)
+      || b.g.displayScore - a.g.displayScore || b.g.score - a.g.score);
+    const best = packs[0].g;
+    return { group: best, resourceIds: best.resourceIds.slice(0, 1) };
+  }
   const epGroups = groups.filter(g => g.kind === 'episodes');
   if (epGroups.length) {
-    // 集数完整度与画质兼顾：先按综合分分档（差 10 分内集数多者优先），再比集数
-    epGroups.sort((a, b) =>
-      Math.floor(b.displayScore / 10) - Math.floor(a.displayScore / 10)
+    for (const g of epGroups) {
+      g.newEpisodes = g.episodes.filter(e => !exEps.has((g.season || 1) + ':' + e));
+    }
+    const usable = exEps.size ? epGroups.filter(g => g.newEpisodes.length
+      || (washOn && seasonScore(g.season || 1) != null && g.score > seasonScore(g.season || 1))) : epGroups;
+    if (!usable.length) return null;
+    usable.sort((a, b) =>
+      (b.newEpisodes ? b.newEpisodes.length : b.episodes.length) - (a.newEpisodes ? a.newEpisodes.length : a.episodes.length)
+      || Math.floor(b.displayScore / 10) - Math.floor(a.displayScore / 10)
       || b.episodes.length - a.episodes.length
       || b.displayScore - a.displayScore);
-    const best = epGroups[0];
-    // 每集只取最佳一条链接
+    const best = usable[0];
     const byEp = new Map();
     for (const i of best.items) {
       if (i.dead || i.episode == null) continue;
