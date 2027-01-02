@@ -6,38 +6,8 @@ const quality = require('./quality');
 
 const CONFIG_PATH = require('./paths').configPath;
 
-/** 二级分类默认 YAML：顺序匹配，第一条命中的生效；match 支持 type=movie|tv、lang=原语言、genre=TMDB 类型编号（可多个，逗号分隔，任一命中） */
-const DEFAULT_CATEGORY_YAML = [
-  '# 二级分类规则：从上到下顺序匹配，第一条命中的生效',
-  '# match 条件：type=movie|tv（电影/剧集）、lang=原语言代码（如 zh/ja/ko/en）、genre=TMDB 类型编号（16 动画 / 99 纪录片 / 10764 真人秀 / 10767 脱口秀）',
-  '# category 为媒体库下的相对目录（用 / 分层）',
-  '- match: type=movie, genre=16',
-  '  category: 电影/动画电影',
-  '- match: type=movie, lang=zh',
-  '  category: 电影/华语电影',
-  '- match: type=movie',
-  '  category: 电影/外语电影',
-  '- match: type=tv, genre=99',
-  '  category: 电视剧/纪录片',
-  '- match: type=tv, genre=10764',
-  '  category: 电视剧/综艺',
-  '- match: type=tv, genre=10767',
-  '  category: 电视剧/综艺',
-  '- match: type=tv, genre=16, lang=ja',
-  '  category: 电视剧/日番',
-  '- match: type=tv, genre=16',
-  '  category: 电视剧/国漫',
-  '- match: type=tv, lang=zh',
-  '  category: 电视剧/国产剧',
-  '- match: type=tv, lang=ja',
-  '  category: 电视剧/日韩剧',
-  '- match: type=tv, lang=ko',
-  '  category: 电视剧/日韩剧',
-  '- match: type=tv, lang=en',
-  '  category: 电视剧/欧美剧',
-  '- match: type=tv',
-  '  category: 电视剧/其它'
-].join('\n');
+const categoryLib = require('./category');
+const DEFAULT_CATEGORY_YAML = categoryLib.DEFAULT_CATEGORY_YAML;
 
 const DEFAULTS = {
   port: 3200,
@@ -201,7 +171,7 @@ function mergeDefaults(raw) {
     dirs: { ...d.dirs, ...(raw.dirs || {}) },
     dirCids: sanitizeCids(raw.dirCids),
     categoryCids: sanitizeCids(raw.categoryCids),
-    organize: { ...d.organize, ...(raw.organize || {}) },
+    organize: (() => { const o = { ...d.organize, ...(raw.organize || {}) }; delete o.recommendedCategoryYaml; return o; })(),
     wash: normalizeWash(raw.wash),
     pan115ManualStatus: { ...d.pan115ManualStatus, ...(raw.pan115ManualStatus || {}) },
     strm: (() => {
@@ -331,40 +301,8 @@ function resetDefaults() {
   return current;
 }
 
-/* ---------------- 二级分类 YAML（简单子集解析） ---------------- */
-function parseCategoryYaml(text) {
-  const rules = [];
-  let cur = null;
-  const lines = String(text || '').split('\n');
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].replace(/#.*$/, '').trimEnd();
-    if (!line.trim()) continue;
-    const mItem = /^\s*-\s*match\s*:\s*(.*)$/.exec(line);
-    const mCat = /^\s*category\s*:\s*(.+)$/.exec(line);
-    if (mItem) {
-      cur = { match: {}, category: '' };
-      for (const part of mItem[1].split(',').map(s => s.trim()).filter(Boolean)) {
-        const kv = /^([a-z]+)\s*=\s*(.+)$/.exec(part);
-        if (!kv) throw new Error('分类 YAML 第 ' + (i + 1) + ' 行 match 格式不对：' + part);
-        const [, k, v] = kv;
-        if (!['type', 'lang', 'genre'].includes(k)) throw new Error('分类 YAML 第 ' + (i + 1) + ' 行未知条件：' + k + '（只支持 type/lang/genre）');
-        if (k === 'type' && !['movie', 'tv'].includes(v)) throw new Error('分类 YAML 第 ' + (i + 1) + ' 行 type 只能是 movie 或 tv');
-        if (k === 'genre' && !/^\d+$/.test(v)) throw new Error('分类 YAML 第 ' + (i + 1) + ' 行 genre 必须是 TMDB 类型编号（数字）');
-        cur.match[k] = k === 'genre' ? Number(v) : v;
-      }
-      rules.push(cur);
-    } else if (mCat) {
-      if (!cur) throw new Error('分类 YAML 第 ' + (i + 1) + ' 行 category 前缺少 match');
-      cur.category = mCat[1].trim().replace(/^\/+|\/+$/g, '');
-      if (!cur.category || cur.category.includes('..')) throw new Error('分类 YAML 第 ' + (i + 1) + ' 行 category 不合法');
-    } else {
-      throw new Error('分类 YAML 第 ' + (i + 1) + ' 行无法识别：' + line.trim().slice(0, 60));
-    }
-  }
-  if (!rules.length) throw new Error('分类 YAML 至少要有一条规则');
-  for (const r of rules) if (!r.category) throw new Error('分类 YAML 有规则缺少 category');
-  return rules;
-}
+/* ---------------- 二级分类 YAML（解析/校验见 category.js，顺序匹配） ---------------- */
+const parseCategoryYaml = categoryLib.parseCategoryYaml;
 
 /* ---------------- 配置校验 ---------------- */
 const isUrl = s => { try { const u = new URL(s); return u.protocol === 'http:' || u.protocol === 'https:'; } catch { return false; } };
@@ -572,7 +510,7 @@ function masked() {
     })),
     rootDirName: c.rootDirName, dirs: c.dirs, dirCids: c.dirCids,
     transferConcurrency: c.transferConcurrency,
-    organize: c.organize,
+    organize: { ...c.organize, recommendedCategoryYaml: DEFAULT_CATEGORY_YAML },
     wash: { ...c.wash, dimensionMeta: quality.DIMENSIONS },
     publicBaseUrl: c.publicBaseUrl,
     playKeySet: !!c.playKey, playKeyMasked: maskTail(c.playKey),
